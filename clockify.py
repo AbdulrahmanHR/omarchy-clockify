@@ -1152,6 +1152,7 @@ def base_payload():
         "quotaExhausted": False,
         "pendingCount": 0,
         "pendingSummary": "",
+        "pendingConflict": "",
         "queued": False,
         "running": None,
         "recentEntries": [],
@@ -1447,6 +1448,22 @@ def _merge_put_body(target_body, patch_body, keep_running=False):
     return merged
 
 
+def _extract_stop_before_start_op(start_op, end_fallback="", queued_fallback=""):
+    end_val = str((start_op.get("body") or {}).get("start") or end_fallback or "")
+    stop_op = {
+        "opId": uuid.uuid4().hex,
+        "kind": "stop",
+        "end": end_val,
+        "targetEntryId": str(start_op.get("stopTargetEntryId") or ""),
+        "queuedAt": str(start_op.get("queuedAt") or queued_fallback or ""),
+        "summary": "Stop previous timer",
+    }
+    stop_desc = str(start_op.get("stopTargetDescription") or "").strip()
+    if stop_desc:
+        stop_op["targetDescription"] = stop_desc
+    return stop_op
+
+
 def _compact_and_append_op(ops, new_op):
     out = [dict(o) for o in (ops or [])]
     kind = str(new_op.get("kind") or "")
@@ -1456,13 +1473,7 @@ def _compact_and_append_op(ops, new_op):
         if idx >= 0 and new_op.get("stopBeforeStart"):
             prev_start = out.pop(idx)
             if prev_start.get("stopBeforeStart"):
-                out.insert(idx, {
-                    "opId": uuid.uuid4().hex,
-                    "kind": "stop",
-                    "end": str((prev_start.get("body") or {}).get("start") or ""),
-                    "queuedAt": str(prev_start.get("queuedAt") or new_op.get("queuedAt") or ""),
-                    "summary": "Stop previous timer",
-                })
+                out.insert(idx, _extract_stop_before_start_op(prev_start, queued_fallback=new_op.get("queuedAt") or ""))
                 idx += 1
             manual_body = dict(prev_start.get("body") or {})
             manual_body["end"] = str((new_op.get("body") or {}).get("start") or "")
@@ -1476,6 +1487,8 @@ def _compact_and_append_op(ops, new_op):
             })
             next_op = dict(new_op)
             next_op["stopBeforeStart"] = False
+            next_op.pop("stopTargetEntryId", None)
+            next_op.pop("stopTargetDescription", None)
             out.append(next_op)
             return out
         out.append(dict(new_op))
@@ -1486,8 +1499,14 @@ def _compact_and_append_op(ops, new_op):
         if idx >= 0:
             out[idx]["body"] = _merge_put_body(out[idx].get("body") or {}, new_op.get("body") or {}, keep_running=True)
             return out
-        if out and out[-1].get("kind") == "update-running":
+        if (
+            out
+            and out[-1].get("kind") == "update-running"
+            and str(out[-1].get("targetEntryId") or "") == str(new_op.get("targetEntryId") or "")
+        ):
             out[-1]["body"] = _merge_put_body(out[-1].get("body") or {}, new_op.get("body") or {}, keep_running=True)
+            if not out[-1].get("targetDescription") and new_op.get("targetDescription"):
+                out[-1]["targetDescription"] = str(new_op["targetDescription"])
             return out
         out.append(dict(new_op))
         return out
@@ -1497,13 +1516,14 @@ def _compact_and_append_op(ops, new_op):
         if idx >= 0:
             start_op = out.pop(idx)
             if start_op.get("stopBeforeStart"):
-                out.insert(idx, {
-                    "opId": uuid.uuid4().hex,
-                    "kind": "stop",
-                    "end": str((start_op.get("body") or {}).get("start") or new_op.get("end") or ""),
-                    "queuedAt": str(start_op.get("queuedAt") or new_op.get("queuedAt") or ""),
-                    "summary": "Stop previous timer",
-                })
+                out.insert(
+                    idx,
+                    _extract_stop_before_start_op(
+                        start_op,
+                        end_fallback=new_op.get("end") or "",
+                        queued_fallback=new_op.get("queuedAt") or "",
+                    ),
+                )
                 idx += 1
             manual_body = dict(start_op.get("body") or {})
             manual_body["end"] = str(new_op.get("end") or "")
@@ -1524,13 +1544,7 @@ def _compact_and_append_op(ops, new_op):
         if idx >= 0:
             start_op = out.pop(idx)
             if start_op.get("stopBeforeStart"):
-                out.insert(idx, {
-                    "opId": uuid.uuid4().hex,
-                    "kind": "stop",
-                    "end": str((start_op.get("body") or {}).get("start") or ""),
-                    "queuedAt": str(start_op.get("queuedAt") or new_op.get("queuedAt") or ""),
-                    "summary": "Stop previous timer",
-                })
+                out.insert(idx, _extract_stop_before_start_op(start_op, queued_fallback=new_op.get("queuedAt") or ""))
             return out
         out.append(dict(new_op))
         return out
@@ -1540,13 +1554,14 @@ def _compact_and_append_op(ops, new_op):
         if idx >= 0:
             start_op = out.pop(idx)
             if start_op.get("stopBeforeStart"):
-                out.insert(idx, {
-                    "opId": uuid.uuid4().hex,
-                    "kind": "stop",
-                    "end": str((start_op.get("body") or {}).get("start") or new_op.get("splitAt") or ""),
-                    "queuedAt": str(start_op.get("queuedAt") or new_op.get("queuedAt") or ""),
-                    "summary": "Stop previous timer",
-                })
+                out.insert(
+                    idx,
+                    _extract_stop_before_start_op(
+                        start_op,
+                        end_fallback=new_op.get("splitAt") or "",
+                        queued_fallback=new_op.get("queuedAt") or "",
+                    ),
+                )
                 idx += 1
             split_at = str(new_op.get("splitAt") or "")
             first_body = dict(start_op.get("body") or {})
@@ -1666,6 +1681,15 @@ def _pending_summary_text(count):
     return "%d change%s saved locally" % (count, "" if count == 1 else "s")
 
 
+def _pending_conflict_text(ops):
+    for op in (ops or []):
+        if isinstance(op, dict):
+            msg = str(op.get("conflict") or "").strip()
+            if msg:
+                return msg
+    return ""
+
+
 def apply_pending_overlay(payload, config, auth_fingerprint=""):
     ws_id = str(payload.get("workspaceId") or "").strip()
     user_id = str(payload.get("userId") or "").strip()
@@ -1673,6 +1697,7 @@ def apply_pending_overlay(payload, config, auth_fingerprint=""):
     ops = load_pending(ws_id, user_id=user_id, auth_fingerprint=fp) if (ws_id and user_id and fp) else []
     payload["pendingCount"] = len(ops)
     payload["pendingSummary"] = _pending_summary_text(len(ops))
+    payload["pendingConflict"] = _pending_conflict_text(ops)
     if not ops or payload.get("rangeOnly"):
         return payload
 
@@ -1764,13 +1789,15 @@ def _attach_quota_and_pending(payload, config, workspace_id="", user_id="", auth
     uid = str(user_id or payload.get("userId") or "").strip()
     fp = str(auth_fingerprint or "").strip() or _active_auth_fingerprint(config)
     payload.update(quota_status(ws_id, config))
-    if ws_id and uid and fp:
+    if fp and (ws_id or uid or payload.get("configured")):
         ops = load_pending(ws_id, user_id=uid, auth_fingerprint=fp)
         payload["pendingCount"] = len(ops)
         payload["pendingSummary"] = _pending_summary_text(len(ops))
+        payload["pendingConflict"] = _pending_conflict_text(ops)
     else:
         payload["pendingCount"] = int(payload.get("pendingCount") or 0)
         payload["pendingSummary"] = str(payload.get("pendingSummary") or "")
+        payload["pendingConflict"] = str(payload.get("pendingConflict") or "")
     return payload
 
 
@@ -1854,45 +1881,139 @@ def _commit_pending_update(
         return latest
 
 
+def _clean_expected_id(raw_id):
+    val = str(raw_id or "").strip()
+    return "" if (not val or val.startswith("local:")) else val
+
+
+def _resolve_running_target(expected_id, fetched_entry=None, cached_running=None):
+    target_id = ""
+    for candidate in (
+        expected_id,
+        fetched_entry.get("id") if isinstance(fetched_entry, dict) else "",
+        cached_running.get("id") if isinstance(cached_running, dict) else "",
+    ):
+        cid = _clean_expected_id(candidate)
+        if cid:
+            target_id = cid
+            break
+    target_desc = ""
+    for src in (fetched_entry, cached_running):
+        if isinstance(src, dict):
+            desc = str(src.get("description") or "").strip()
+            if desc:
+                target_desc = desc
+                break
+    return target_id, target_desc
+
+
+def _entry_label(entry_id, desc=""):
+    clean_desc = " ".join(str(desc or "").split())
+    if len(clean_desc) > 60:
+        clean_desc = clean_desc[:57] + "..."
+    if clean_desc and entry_id:
+        return '"%s" (%s)' % (clean_desc, entry_id)
+    if clean_desc:
+        return '"%s"' % clean_desc
+    return entry_id or "unknown timer"
+
+
+def _raise_running_mismatch(action_label, expected_id, actual_entry):
+    actual_id = str(actual_entry.get("id") or "").strip() if isinstance(actual_entry, dict) else ""
+    actual_desc = str(actual_entry.get("description") or "").strip() if isinstance(actual_entry, dict) else ""
+    raise ApiError(
+        "Cannot %s: running timer on Clockify changed to %s (expected %s)"
+        % (action_label, _entry_label(actual_id, actual_desc), expected_id),
+        409,
+    )
+
+
+def _require_matching_running_entry(
+    ident,
+    api,
+    op,
+    action_label,
+    target_key="targetEntryId",
+    desc_key="targetDescription",
+    allow_absent=False,
+):
+    target_id = str(op.get(target_key) or "").strip()
+    target_desc = str(op.get(desc_key) or "").strip()
+    running_entries = time_entries(ident, api, {"in-progress": "true"})
+    server_running = running_entries[0] if running_entries else None
+    server_id = str(server_running.get("id") or "").strip() if isinstance(server_running, dict) else ""
+
+    if not target_id:
+        if allow_absent and server_running is None:
+            return None
+        raise ApiError(
+            "Queued %s is not bound to a specific timer entry — sync paused to avoid modifying another timer"
+            % action_label,
+            409,
+        )
+    if server_running is None:
+        if allow_absent:
+            return None
+        raise ApiError(
+            "Queued %s paused: timer %s is no longer running on Clockify (it may have been stopped or deleted on another client)"
+            % (action_label, _entry_label(target_id, target_desc)),
+            409,
+        )
+    if server_id != target_id:
+        server_desc = str(server_running.get("description") or "").strip()
+        raise ApiError(
+            "Queued %s paused: timer %s was replaced on Clockify by %s — sync paused to avoid modifying the wrong timer"
+            % (action_label, _entry_label(target_id, target_desc), _entry_label(server_id, server_desc)),
+            409,
+        )
+    return server_running
+
+
 def _replay_single_op(ident, api, op):
     kind = str(op.get("kind") or "")
     if kind == "stop":
+        _require_matching_running_entry(ident, api, op, "stop timer")
         end_dt = parse_stamp(op.get("end")) or now_utc()
         stop_running(ident, api, end_dt=end_dt)
         return
     if kind == "discard":
-        running_entries = time_entries(ident, api, {"in-progress": "true"})
-        if running_entries:
-            eid = str(running_entries[0].get("id") or "")
-            if eid:
-                try:
-                    api.call("DELETE", "/workspaces/%s/time-entries/%s" % (ident.workspace_id, eid))
-                except ApiError as err:
-                    if err.code != 404:
-                        raise
+        existing = _require_matching_running_entry(ident, api, op, "discard timer")
+        eid = str(existing.get("id") or "")
+        if eid:
+            try:
+                api.call("DELETE", "/workspaces/%s/time-entries/%s" % (ident.workspace_id, eid))
+            except ApiError as err:
+                if err.code != 404:
+                    raise
         return
     if kind == "start":
         body = dict(op.get("body") or {})
         if op.get("stopBeforeStart"):
-            stop_dt = parse_stamp(body.get("start")) or now_utc()
-            stop_running(ident, api, end_dt=stop_dt)
+            matched = _require_matching_running_entry(
+                ident,
+                api,
+                op,
+                "stop before start",
+                target_key="stopTargetEntryId",
+                desc_key="stopTargetDescription",
+                allow_absent=True,
+            )
+            if matched is not None:
+                stop_dt = parse_stamp(body.get("start")) or now_utc()
+                stop_running(ident, api, end_dt=stop_dt)
             op["stopBeforeStart"] = False
+            op.pop("stopTargetEntryId", None)
+            op.pop("stopTargetDescription", None)
         api.call("POST", "/workspaces/%s/time-entries" % ident.workspace_id, body=body)
         return
     if kind == "update-running":
-        running_entries = time_entries(ident, api, {"in-progress": "true"})
-        if not running_entries:
-            return
-        existing = running_entries[0]
+        existing = _require_matching_running_entry(ident, api, op, "update running timer")
         eid = str(existing.get("id") or "")
         body = _merge_put_body(existing, op.get("body") or {}, keep_running=True)
         api.call("PUT", "/workspaces/%s/time-entries/%s" % (ident.workspace_id, eid), body=body)
         return
     if kind == "split-running":
-        running_entries = time_entries(ident, api, {"in-progress": "true"})
-        if not running_entries:
-            return
-        existing = running_entries[0]
+        existing = _require_matching_running_entry(ident, api, op, "split timer")
         split_at = str(op.get("splitAt") or utc_stamp(now_utc()))
         split_dt = parse_stamp(split_at) or now_utc()
         stop_running(ident, api, end_dt=split_dt)
@@ -1913,6 +2034,8 @@ def _replay_single_op(ident, api, op):
         op["stopBeforeStart"] = False
         op["body"] = new_body
         op.pop("splitAt", None)
+        op.pop("targetEntryId", None)
+        op.pop("targetDescription", None)
         api.call("POST", "/workspaces/%s/time-entries" % ident.workspace_id, body=new_body)
         return
     if kind == "add-manual":
@@ -1942,13 +2065,17 @@ def flush_pending(config, api, ident, auth_source):
     with _sync_lock():
         ops = load_pending(ident.workspace_id, user_id=ident.user_id, auth_fingerprint=auth_fp)
         if not ops:
-            return {"synced": 0, "remaining": 0, "rateLimited": False, "retryAfter": 0, "error": ""}
+            return {"synced": 0, "remaining": 0, "rateLimited": False, "conflict": False, "retryAfter": 0, "error": ""}
         synced = 0
         while ops:
             current = dict(ops[0])
             try:
                 _replay_single_op(ident, api, current)
             except ApiError as err:
+                if err.code == 409:
+                    current["conflict"] = str(err)
+                else:
+                    current.pop("conflict", None)
                 latest = _commit_pending_update(
                     ident.workspace_id,
                     ident.user_id,
@@ -1960,6 +2087,7 @@ def flush_pending(config, api, ident, auth_source):
                     "synced": synced,
                     "remaining": len(latest),
                     "rateLimited": err.code == 429,
+                    "conflict": err.code == 409,
                     "retryAfter": int(getattr(err, "retry_after", 0) or 0),
                     "error": str(err),
                 }
@@ -1971,7 +2099,7 @@ def flush_pending(config, api, ident, auth_source):
                 completed_op_id=current.get("opId"),
             )
             synced += 1
-        return {"synced": synced, "remaining": 0, "rateLimited": False, "retryAfter": 0, "error": ""}
+        return {"synced": synced, "remaining": 0, "rateLimited": False, "conflict": False, "retryAfter": 0, "error": ""}
 
 
 def _flush_before_mutation(config, api, ident, source, auth_fp):
@@ -1979,9 +2107,54 @@ def _flush_before_mutation(config, api, ident, source, auth_fp):
         return
     flush_res = flush_pending(config, api, ident, source)
     if flush_res["remaining"] > 0:
+        if flush_res.get("conflict"):
+            raise ApiError(flush_res["error"] or "Queued change conflicts with server timer", 409)
         if flush_res["rateLimited"]:
             raise ApiError(flush_res["error"] or "Clockify rate limit reached", 429, retry_after=flush_res["retryAfter"])
         raise ApiError(flush_res["error"] or "Earlier queued change failed to sync", 400)
+
+
+def _pending_flush_incomplete_payload(config, api, ident, source, auth_fp, flush_res, default_error):
+    payload = _cached_state_with_overlay(config, ident, source, auth_fp)
+    payload["rateLimited"] = bool(flush_res["rateLimited"])
+    if flush_res.get("retryAfter"):
+        payload["retryAfterSec"] = int(flush_res["retryAfter"])
+    synced = int(flush_res.get("synced") or 0)
+    remaining = int(flush_res.get("remaining") or 0)
+    err_msg = str(flush_res.get("error") or "").strip()
+    if flush_res.get("conflict"):
+        payload["ok"] = False
+        payload["httpStatus"] = 409
+        payload["pendingConflict"] = err_msg or str(payload.get("pendingConflict") or "")
+        if synced > 0:
+            payload["error"] = "Synced %d queued change%s, then paused: %s" % (
+                synced,
+                "" if synced == 1 else "s",
+                err_msg or "Queued change conflicts with server timer",
+            )
+        else:
+            payload["error"] = err_msg or "Queued change conflicts with server timer"
+    elif synced > 0 and flush_res.get("rateLimited"):
+        payload["ok"] = True
+        payload["note"] = "Synced %d queued change%s; %d waiting for quota" % (
+            synced,
+            "" if synced == 1 else "s",
+            remaining,
+        )
+    elif synced > 0:
+        payload["ok"] = False
+        payload["httpStatus"] = 400
+        payload["error"] = "Synced %d queued change%s, then failed: %s" % (
+            synced,
+            "" if synced == 1 else "s",
+            err_msg or default_error,
+        )
+    else:
+        payload["ok"] = False
+        payload["httpStatus"] = 429 if flush_res["rateLimited"] else 400
+        payload["error"] = err_msg or default_error
+    remember_host(config, api)
+    return payload
 
 
 def fast_mutation_snapshot(
@@ -2189,23 +2362,15 @@ def cmd_status(args):
     if not is_custom and load_pending(ident.workspace_id, user_id=ident.user_id, auth_fingerprint=auth_fp):
         flush_res = flush_pending(config, api, ident, source)
         if flush_res["remaining"] > 0:
-            payload = _cached_state_with_overlay(config, ident, source, auth_fp)
-            payload["rateLimited"] = bool(flush_res["rateLimited"])
-            if flush_res.get("retryAfter"):
-                payload["retryAfterSec"] = int(flush_res["retryAfter"])
-            if flush_res["synced"] > 0:
-                payload["ok"] = True
-                payload["note"] = "Synced %d queued change%s; %d waiting for quota" % (
-                    flush_res["synced"],
-                    "" if flush_res["synced"] == 1 else "s",
-                    flush_res["remaining"],
-                )
-            else:
-                payload["ok"] = False
-                payload["httpStatus"] = 429 if flush_res["rateLimited"] else 400
-                payload["error"] = flush_res["error"] or "Failed to sync queued changes"
-            remember_host(config, api)
-            return payload
+            return _pending_flush_incomplete_payload(
+                config,
+                api,
+                ident,
+                source,
+                auth_fp,
+                flush_res,
+                "Failed to sync queued changes",
+            )
         if flush_res["synced"] > 0:
             flush_note = "Synced %d queued change%s" % (flush_res["synced"], "" if flush_res["synced"] == 1 else "s")
 
@@ -2421,6 +2586,7 @@ def cmd_start(args):
 
     stopped_raw = None
     stopped_on_server = False
+    expected_id = _clean_expected_id(getattr(args, "expected_id", ""))
     overlaid = _cached_state_with_overlay(config, ident, source, auth_fp)
     has_local_running = isinstance(overlaid.get("running"), dict) and str((overlaid.get("running") or {}).get("id") or "").startswith("local:")
     try:
@@ -2438,7 +2604,15 @@ def cmd_start(args):
         if stopped_on_server and stopped_raw:
             _persist_stopped_entry_to_cache(config, api, ident, source, auth_fp, stopped_raw)
         _save_start_defaults(config, args, project_id)
-        stop_before = (not stopped_on_server) and (overlaid.get("running") is not None)
+        stop_before = (not stopped_on_server) and (overlaid.get("running") is not None or bool(expected_id))
+        stop_target_id, stop_target_desc = (
+            _resolve_running_target(
+                expected_id,
+                cached_running=overlaid.get("running") if isinstance(overlaid.get("running"), dict) else None,
+            )
+            if stop_before
+            else ("", "")
+        )
         op = {
             "opId": uuid.uuid4().hex,
             "kind": "start",
@@ -2448,6 +2622,10 @@ def cmd_start(args):
             "queuedAt": utc_stamp(now_utc()),
             "summary": "Start timer",
         }
+        if stop_before:
+            op["stopTargetEntryId"] = stop_target_id
+            if stop_target_desc:
+                op["stopTargetDescription"] = stop_target_desc
         return _queued_response(
             config,
             ident,
@@ -2480,6 +2658,7 @@ def cmd_stop(args):
     auth_fp = _credential_fingerprint(api.credential, source)
     at_val = getattr(args, "at", None)
     mins_ago = getattr(args, "minutes_ago", 0) or 0
+    expected_id = _clean_expected_id(getattr(args, "expected_id", ""))
     overlaid = _cached_state_with_overlay(config, ident, source, auth_fp)
     local_run = overlaid.get("running")
     is_local_running = isinstance(local_run, dict) and str(local_run.get("id") or "").startswith("local:")
@@ -2515,29 +2694,46 @@ def cmd_stop(args):
         )
 
     end_dt = None
+    fetched_running = None
     try:
         _flush_before_mutation(config, api, ident, source, auth_fp)
-        if at_val or mins_ago > 0:
+        if at_val or mins_ago > 0 or expected_id:
             running_entries = time_entries(ident, api, {"in-progress": "true"})
             if not running_entries:
                 payload = fast_mutation_snapshot(config, api, ident, auth_source=source, running_raw=None)
                 payload["error"] = "No timer is running"
                 return payload
-            orig_start = parse_stamp((running_entries[0].get("timeInterval") or {}).get("start"))
-            end_dt = _compute_stop_dt(orig_start)
+            fetched_running = running_entries[0]
+            if expected_id and str(fetched_running.get("id") or "") != expected_id:
+                _raise_running_mismatch("stop timer", expected_id, fetched_running)
+            if at_val or mins_ago > 0:
+                orig_start = parse_stamp((fetched_running.get("timeInterval") or {}).get("start"))
+                end_dt = _compute_stop_dt(orig_start)
         stopped_raw = stop_running(ident, api, end_dt=end_dt)
     except ApiError as err:
         if err.code != 429:
             raise
-        orig_start = parse_stamp(local_run.get("start")) if isinstance(local_run, dict) else None
+        orig_start = parse_stamp(
+            (fetched_running.get("timeInterval") or {}).get("start")
+            if isinstance(fetched_running, dict)
+            else (local_run.get("start") if isinstance(local_run, dict) else None)
+        )
         end_dt = _compute_stop_dt(orig_start)
+        target_id, target_desc = _resolve_running_target(
+            expected_id,
+            fetched_entry=fetched_running,
+            cached_running=local_run if isinstance(local_run, dict) else None,
+        )
         op = {
             "opId": uuid.uuid4().hex,
             "kind": "stop",
             "end": utc_stamp(end_dt),
+            "targetEntryId": target_id,
             "queuedAt": utc_stamp(now_utc()),
             "summary": "Stop timer",
         }
+        if target_desc:
+            op["targetDescription"] = target_desc
         return _queued_response(
             config,
             ident,
@@ -2570,6 +2766,7 @@ def cmd_discard(args):
     if not api:
         return unconfigured(config)
     auth_fp = _credential_fingerprint(api.credential, source)
+    expected_id = _clean_expected_id(getattr(args, "expected_id", ""))
     overlaid = _cached_state_with_overlay(config, ident, source, auth_fp)
     local_run = overlaid.get("running")
     if isinstance(local_run, dict) and str(local_run.get("id") or "").startswith("local:"):
@@ -2581,6 +2778,7 @@ def cmd_discard(args):
         }
         return _queued_response(config, ident, source, auth_fp, op, "Local timer discarded", rate_limited=False)
 
+    fetched_running = None
     try:
         _flush_before_mutation(config, api, ident, source, auth_fp)
         running_entries = time_entries(ident, api, {"in-progress": "true"})
@@ -2588,17 +2786,28 @@ def cmd_discard(args):
             payload = fast_mutation_snapshot(config, api, ident, auth_source=source, running_raw=None)
             payload["error"] = "No timer is running"
             return payload
-        entry_id = str(running_entries[0].get("id") or "")
+        fetched_running = running_entries[0]
+        entry_id = str(fetched_running.get("id") or "")
+        if expected_id and entry_id != expected_id:
+            _raise_running_mismatch("discard timer", expected_id, fetched_running)
         api.call("DELETE", "/workspaces/%s/time-entries/%s" % (ident.workspace_id, entry_id))
     except ApiError as err:
         if err.code != 429:
             raise
+        target_id, target_desc = _resolve_running_target(
+            expected_id,
+            fetched_entry=fetched_running,
+            cached_running=local_run if isinstance(local_run, dict) else None,
+        )
         op = {
             "opId": uuid.uuid4().hex,
             "kind": "discard",
+            "targetEntryId": target_id,
             "queuedAt": utc_stamp(now_utc()),
             "summary": "Discard running timer",
         }
+        if target_desc:
+            op["targetDescription"] = target_desc
         return _queued_response(
             config,
             ident,
@@ -2622,6 +2831,7 @@ def cmd_split_running(args):
     auth_fp = _credential_fingerprint(api.credential, source)
     at_val = getattr(args, "at", None)
     mins_ago = getattr(args, "minutes_ago", 0) or 0
+    expected_id = _clean_expected_id(getattr(args, "expected_id", ""))
     overlaid = _cached_state_with_overlay(config, ident, source, auth_fp)
     local_run = overlaid.get("running")
 
@@ -2659,6 +2869,7 @@ def cmd_split_running(args):
             rate_limited=False,
         )
 
+    existing = None
     stopped_raw = None
     stopped_on_server = False
     new_body = None
@@ -2671,6 +2882,8 @@ def cmd_split_running(args):
             payload["error"] = "No timer is running"
             return payload
         existing = running_entries[0]
+        if expected_id and str(existing.get("id") or "") != expected_id:
+            _raise_running_mismatch("split timer", expected_id, existing)
         orig_start = parse_stamp((existing.get("timeInterval") or {}).get("start"))
         split_dt = _compute_split_dt(orig_start)
         stopped_raw = stop_running(ident, api, end_dt=split_dt)
@@ -2704,18 +2917,31 @@ def cmd_split_running(args):
                 "summary": "Start split timer",
             }
         else:
-            orig_start = parse_stamp(local_run.get("start")) if isinstance(local_run, dict) else None
+            orig_start = parse_stamp(
+                (existing.get("timeInterval") or {}).get("start")
+                if isinstance(existing, dict)
+                else (local_run.get("start") if isinstance(local_run, dict) else None)
+            )
             if split_dt is None:
                 split_dt = _compute_split_dt(orig_start)
+            target_id, target_desc = _resolve_running_target(
+                expected_id,
+                fetched_entry=existing,
+                cached_running=local_run if isinstance(local_run, dict) else None,
+            )
             if isinstance(local_run, dict):
                 split_iso = utc_stamp(split_dt)
-                enqueue_pending_op(config, ident, auth_fp, {
+                stop_op = {
                     "opId": uuid.uuid4().hex,
                     "kind": "stop",
                     "end": split_iso,
+                    "targetEntryId": target_id,
                     "queuedAt": utc_stamp(now_utc()),
                     "summary": "Stop timer at split",
-                })
+                }
+                if target_desc:
+                    stop_op["targetDescription"] = target_desc
+                enqueue_pending_op(config, ident, auth_fp, stop_op)
                 split_body = {
                     "start": split_iso,
                     "description": str(local_run.get("description") or "").strip(),
@@ -2743,9 +2969,12 @@ def cmd_split_running(args):
                     "kind": "split-running",
                     "splitAt": utc_stamp(split_dt),
                     "newLocalId": "local:" + uuid.uuid4().hex,
+                    "targetEntryId": target_id,
                     "queuedAt": utc_stamp(now_utc()),
                     "summary": "Split timer",
                 }
+                if target_desc:
+                    op["targetDescription"] = target_desc
         return _queued_response(
             config,
             ident,
@@ -2827,6 +3056,7 @@ def cmd_update_running(args):
     if not api:
         return unconfigured(config)
     auth_fp = _credential_fingerprint(api.credential, source)
+    expected_id = _clean_expected_id(getattr(args, "expected_id", ""))
     overlaid = _cached_state_with_overlay(config, ident, source, auth_fp)
     local_run = overlaid.get("running")
     if isinstance(local_run, dict) and str(local_run.get("id") or "").startswith("local:"):
@@ -2860,24 +3090,35 @@ def cmd_update_running(args):
             return payload
         existing = running_entries[0]
         entry_id = str(existing.get("id") or "")
+        if expected_id and entry_id != expected_id:
+            _raise_running_mismatch("update running timer", expected_id, existing)
         body = _build_entry_put_body(existing, args, keep_running=True)
         updated_raw = api.call("PUT", "/workspaces/%s/time-entries/%s" % (ident.workspace_id, entry_id), body=body)
     except ApiError as err:
         if err.code != 429:
             raise
+        fetched_existing = existing
         if existing is None:
             if not isinstance(local_run, dict):
                 raise
             existing = _view_to_raw(local_run)
+        target_id, target_desc = _resolve_running_target(
+            expected_id,
+            fetched_entry=fetched_existing,
+            cached_running=local_run if isinstance(local_run, dict) else None,
+        )
         body = _build_entry_put_body(existing, args, keep_running=True)
         body.setdefault("billable", bool(existing.get("billable")))
         op = {
             "opId": uuid.uuid4().hex,
             "kind": "update-running",
+            "targetEntryId": target_id,
             "body": body,
             "queuedAt": utc_stamp(now_utc()),
             "summary": "Update running timer",
         }
+        if target_desc:
+            op["targetDescription"] = target_desc
         return _queued_response(
             config,
             ident,
@@ -2963,6 +3204,7 @@ def cmd_continue_entry(args):
     if not api:
         return unconfigured(config)
     auth_fp = _credential_fingerprint(api.credential, source)
+    expected_running_id = _clean_expected_id(getattr(args, "expected_running_id", ""))
     overlaid = _cached_state_with_overlay(config, ident, source, auth_fp)
     cached_match = _find_cached_entry(overlaid, args.id)
     has_local_running = isinstance(overlaid.get("running"), dict) and str((overlaid.get("running") or {}).get("id") or "").startswith("local:")
@@ -3016,7 +3258,15 @@ def cmd_continue_entry(args):
                 raise
         if stopped_on_server and stopped_raw:
             _persist_stopped_entry_to_cache(config, api, ident, source, auth_fp, stopped_raw)
-        stop_before = (not stopped_on_server) and (overlaid.get("running") is not None)
+        stop_before = (not stopped_on_server) and (overlaid.get("running") is not None or bool(expected_running_id))
+        stop_target_id, stop_target_desc = (
+            _resolve_running_target(
+                expected_running_id,
+                cached_running=overlaid.get("running") if isinstance(overlaid.get("running"), dict) else None,
+            )
+            if stop_before
+            else ("", "")
+        )
         op = {
             "opId": uuid.uuid4().hex,
             "kind": "start",
@@ -3026,6 +3276,10 @@ def cmd_continue_entry(args):
             "queuedAt": utc_stamp(now_utc()),
             "summary": "Continue entry",
         }
+        if stop_before:
+            op["stopTargetEntryId"] = stop_target_id
+            if stop_target_desc:
+                op["stopTargetDescription"] = stop_target_desc
         return _queued_response(
             config,
             ident,
@@ -3580,23 +3834,16 @@ def cmd_sync_pending(args):
     auth_fp = _credential_fingerprint(api.credential, source)
     flush_res = flush_pending(config, api, ident, source)
     if flush_res["remaining"] > 0:
-        payload = _cached_state_with_overlay(config, ident, source, auth_fp)
-        payload["rateLimited"] = bool(flush_res["rateLimited"])
-        if flush_res.get("retryAfter"):
-            payload["retryAfterSec"] = int(flush_res["retryAfter"])
-        if flush_res["synced"] > 0:
-            payload["ok"] = True
-            payload["note"] = "Synced %d queued change%s; %d waiting for quota" % (
-                flush_res["synced"],
-                "" if flush_res["synced"] == 1 else "s",
-                flush_res["remaining"],
-            )
-        else:
-            payload["ok"] = False
-            payload["httpStatus"] = 429 if flush_res["rateLimited"] else 400
-            payload["error"] = flush_res["error"] or "Clockify quota still reached"
-        remember_host(config, api)
-        return payload
+        default_err = "Clockify quota still reached" if flush_res["rateLimited"] else "Failed to sync queued changes"
+        return _pending_flush_incomplete_payload(
+            config,
+            api,
+            ident,
+            source,
+            auth_fp,
+            flush_res,
+            default_err,
+        )
 
     try:
         payload = snapshot(config, api, ident, full=False, auth_source=source)
@@ -3758,19 +4005,23 @@ def build_parser():
     start.add_argument("--start", default=None, help="optional ISO timestamp or HH:MM")
     start.add_argument("--billable", dest="billable", action="store_const", const=True, default=None)
     start.add_argument("--no-billable", dest="billable", action="store_const", const=False)
+    start.add_argument("--expected-id", default="")
     start.set_defaults(handler=cmd_start)
 
     stop = commands.add_parser("stop", help="stop the running entry")
     stop.add_argument("--minutes-ago", type=int, default=0)
     stop.add_argument("--at", default=None, help="optional HH:MM or ISO stop time")
+    stop.add_argument("--expected-id", default="")
     stop.set_defaults(handler=cmd_stop)
 
     discard = commands.add_parser("discard", help="delete the currently running entry without saving")
+    discard.add_argument("--expected-id", default="")
     discard.set_defaults(handler=cmd_discard)
 
     split = commands.add_parser("split-running", help="split the running timer at now or an earlier time")
     split.add_argument("--minutes-ago", type=int, default=0)
     split.add_argument("--at", default=None)
+    split.add_argument("--expected-id", default="")
     split.set_defaults(handler=cmd_split_running)
 
     up_run = commands.add_parser("update-running", help="live-edit the currently running entry")
@@ -3782,6 +4033,7 @@ def build_parser():
     up_run.add_argument("--adjust-minutes", type=int, default=0)
     up_run.add_argument("--billable", dest="billable", action="store_const", const=True, default=None)
     up_run.add_argument("--no-billable", dest="billable", action="store_const", const=False)
+    up_run.add_argument("--expected-id", default="")
     up_run.set_defaults(handler=cmd_update_running)
 
     manual = commands.add_parser("add-manual", help="add a completed manual time entry")
@@ -3798,6 +4050,7 @@ def build_parser():
 
     cont = commands.add_parser("continue-entry", help="start a new running timer from an existing entry")
     cont.add_argument("--id", required=True)
+    cont.add_argument("--expected-running-id", default="")
     cont.set_defaults(handler=cmd_continue_entry)
 
     dup = commands.add_parser("duplicate-entry", help="duplicate an existing time entry")

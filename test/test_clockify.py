@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -1408,7 +1408,15 @@ class AuthIsolationTests(unittest.TestCase):
             cfg_file = xdg / "omarchy" / "clockify.json"
             cfg_file.parent.mkdir(parents=True)
             cfg_file.write_text(json.dumps({"apiKey": "k1", "workspaceId": "w1", "authEpoch": "ep1"}), encoding="utf-8")
-            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg), "CLOCKIFY_API_KEY": ""}, clear=False):
+            local_tz = datetime.now().astimezone().tzinfo
+            today_date = datetime.now().astimezone().date()
+            today_iso = today_date.strftime("%Y-%m-%d")
+            loaded_start_iso = (today_date - timedelta(days=21)).strftime("%Y-%m-%d")
+            start_local_dt = datetime(today_date.year, today_date.month, today_date.day, 11, 0, 0, tzinfo=local_tz)
+            start_utc_iso = clockify.utc_stamp(start_local_dt.astimezone(timezone.utc))
+            fixed_now_utc = datetime(today_date.year, today_date.month, today_date.day, 15, 0, 0, tzinfo=local_tz).astimezone(timezone.utc)
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg), "CLOCKIFY_API_KEY": ""}, clear=False), \
+                 mock.patch.object(clockify, "now_utc", return_value=fixed_now_utc):
                 # 1. Malformed desktop JWT fingerprint does not crash
                 fp_bad = clockify._credential_fingerprint("not.a.valid.jwt", "desktop-app")
                 self.assertTrue(fp_bad)
@@ -1428,11 +1436,11 @@ class AuthIsolationTests(unittest.TestCase):
                     "tagNames": [],
                     "billable": True,
                     "isLocked": False,
-                    "start": "2026-11-22T08:00:00Z",
+                    "start": start_utc_iso,
                     "end": "",
                     "startLocal": "11:00",
                     "endLocal": "",
-                    "dateIso": "2026-11-22",
+                    "dateIso": today_iso,
                     "dateLabel": "Today",
                     "seconds": 0,
                     "running": True,
@@ -1449,8 +1457,8 @@ class AuthIsolationTests(unittest.TestCase):
                     "workspaces": [{"id": "w1", "name": "Main"}],
                     "running": server_running,
                     "recentEntries": [{"id": "local:leak", "description": "Must strip", "pendingSync": True}],
-                    "loadedStartDate": "2026-11-01",
-                    "loadedEndDate": "2026-11-22",
+                    "loadedStartDate": loaded_start_iso,
+                    "loadedEndDate": today_iso,
                     "fullLoaded": True,
                 })
                 restored = clockify._payload_from_cache(clockify.load_config(), "api-key", fp)
@@ -1511,9 +1519,10 @@ class AuthIsolationTests(unittest.TestCase):
                 clockify.enqueue_pending_op(clockify.load_config(), ident, fp, {
                     "opId": "split1",
                     "kind": "split-running",
-                    "splitAt": "2026-11-22T09:00:00Z",
+                    "targetEntryId": "srv-run-1",
+                    "splitAt": f"{today_iso}T09:00:00Z",
                     "newLocalId": "local:split2",
-                    "queuedAt": "2026-11-22T09:00:00Z",
+                    "queuedAt": f"{today_iso}T09:00:00Z",
                 })
                 api_split = mock.MagicMock()
                 api_split.credential = "k1"
@@ -1557,6 +1566,496 @@ class AuthIsolationTests(unittest.TestCase):
                     clockify.cmd_switch_workspace(clockify.build_parser().parse_args(["switch-workspace", "--workspace", "w2"]))
                 after_epoch = clockify.load_config().get("authEpoch")
                 self.assertNotEqual(before_epoch, after_epoch)
+
+    def test_v132_queued_conflict_blocks_mutating_replaced_server_timer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            xdg = Path(tmp)
+            cfg_file = xdg / "omarchy" / "clockify.json"
+            cfg_file.parent.mkdir(parents=True)
+            cfg_file.write_text(json.dumps({"apiKey": "k1", "workspaceId": "w1"}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg), "CLOCKIFY_API_KEY": ""}, clear=False):
+                ident = clockify.Identity("u1", "w1", "Tester")
+                fp = clockify._credential_fingerprint("k1", "api-key")
+                local_tz = datetime.now().astimezone().tzinfo
+                today_date = datetime.now().astimezone().date()
+                today_iso = today_date.strftime("%Y-%m-%d")
+                fixed_now = datetime(today_date.year, today_date.month, today_date.day, 15, 0, 0, tzinfo=local_tz).astimezone(timezone.utc)
+                start_iso = clockify.utc_stamp(datetime(today_date.year, today_date.month, today_date.day, 11, 0, 0, tzinfo=local_tz).astimezone(timezone.utc))
+
+                cache_seed = {
+                    "configured": True,
+                    "userId": "u1",
+                    "userName": "Tester",
+                    "workspaceId": "w1",
+                    "workspaceName": "Main",
+                    "projects": [{"id": "p1", "name": "Alpha", "color": "#039BE5", "tasks": []}],
+                    "tags": [],
+                    "clients": [],
+                    "workspaces": [{"id": "w1", "name": "Main"}],
+                    "running": {
+                        "id": "srv-run-1",
+                        "description": "Original task",
+                        "projectId": "p1",
+                        "projectName": "Alpha",
+                        "projectColor": "#039BE5",
+                        "clientName": "",
+                        "taskId": "",
+                        "taskName": "",
+                        "tagIds": [],
+                        "tagNames": [],
+                        "billable": False,
+                        "isLocked": False,
+                        "start": start_iso,
+                        "end": "",
+                        "startLocal": "11:00",
+                        "endLocal": "",
+                        "dateIso": today_iso,
+                        "dateLabel": "Today",
+                        "seconds": 0,
+                        "running": True,
+                    },
+                    "recentEntries": [{"id": "old-1", "description": "Previous", "start": start_iso, "end": start_iso, "dateIso": today_iso, "seconds": 0, "billable": False, "running": False}],
+                    "loadedStartDate": today_iso,
+                    "loadedEndDate": today_iso,
+                    "fullLoaded": True,
+                }
+                clockify.save_cache(cache_seed)
+
+                replacement_entry = {
+                    "id": "srv-run-2",
+                    "description": "Web replacement",
+                    "billable": True,
+                    "projectId": "p1",
+                    "tagIds": [],
+                    "timeInterval": {"start": start_iso},
+                }
+
+                api_429 = mock.MagicMock()
+                api_429.credential = "k1"
+                api_429.auth_source = "api-key"
+                api_429.good_host = "1.2.3.4"
+                api_429.call.side_effect = clockify.ApiError("Free plan limit", 429, retry_after=300)
+
+                def _queue_cmd(argv):
+                    clockify.clear_pending()
+                    with mock.patch.object(clockify, "open_client", return_value=(api_429, ident, "api-key")), \
+                         mock.patch.object(clockify, "stop_running", side_effect=clockify.ApiError("Free plan limit", 429, retry_after=300)):
+                        return getattr(clockify, {
+                            "discard": "cmd_discard",
+                            "stop": "cmd_stop",
+                            "update-running": "cmd_update_running",
+                            "split-running": "cmd_split_running",
+                            "start": "cmd_start",
+                            "continue-entry": "cmd_continue_entry",
+                        }[argv[0]])(clockify.build_parser().parse_args(argv))
+
+                with mock.patch.object(clockify, "now_utc", return_value=fixed_now):
+                    # Verify queue-time target binding + 409 conflict for all 5 op types (plus continue-entry)
+                    scenarios = [
+                        (["discard", "--expected-id", "srv-run-1"], "targetEntryId"),
+                        (["stop", "--at", "12:00", "--expected-id", "srv-run-1"], "targetEntryId"),
+                        (["update-running", "--description", "Edited", "--expected-id", "srv-run-1"], "targetEntryId"),
+                        (["split-running", "--at", "12:00", "--expected-id", "srv-run-1"], "targetEntryId"),
+                        (["start", "--description", "Next", "--expected-id", "srv-run-1"], "stopTargetEntryId"),
+                        (["continue-entry", "--id", "old-1", "--expected-running-id", "srv-run-1"], "stopTargetEntryId"),
+                    ]
+                    for argv, target_key in scenarios:
+                        res_q = _queue_cmd(argv)
+                        self.assertTrue(res_q["queued"], msg=argv)
+                        ops = clockify.load_pending("w1", user_id="u1", auth_fingerprint=fp)
+                        self.assertEqual(ops[0][target_key], "srv-run-1", msg=f"{argv}: {ops}")
+
+                        api_replay = mock.MagicMock()
+                        api_replay.credential = "k1"
+                        api_replay.auth_source = "api-key"
+                        api_replay.good_host = "1.2.3.4"
+                        with mock.patch.object(clockify, "time_entries", return_value=[replacement_entry]), \
+                             mock.patch.object(clockify, "stop_running") as mock_stop, \
+                             mock.patch.object(clockify, "open_client", return_value=(api_replay, ident, "api-key")):
+                            flush_res = clockify.flush_pending(clockify.load_config(), api_replay, ident, "api-key")
+                            self.assertTrue(flush_res["conflict"], msg=argv)
+                            self.assertFalse(flush_res["rateLimited"], msg=argv)
+                            self.assertEqual(flush_res["synced"], 0, msg=argv)
+                            self.assertGreaterEqual(flush_res["remaining"], 1, msg=argv)
+                            api_replay.call.assert_not_called()
+                            mock_stop.assert_not_called()
+
+                            persisted = clockify.load_pending("w1", user_id="u1", auth_fingerprint=fp)
+                            self.assertTrue(persisted[0].get("conflict"), msg=argv)
+
+                            sync_res = clockify.cmd_sync_pending(clockify.build_parser().parse_args(["sync-pending"]))
+                            self.assertFalse(sync_res["ok"], msg=argv)
+                            self.assertEqual(sync_res["httpStatus"], 409, msg=argv)
+                            self.assertTrue(sync_res["pendingConflict"], msg=argv)
+                            self.assertIn("srv-run-1", sync_res["pendingConflict"], msg=argv)
+                            self.assertIn("srv-run-2", sync_res["pendingConflict"], msg=argv)
+
+                            status_res = clockify.cmd_status(clockify.build_parser().parse_args(["status"]))
+                            self.assertFalse(status_res["ok"], msg=argv)
+                            self.assertEqual(status_res["httpStatus"], 409, msg=argv)
+                            self.assertTrue(status_res["pendingConflict"], msg=argv)
+
+                    # Also verify raw split-running (cold cache) conflict
+                    clockify.clear_pending()
+                    clockify.enqueue_pending_op(clockify.load_config(), ident, fp, {
+                        "opId": "raw-split",
+                        "kind": "split-running",
+                        "targetEntryId": "srv-run-1",
+                        "targetDescription": "Original task",
+                        "splitAt": start_iso,
+                        "newLocalId": "local:s2",
+                        "queuedAt": start_iso,
+                    })
+                    api_raw = mock.MagicMock()
+                    api_raw.credential = "k1"
+                    api_raw.auth_source = "api-key"
+                    with mock.patch.object(clockify, "time_entries", return_value=[replacement_entry]), \
+                         mock.patch.object(clockify, "stop_running") as mock_stop:
+                        res_raw = clockify.flush_pending(clockify.load_config(), api_raw, ident, "api-key")
+                        self.assertTrue(res_raw["conflict"])
+                        api_raw.call.assert_not_called()
+                        mock_stop.assert_not_called()
+
+                    # Partial flush (op1 add-manual succeeds, op2 discard hits 409) must NOT report waiting for quota
+                    clockify.clear_pending()
+                    clockify.enqueue_pending_op(clockify.load_config(), ident, fp, {
+                        "opId": "m1",
+                        "kind": "add-manual",
+                        "localId": "local:m1",
+                        "body": {"start": start_iso, "end": start_iso, "description": "Manual", "billable": False, "tagIds": []},
+                        "queuedAt": start_iso,
+                    })
+                    clockify.enqueue_pending_op(clockify.load_config(), ident, fp, {
+                        "opId": "d1",
+                        "kind": "discard",
+                        "targetEntryId": "srv-run-1",
+                        "targetDescription": "Original task",
+                        "queuedAt": start_iso,
+                    })
+                    api_partial = mock.MagicMock()
+                    api_partial.credential = "k1"
+                    api_partial.auth_source = "api-key"
+                    api_partial.good_host = "1.2.3.4"
+                    api_partial.call.return_value = {"id": "created-m1"}
+                    with mock.patch.object(clockify, "open_client", return_value=(api_partial, ident, "api-key")), \
+                         mock.patch.object(clockify, "time_entries", return_value=[replacement_entry]):
+                        sync_partial = clockify.cmd_sync_pending(clockify.build_parser().parse_args(["sync-pending"]))
+                        self.assertFalse(sync_partial["ok"])
+                        self.assertEqual(sync_partial["httpStatus"], 409)
+                        self.assertEqual(sync_partial["pendingCount"], 1)
+                        self.assertTrue(sync_partial["pendingConflict"])
+                        self.assertIn("Synced 1 queued change", sync_partial["error"])
+                        self.assertNotIn("waiting for quota", sync_partial.get("note", ""))
+
+                    # cmd_clear_pending clears pendingConflict and pendingCount
+                    cleared = clockify.cmd_clear_pending(clockify.build_parser().parse_args(["clear-pending"]))
+                    self.assertTrue(cleared["ok"])
+                    self.assertEqual(cleared["pendingCount"], 0)
+                    self.assertEqual(cleared["pendingConflict"], "")
+
+    def test_v132_absent_server_timer_vs_start_stop_before_start_and_unbound_ops(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            xdg = Path(tmp)
+            cfg_file = xdg / "omarchy" / "clockify.json"
+            cfg_file.parent.mkdir(parents=True)
+            cfg_file.write_text(json.dumps({"apiKey": "k1", "workspaceId": "w1"}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg), "CLOCKIFY_API_KEY": ""}, clear=False):
+                ident = clockify.Identity("u1", "w1", "Tester")
+                fp = clockify._credential_fingerprint("k1", "api-key")
+                stamp = "2026-12-02T10:00:00Z"
+
+                # 1. When server has no running timer (in-progress=[]), stop/discard/update-running/split-running raise 409
+                for op in (
+                    {"opId": "o1", "kind": "discard", "targetEntryId": "srv-run-1", "queuedAt": stamp},
+                    {"opId": "o2", "kind": "stop", "end": stamp, "targetEntryId": "srv-run-1", "queuedAt": stamp},
+                    {"opId": "o3", "kind": "update-running", "targetEntryId": "srv-run-1", "body": {"start": stamp, "description": "X", "billable": False, "tagIds": []}, "queuedAt": stamp},
+                    {"opId": "o4", "kind": "split-running", "targetEntryId": "srv-run-1", "splitAt": stamp, "newLocalId": "local:s", "queuedAt": stamp},
+                ):
+                    clockify.clear_pending()
+                    clockify.enqueue_pending_op(clockify.load_config(), ident, fp, op)
+                    api_absent = mock.MagicMock()
+                    api_absent.credential = "k1"
+                    api_absent.auth_source = "api-key"
+                    with mock.patch.object(clockify, "time_entries", return_value=[]), \
+                         mock.patch.object(clockify, "stop_running") as mock_stop:
+                        res = clockify.flush_pending(clockify.load_config(), api_absent, ident, "api-key")
+                        self.assertTrue(res["conflict"], msg=op["kind"])
+                        self.assertEqual(res["remaining"], 1, msg=op["kind"])
+                        api_absent.call.assert_not_called()
+                        mock_stop.assert_not_called()
+
+                # 2. start(stopBeforeStart=True) proceeds cleanly when in-progress=[] (skips stop_running and POSTs)
+                clockify.clear_pending()
+                clockify.enqueue_pending_op(clockify.load_config(), ident, fp, {
+                    "opId": "st1",
+                    "kind": "start",
+                    "localId": "local:st1",
+                    "stopBeforeStart": True,
+                    "stopTargetEntryId": "srv-run-1",
+                    "stopTargetDescription": "Already stopped",
+                    "body": {"start": stamp, "description": "New work", "billable": False, "tagIds": []},
+                    "queuedAt": stamp,
+                })
+                api_start = mock.MagicMock()
+                api_start.credential = "k1"
+                api_start.auth_source = "api-key"
+                api_start.call.return_value = {"id": "srv-new-1"}
+                with mock.patch.object(clockify, "time_entries", return_value=[]), \
+                     mock.patch.object(clockify, "stop_running") as mock_stop:
+                    res_st = clockify.flush_pending(clockify.load_config(), api_start, ident, "api-key")
+                    self.assertEqual(res_st["synced"], 1)
+                    self.assertEqual(res_st["remaining"], 0)
+                    self.assertFalse(res_st["conflict"])
+                    mock_stop.assert_not_called()
+                    api_start.call.assert_called_once()
+
+                # 3. Unbound legacy ops (no targetEntryId) raise 409 when a timer is running (and start proceeds only if absent)
+                running_srv = [{"id": "srv-run-2", "description": "Active", "timeInterval": {"start": stamp}}]
+                for op in (
+                    {"opId": "u1", "kind": "discard", "queuedAt": stamp},
+                    {"opId": "u2", "kind": "stop", "end": stamp, "queuedAt": stamp},
+                    {"opId": "u3", "kind": "update-running", "body": {"start": stamp, "description": "X", "billable": False, "tagIds": []}, "queuedAt": stamp},
+                    {"opId": "u4", "kind": "split-running", "splitAt": stamp, "newLocalId": "local:s", "queuedAt": stamp},
+                    {"opId": "u5", "kind": "start", "localId": "local:u5", "stopBeforeStart": True, "body": {"start": stamp, "description": "New"}, "queuedAt": stamp},
+                ):
+                    clockify.clear_pending()
+                    clockify.enqueue_pending_op(clockify.load_config(), ident, fp, op)
+                    api_unbound = mock.MagicMock()
+                    api_unbound.credential = "k1"
+                    api_unbound.auth_source = "api-key"
+                    with mock.patch.object(clockify, "time_entries", return_value=running_srv), \
+                         mock.patch.object(clockify, "stop_running") as mock_stop:
+                        res_un = clockify.flush_pending(clockify.load_config(), api_unbound, ident, "api-key")
+                        self.assertTrue(res_un["conflict"], msg=op["kind"])
+                        api_unbound.call.assert_not_called()
+                        mock_stop.assert_not_called()
+
+    def test_v132_compaction_preserves_target_and_matching_replay_succeeds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            xdg = Path(tmp)
+            cfg_file = xdg / "omarchy" / "clockify.json"
+            cfg_file.parent.mkdir(parents=True)
+            cfg_file.write_text(json.dumps({"apiKey": "k1", "workspaceId": "w1"}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg), "CLOCKIFY_API_KEY": ""}, clear=False):
+                ident = clockify.Identity("u1", "w1", "Tester")
+                stamp = "2026-12-02T10:00:00Z"
+                end_stamp = "2026-12-02T11:00:00Z"
+
+                base_start = {
+                    "opId": "s1",
+                    "kind": "start",
+                    "localId": "local:1",
+                    "stopBeforeStart": True,
+                    "stopTargetEntryId": "srv-run-1",
+                    "stopTargetDescription": "Server orig",
+                    "body": {"start": stamp, "description": "Local 1", "billable": False, "tagIds": []},
+                    "queuedAt": stamp,
+                }
+
+                # Compaction preserves targetEntryId + targetDescription across stop, discard, split-running, and second start
+                for next_op, expected_kinds in (
+                    ({"opId": "n1", "kind": "stop", "end": end_stamp, "queuedAt": end_stamp}, ["stop", "add-manual"]),
+                    ({"opId": "n2", "kind": "discard", "queuedAt": end_stamp}, ["stop"]),
+                    ({"opId": "n3", "kind": "split-running", "splitAt": end_stamp, "newLocalId": "local:2", "queuedAt": end_stamp}, ["stop", "add-manual", "start"]),
+                    ({"opId": "n4", "kind": "start", "localId": "local:2", "stopBeforeStart": True, "stopTargetEntryId": "", "body": {"start": end_stamp, "description": "Local 2"}, "queuedAt": end_stamp}, ["stop", "add-manual", "start"]),
+                ):
+                    compacted = clockify._compact_and_append_op([base_start], next_op)
+                    self.assertEqual([o["kind"] for o in compacted], expected_kinds, msg=next_op["kind"])
+                    self.assertEqual(compacted[0]["targetEntryId"], "srv-run-1", msg=next_op["kind"])
+                    self.assertEqual(compacted[0]["targetDescription"], "Server orig", msg=next_op["kind"])
+
+                # update-running coalesces ONLY when targetEntryId matches
+                upd1 = {"opId": "u1", "kind": "update-running", "targetEntryId": "srv-run-1", "body": {"start": stamp, "description": "A", "billable": False, "tagIds": []}}
+                upd2 = {"opId": "u2", "kind": "update-running", "targetEntryId": "srv-run-1", "body": {"description": "B"}}
+                upd3 = {"opId": "u3", "kind": "update-running", "targetEntryId": "srv-run-2", "body": {"description": "C"}}
+                same_coalesced = clockify._compact_and_append_op([upd1], upd2)
+                self.assertEqual(len(same_coalesced), 1)
+                self.assertEqual(same_coalesced[0]["body"]["description"], "B")
+                diff_kept = clockify._compact_and_append_op([upd1], upd3)
+                self.assertEqual(len(diff_kept), 2)
+
+                # Matching targetEntryId == srv-run-1 replays cleanly for all 5 op types
+                fp = clockify._credential_fingerprint("k1", "api-key")
+                matching_srv = [{"id": "srv-run-1", "description": "Server orig", "billable": False, "projectId": "p1", "tagIds": [], "timeInterval": {"start": stamp}}]
+                for op in (
+                    {"opId": "m-stop", "kind": "stop", "end": end_stamp, "targetEntryId": "srv-run-1", "queuedAt": end_stamp},
+                    {"opId": "m-disc", "kind": "discard", "targetEntryId": "srv-run-1", "queuedAt": end_stamp},
+                    {"opId": "m-upd", "kind": "update-running", "targetEntryId": "srv-run-1", "body": {"start": stamp, "description": "Edited", "billable": False, "tagIds": []}, "queuedAt": end_stamp},
+                    {"opId": "m-split", "kind": "split-running", "targetEntryId": "srv-run-1", "splitAt": end_stamp, "newLocalId": "local:s2", "queuedAt": end_stamp},
+                    {"opId": "m-start", "kind": "start", "localId": "local:s3", "stopBeforeStart": True, "stopTargetEntryId": "srv-run-1", "body": {"start": end_stamp, "description": "Next", "billable": False, "tagIds": []}, "queuedAt": end_stamp},
+                ):
+                    clockify.clear_pending()
+                    clockify.enqueue_pending_op(clockify.load_config(), ident, fp, op)
+                    api_ok = mock.MagicMock()
+                    api_ok.credential = "k1"
+                    api_ok.auth_source = "api-key"
+                    api_ok.call.return_value = {"id": "ok-1"}
+                    with mock.patch.object(clockify, "time_entries", return_value=matching_srv), \
+                         mock.patch.object(clockify, "stop_running", return_value={"id": "srv-run-1"}):
+                        res = clockify.flush_pending(clockify.load_config(), api_ok, ident, "api-key")
+                        self.assertEqual(res["synced"], 1, msg=op["kind"])
+                        self.assertEqual(res["remaining"], 0, msg=op["kind"])
+                        self.assertFalse(res["conflict"], msg=op["kind"])
+
+    def test_v132_online_expected_id_mismatch_and_qml_conflict_ui(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            xdg = Path(tmp)
+            cfg_file = xdg / "omarchy" / "clockify.json"
+            cfg_file.parent.mkdir(parents=True)
+            cfg_file.write_text(json.dumps({"apiKey": "k1", "workspaceId": "w1"}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg), "CLOCKIFY_API_KEY": ""}, clear=False):
+                ident = clockify.Identity("u1", "w1", "Tester")
+                fp = clockify._credential_fingerprint("k1", "api-key")
+                stamp = "2026-12-02T09:00:00Z"
+                replacement = [{"id": "srv-run-2", "description": "Replaced", "billable": False, "tagIds": [], "timeInterval": {"start": stamp}}]
+
+                # Online mismatch raises 409 without mutating replacement timer
+                for argv in (
+                    ["discard", "--expected-id", "srv-run-1"],
+                    ["update-running", "--description", "Hack", "--expected-id", "srv-run-1"],
+                    ["split-running", "--expected-id", "srv-run-1"],
+                    ["stop", "--expected-id", "srv-run-1"],
+                    ["stop", "--minutes-ago", "5", "--expected-id", "srv-run-1"],
+                ):
+                    api = mock.MagicMock()
+                    api.credential = "k1"
+                    api.auth_source = "api-key"
+                    with mock.patch.object(clockify, "open_client", return_value=(api, ident, "api-key")), \
+                         mock.patch.object(clockify, "time_entries", return_value=replacement), \
+                         mock.patch.object(clockify, "stop_running") as mock_stop:
+                        with self.assertRaises(clockify.ApiError) as ctx_err:
+                            getattr(clockify, {
+                                "discard": "cmd_discard",
+                                "update-running": "cmd_update_running",
+                                "split-running": "cmd_split_running",
+                                "stop": "cmd_stop",
+                            }[argv[0]])(clockify.build_parser().parse_args(argv))
+                        self.assertEqual(ctx_err.exception.code, 409, msg=argv)
+                        api.call.assert_not_called()
+                        mock_stop.assert_not_called()
+
+                # Online cmd_stop with default expected_id == "" makes zero extra time_entries calls
+                api_plain_stop = mock.MagicMock()
+                api_plain_stop.credential = "k1"
+                api_plain_stop.auth_source = "api-key"
+                api_plain_stop.good_host = "1.2.3.4"
+                with mock.patch.object(clockify, "open_client", return_value=(api_plain_stop, ident, "api-key")), \
+                     mock.patch.object(clockify, "time_entries") as mock_te, \
+                     mock.patch.object(clockify, "stop_running", return_value={"id": "srv-run-1", "timeInterval": {"start": stamp, "end": "2026-12-02T10:00:00Z"}}), \
+                     mock.patch.object(clockify, "fast_mutation_snapshot", return_value={"ok": True, "configured": True}):
+                    res_plain = clockify.cmd_stop(clockify.build_parser().parse_args(["stop"]))
+                    self.assertTrue(res_plain["ok"])
+                    mock_te.assert_not_called()
+
+                # main() surfaces 409 + pendingConflict in JSON when _flush_before_mutation hits conflict
+                clockify.enqueue_pending_op(clockify.load_config(), ident, fp, {
+                    "opId": "c1", "kind": "discard", "targetEntryId": "srv-run-1", "queuedAt": stamp,
+                })
+                api_main = mock.MagicMock()
+                api_main.credential = "k1"
+                api_main.auth_source = "api-key"
+                with mock.patch.object(clockify, "open_client", return_value=(api_main, ident, "api-key")), \
+                     mock.patch.object(clockify, "time_entries", return_value=replacement):
+                    buf = mock.MagicMock()
+                    written = []
+                    buf.write.side_effect = written.append
+                    with mock.patch.object(sys, "stdout", buf):
+                        rc = clockify.main(["discard"])
+                    self.assertEqual(rc, 0)
+                    out_payload = json.loads("".join(written))
+                    self.assertFalse(out_payload["ok"])
+                    self.assertEqual(out_payload["httpStatus"], 409)
+                    self.assertTrue(out_payload["pendingConflict"])
+
+        # Service.qml + Panel.qml checks
+        service_src = (PLUGIN_DIR / "Service.qml").read_text(encoding="utf-8")
+        panel_src = (PLUGIN_DIR / "Panel.qml").read_text(encoding="utf-8")
+        self.assertIn('property string pendingConflict: ""', service_src)
+        self.assertIn('root.pendingConflict === ""', service_src)
+        self.assertIn('--expected-id', service_src)
+        self.assertIn('--expected-running-id', service_src)
+        self.assertIn('clockify.pendingConflict !== ""', panel_src)
+        self.assertIn('Retry Sync', panel_src)
+        self.assertIn('root.urgent', panel_src)
+
+        node = shutil.which("node")
+        if node:
+            service_path = PLUGIN_DIR / "Service.qml"
+            model_path = PLUGIN_DIR / "Model.js"
+            script = f"""
+            const fs = require('fs');
+            const vm = require('vm');
+            const qml = fs.readFileSync({json.dumps(str(service_path))}, 'utf8');
+            function extractFn(name) {{
+              const start = qml.indexOf('function ' + name + '(');
+              if (start === -1) throw new Error('Missing function ' + name);
+              let depth = 0, inBody = false;
+              for (let i = start; i < qml.length; i++) {{
+                if (qml[i] === '{{') {{ depth++; inBody = true; }}
+                else if (qml[i] === '}}') {{ depth--; if (inBody && depth === 0) return qml.slice(start, i + 1); }}
+              }}
+              throw new Error('Unclosed ' + name);
+            }}
+            const Model = {{}};
+            vm.createContext(Model);
+            vm.runInContext(fs.readFileSync({json.dumps(str(model_path))}, 'utf8'), Model);
+            const calls = [];
+            const ctx = {{
+              Model,
+              helperPath: '/tmp/clockify.py',
+              ready: true,
+              configured: true, authSource: 'api-key',
+              running: {{ id: 'srv-run-1', description: 'Work' }},
+              tags: [], defaultTagIds: [],
+              actionProcess: {{ running: false }},
+              pendingCount: 0, pendingSummary: '', pendingConflict: '',
+              workspaces: [], projects: [], clients: [], recentEntries: [],
+              todaySeconds: 0, weekSeconds: 0, monthSeconds: 0,
+              todayBillableSeconds: 0, weekBillableSeconds: 0, monthBillableSeconds: 0,
+              loadedStartDate: '', loadedEndDate: '', fetchedAt: '',
+              fullLoaded: false, lastFullRefreshMs: 0, rateLimitedUntilMs: 0, _rateLimitStrikes: 0,
+              quotaUsed: 0, quotaRemaining: 30, hourlyRequestLimit: 30, quotaResetSec: 0, quotaExhausted: false,
+              workspaceName: '', workspaceId: '', userName: '', userEmail: '', userId: '',
+              lastAutoStoppedId: '', pendingExportOverwritePath: '', pendingExportRequest: null,
+              note: '',
+              tagCsv(t) {{ return Model.toArray(t).join(','); }},
+              runAction(cmd) {{ calls.push(cmd); }},
+            }};
+            vm.createContext(ctx);
+            vm.runInContext([
+              extractFn('start'),
+              extractFn('stopAt'),
+              extractFn('discard'),
+              extractFn('splitRunning'),
+              extractFn('updateRunning'),
+              extractFn('continueEntry'),
+              extractFn('_applyQuotaAndPending'),
+              extractFn('clearAccountData'),
+            ].join('\\n'), ctx);
+
+            ctx.start('T', '', '', [], false);
+            ctx.splitRunning(0, '');
+            ctx.updateRunning('T2', '', '', [], false, 0, '');
+            ctx.continueEntry('old-1');
+            ctx.stopAt(0, '');
+            ctx.running = {{ id: 'srv-run-1', description: 'Work' }};
+            ctx.discard();
+
+            const expectedFlags = ['--expected-id', '--expected-id', '--expected-id', '--expected-running-id', '--expected-id', '--expected-id'];
+            if (calls.length !== expectedFlags.length) throw new Error('Unexpected call count: ' + calls.length);
+            for (let i = 0; i < calls.length; i++) {{
+              const idx = calls[i].indexOf(expectedFlags[i]);
+              if (idx === -1 || calls[i][idx + 1] !== 'srv-run-1') {{
+                throw new Error('Missing expected flag in call ' + i + ': ' + JSON.stringify(calls[i]));
+              }}
+            }}
+            ctx._applyQuotaAndPending({{ pendingCount: 1, pendingConflict: 'Conflict details' }});
+            if (ctx.pendingConflict !== 'Conflict details') throw new Error('pendingConflict not set');
+            ctx.clearAccountData();
+            if (ctx.pendingConflict !== '') throw new Error('pendingConflict not cleared');
+            """
+            proc = subprocess.run([node, "-e", script], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
 
 
 if __name__ == "__main__":

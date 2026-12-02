@@ -941,9 +941,11 @@ Panel {
             width: parent.width
             implicitHeight: pendingSyncRow.implicitHeight + Style.space(10)
             radius: Style.cornerRadius
-            color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.10)
+            readonly property bool hasConflict: clockify.pendingConflict !== ""
+            readonly property color bannerTone: hasConflict ? root.urgent : root.accent
+            color: Qt.rgba(bannerTone.r, bannerTone.g, bannerTone.b, 0.10)
             border.width: 1
-            border.color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.45)
+            border.color: Qt.rgba(bannerTone.r, bannerTone.g, bannerTone.b, 0.45)
 
             RowLayout {
               id: pendingSyncRow
@@ -954,7 +956,9 @@ Panel {
               Text {
                 Layout.fillWidth: true
                 textFormat: Text.PlainText
-                text: "󰅠  " + clockify.pendingCount + (clockify.pendingCount === 1 ? " change saved locally" : " changes saved locally") + " — will auto-sync when quota resets"
+                text: clockify.pendingConflict !== ""
+                  ? ("󰀦  " + clockify.pendingConflict)
+                  : ("󰅠  " + clockify.pendingCount + (clockify.pendingCount === 1 ? " change saved locally" : " changes saved locally") + " — will auto-sync when quota resets")
                 color: root.foreground
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
@@ -962,11 +966,11 @@ Panel {
               }
 
               Button {
-                text: "Sync Now"
+                text: clockify.pendingConflict !== "" ? "Retry Sync" : "Sync Now"
                 iconText: "󰑐"
                 bordered: true
                 enabled: !clockify.actionBusy && !clockify.refreshing
-                foreground: root.accent
+                foreground: clockify.pendingConflict !== "" ? root.urgent : root.accent
                 fontFamily: root.fontFamily
                 fontSize: Style.font.caption
                 onClicked: clockify.syncPending()

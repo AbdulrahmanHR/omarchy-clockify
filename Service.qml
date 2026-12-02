@@ -70,6 +70,7 @@ Item {
   property bool quotaExhausted: false
   property int pendingCount: 0
   property string pendingSummary: ""
+  property string pendingConflict: ""
 
   // Local Pomodoro session state
   property bool pomodoroRunning: false
@@ -249,6 +250,7 @@ Item {
   }
 
   function start(description, projectId, taskId, tagIds, billable) {
+    var expectedId = (running && running.id) ? String(running.id) : ""
     var cmd = [
       helperPath, "start",
       "--description", String(description || ""),
@@ -257,6 +259,7 @@ Item {
       "--tags", tagCsv(tagIds),
       billable ? "--billable" : "--no-billable"
     ]
+    if (expectedId !== "") cmd.push("--expected-id", expectedId)
     runAction(cmd, true)
   }
 
@@ -267,6 +270,7 @@ Item {
   function stopAt(minutesAgo, atTime) {
     if (!ready || actionProcess.running) return
     var prev = running
+    var expectedId = (prev && prev.id) ? String(prev.id) : ""
     if (!minutesAgo && !atTime) {
       running = null
       note = "Stopping timer…"
@@ -274,26 +278,33 @@ Item {
     var cmd = [helperPath, "stop"]
     if (minutesAgo && minutesAgo > 0) cmd.push("--minutes-ago", String(minutesAgo))
     if (atTime !== undefined && atTime !== null && String(atTime).trim() !== "") cmd.push("--at", String(atTime).trim())
+    if (expectedId !== "") cmd.push("--expected-id", expectedId)
     runAction(cmd, true, false, prev)
   }
 
   function discard() {
     if (!ready || actionProcess.running) return
     var prev = running
+    var expectedId = (prev && prev.id) ? String(prev.id) : ""
     running = null
     note = "Discarding timer…"
-    runAction([helperPath, "discard"], true, false, prev)
+    var cmd = [helperPath, "discard"]
+    if (expectedId !== "") cmd.push("--expected-id", expectedId)
+    runAction(cmd, true, false, prev)
   }
 
   function splitRunning(minutesAgo, atTime) {
+    var expectedId = (running && running.id) ? String(running.id) : ""
     var cmd = [helperPath, "split-running"]
     if (minutesAgo && minutesAgo > 0) cmd.push("--minutes-ago", String(minutesAgo))
     if (atTime !== undefined && atTime !== null && String(atTime).trim() !== "") cmd.push("--at", String(atTime).trim())
+    if (expectedId !== "") cmd.push("--expected-id", expectedId)
     runAction(cmd, true)
   }
 
   function updateRunning(description, projectId, taskId, tagIds, billable, adjustMinutes, startTime) {
     var prev = running
+    var expectedId = (prev && prev.id) ? String(prev.id) : ""
     var cleanTags = Model.toArray(tagIds)
     if (running && typeof running === "object") {
       var tagMap = {}
@@ -327,6 +338,7 @@ Item {
     if (startTime !== undefined && startTime !== null && String(startTime).trim() !== "") {
       cmd.push("--start", String(startTime).trim())
     }
+    if (expectedId !== "") cmd.push("--expected-id", expectedId)
     runAction(cmd, true, false, prev)
   }
 
@@ -347,7 +359,10 @@ Item {
 
   function continueEntry(entryId) {
     if (!entryId) return
-    runAction([helperPath, "continue-entry", "--id", String(entryId)], true)
+    var expectedRunningId = (running && running.id) ? String(running.id) : ""
+    var cmd = [helperPath, "continue-entry", "--id", String(entryId)]
+    if (expectedRunningId !== "") cmd.push("--expected-running-id", expectedRunningId)
+    runAction(cmd, true)
   }
 
   function duplicateEntry(entryId) {
@@ -674,6 +689,7 @@ Item {
     if (payload.quotaExhausted !== undefined) quotaExhausted = payload.quotaExhausted === true
     if (payload.pendingCount !== undefined) pendingCount = Number(payload.pendingCount)
     if (payload.pendingSummary !== undefined) pendingSummary = String(payload.pendingSummary || "")
+    if (payload.pendingConflict !== undefined) pendingConflict = String(payload.pendingConflict || "")
   }
 
   function _engageRateLimitBackoff(payload, msgText) {
@@ -716,6 +732,7 @@ Item {
     _rateLimitStrikes = 0
     pendingCount = 0
     pendingSummary = ""
+    pendingConflict = ""
     quotaUsed = 0
     quotaRemaining = hourlyRequestLimit
     quotaResetSec = 0
@@ -932,7 +949,7 @@ Item {
     id: pendingRetryTimer
     interval: 300000
     repeat: true
-    running: root.ready && root.isPrimaryMonitor && root.configured && root.pendingCount > 0
+    running: root.ready && root.isPrimaryMonitor && root.configured && root.pendingCount > 0 && root.pendingConflict === ""
     onTriggered: {
       if (!root.isRateLimited() && !root.refreshing && !root.actionBusy) {
         root.syncPending()
