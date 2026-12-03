@@ -1934,18 +1934,20 @@ class AuthIsolationTests(unittest.TestCase):
                         api.call.assert_not_called()
                         mock_stop.assert_not_called()
 
-                # Online cmd_stop with default expected_id == "" makes zero extra time_entries calls
+                # Online cmd_stop with default expected_id == "" fetches running entry and binds stop to its ID
                 api_plain_stop = mock.MagicMock()
                 api_plain_stop.credential = "k1"
                 api_plain_stop.auth_source = "api-key"
                 api_plain_stop.good_host = "1.2.3.4"
+                running_plain = {"id": "srv-run-1", "description": "Active", "billable": False, "tagIds": [], "timeInterval": {"start": stamp}}
                 with mock.patch.object(clockify, "open_client", return_value=(api_plain_stop, ident, "api-key")), \
-                     mock.patch.object(clockify, "time_entries") as mock_te, \
-                     mock.patch.object(clockify, "stop_running", return_value={"id": "srv-run-1", "timeInterval": {"start": stamp, "end": "2026-12-02T10:00:00Z"}}), \
+                     mock.patch.object(clockify, "time_entries", return_value=[running_plain]) as mock_te, \
+                     mock.patch.object(clockify, "stop_running", return_value={"id": "srv-run-1", "timeInterval": {"start": stamp, "end": "2026-12-02T10:00:00Z"}}) as mock_stop, \
                      mock.patch.object(clockify, "fast_mutation_snapshot", return_value={"ok": True, "configured": True}):
                     res_plain = clockify.cmd_stop(clockify.build_parser().parse_args(["stop"]))
                     self.assertTrue(res_plain["ok"])
-                    mock_te.assert_not_called()
+                    mock_te.assert_called_once_with(ident, api_plain_stop, {"in-progress": "true"})
+                    mock_stop.assert_called_once_with(ident, api_plain_stop, end_dt=None, entry=running_plain)
 
                 # main() surfaces 409 + pendingConflict in JSON when _flush_before_mutation hits conflict
                 clockify.enqueue_pending_op(clockify.load_config(), ident, fp, {
@@ -2056,6 +2058,297 @@ class AuthIsolationTests(unittest.TestCase):
             """
             proc = subprocess.run([node, "-e", script], capture_output=True, text=True, check=False)
             self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+
+    def test_v133_stop_running_uses_entry_bound_put_clamps_end_and_handles_404(self):
+        ident = clockify.Identity("u1", "w1", "Tester")
+        orig_entry = {
+            "id": "srv-run-1",
+            "description": "Deep work",
+            "billable": True,
+            "projectId": "p1",
+            "taskId": "t1",
+            "tagIds": ["g1", "g2"],
+            "timeInterval": {"start": "2026-12-03T10:00:00Z"},
+        }
+        api = mock.MagicMock()
+        api.call.return_value = {"id": "srv-run-1", "timeInterval": {"start": "2026-12-03T10:00:00Z", "end": "2026-12-03T10:05:00Z"}}
+        end_dt = datetime(2026, 12, 3, 10, 5, 0, tzinfo=timezone.utc)
+        res = clockify.stop_running(ident, api, end_dt=end_dt, entry=orig_entry)
+        self.assertEqual(res["id"], "srv-run-1")
+        api.call.assert_called_once_with(
+            "PUT",
+            "/workspaces/w1/time-entries/srv-run-1",
+            body={
+                "start": "2026-12-03T10:00:00Z",
+                "end": "2026-12-03T10:05:00Z",
+                "description": "Deep work",
+                "billable": True,
+                "tagIds": ["g1", "g2"],
+                "projectId": "p1",
+                "taskId": "t1",
+            },
+        )
+        self.assertNotEqual(api.call.call_args.args[0], "PATCH")
+
+        # Clamps end > start on clock skew or 1s-granularity tie
+        api_clamp = mock.MagicMock()
+        api_clamp.call.return_value = {"id": "srv-run-1"}
+        clockify.stop_running(ident, api_clamp, end_dt=datetime(2026, 12, 3, 9, 59, 58, tzinfo=timezone.utc), entry=orig_entry)
+        self.assertEqual(api_clamp.call.call_args.kwargs["body"]["end"], "2026-12-03T10:00:01Z")
+
+        api_subsec = mock.MagicMock()
+        api_subsec.call.return_value = {"id": "srv-run-1"}
+        clockify.stop_running(ident, api_subsec, end_dt=datetime(2026, 12, 3, 10, 0, 0, 400000, tzinfo=timezone.utc), entry=orig_entry)
+        self.assertEqual(api_subsec.call.call_args.kwargs["body"]["end"], "2026-12-03T10:00:01Z")
+
+        # 404 returns None; other ApiErrors propagate
+        api_404 = mock.MagicMock()
+        api_404.call.side_effect = clockify.ApiError("Not found", 404)
+        self.assertIsNone(clockify.stop_running(ident, api_404, end_dt=end_dt, entry=orig_entry))
+
+        api_500 = mock.MagicMock()
+        api_500.call.side_effect = clockify.ApiError("Server error", 500)
+        with self.assertRaises(clockify.ApiError) as err_ctx:
+            clockify.stop_running(ident, api_500, end_dt=end_dt, entry=orig_entry)
+        self.assertEqual(err_ctx.exception.code, 500)
+
+        # entry=None fetches in-progress and returns None when empty
+        api_empty = mock.MagicMock()
+        with mock.patch.object(clockify, "time_entries", return_value=[]):
+            self.assertIsNone(clockify.stop_running(ident, api_empty))
+            api_empty.call.assert_not_called()
+
+    def test_v133_queued_replay_stop_split_and_stop_before_start_use_bound_put(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            xdg = Path(tmp)
+            cfg_file = xdg / "omarchy" / "clockify.json"
+            cfg_file.parent.mkdir(parents=True)
+            cfg_file.write_text(json.dumps({"apiKey": "k1", "workspaceId": "w1"}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg), "CLOCKIFY_API_KEY": ""}, clear=False):
+                ident = clockify.Identity("u1", "w1", "Tester")
+                fp = clockify._credential_fingerprint("k1", "api-key")
+                start_stamp = "2026-12-03T10:00:00Z"
+                end_stamp = "2026-12-03T11:00:00Z"
+                srv_entry = {
+                    "id": "srv-run-1",
+                    "description": "Original work",
+                    "billable": True,
+                    "projectId": "p1",
+                    "taskId": "t1",
+                    "tagIds": ["g1"],
+                    "timeInterval": {"start": start_stamp},
+                }
+                cases = [
+                    (
+                        {"opId": "q-stop", "kind": "stop", "end": end_stamp, "targetEntryId": "srv-run-1", "queuedAt": end_stamp},
+                        [("PUT", "/workspaces/w1/time-entries/srv-run-1")],
+                    ),
+                    (
+                        {"opId": "q-split", "kind": "split-running", "targetEntryId": "srv-run-1", "splitAt": end_stamp, "newLocalId": "local:s2", "queuedAt": end_stamp},
+                        [("PUT", "/workspaces/w1/time-entries/srv-run-1"), ("POST", "/workspaces/w1/time-entries")],
+                    ),
+                    (
+                        {"opId": "q-start", "kind": "start", "localId": "local:s3", "stopBeforeStart": True, "stopTargetEntryId": "srv-run-1", "body": {"start": end_stamp, "description": "Next"}, "queuedAt": end_stamp},
+                        [("PUT", "/workspaces/w1/time-entries/srv-run-1"), ("POST", "/workspaces/w1/time-entries")],
+                    ),
+                ]
+                for op, expected_calls in cases:
+                    clockify.clear_pending()
+                    clockify.enqueue_pending_op(clockify.load_config(), ident, fp, op)
+                    api = mock.MagicMock()
+                    api.credential = "k1"
+                    api.auth_source = "api-key"
+                    api.call.return_value = {"id": "srv-res"}
+                    with mock.patch.object(clockify, "time_entries", return_value=[srv_entry]):
+                        res = clockify.flush_pending(clockify.load_config(), api, ident, "api-key")
+                    self.assertEqual(res["synced"], 1, msg=op["kind"])
+                    self.assertEqual(res["remaining"], 0, msg=op["kind"])
+                    actual_calls = [(c.args[0], c.args[1]) for c in api.call.call_args_list]
+                    self.assertEqual(actual_calls, expected_calls, msg=op["kind"])
+                    self.assertFalse(any(m == "PATCH" for m, _ in actual_calls), msg=op["kind"])
+
+    def test_v133_online_stop_split_start_continue_entry_bound_put_and_expected_id_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            xdg = Path(tmp)
+            cfg_file = xdg / "omarchy" / "clockify.json"
+            cfg_file.parent.mkdir(parents=True)
+            cfg_file.write_text(json.dumps({"apiKey": "k1", "workspaceId": "w1"}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg), "CLOCKIFY_API_KEY": ""}, clear=False):
+                ident = clockify.Identity("u1", "w1", "Tester")
+                fp = clockify._credential_fingerprint("k1", "api-key")
+                stamp = "2026-12-03T09:00:00Z"
+                fixed_now = datetime(2026, 12, 3, 10, 0, 0, tzinfo=timezone.utc)
+                running_1 = {
+                    "id": "srv-run-1",
+                    "description": "Original",
+                    "billable": True,
+                    "projectId": "p1",
+                    "tagIds": ["g1"],
+                    "timeInterval": {"start": stamp},
+                }
+                running_2 = {
+                    "id": "srv-run-2",
+                    "description": "Replacement",
+                    "billable": False,
+                    "tagIds": [],
+                    "timeInterval": {"start": stamp},
+                }
+                old_entry = {
+                    "id": "old-1",
+                    "description": "Previous task",
+                    "billable": False,
+                    "projectId": "p1",
+                    "tagIds": [],
+                    "timeInterval": {"start": "2026-12-03T07:00:00Z", "end": "2026-12-03T08:00:00Z"},
+                }
+
+                with mock.patch.object(clockify, "now_utc", return_value=fixed_now):
+                    # 1. Online cmd_stop and cmd_split_running issue PUT to verified entry ID (no PATCH)
+                    for cmd_fn, argv, exp_calls in (
+                        (
+                            clockify.cmd_stop,
+                            ["stop", "--expected-id", "srv-run-1"],
+                            [("PUT", "/workspaces/w1/time-entries/srv-run-1")],
+                        ),
+                        (
+                            clockify.cmd_split_running,
+                            ["split-running", "--expected-id", "srv-run-1", "--minutes-ago", "10"],
+                            [("PUT", "/workspaces/w1/time-entries/srv-run-1"), ("POST", "/workspaces/w1/time-entries")],
+                        ),
+                    ):
+                        api = mock.MagicMock()
+                        api.credential = "k1"
+                        api.auth_source = "api-key"
+                        api.good_host = "1.2.3.4"
+                        api.call.return_value = {"id": "srv-res", "timeInterval": {"start": stamp, "end": "2026-12-03T10:00:00Z"}}
+                        with mock.patch.object(clockify, "open_client", return_value=(api, ident, "api-key")), \
+                             mock.patch.object(clockify, "time_entries", return_value=[running_1]), \
+                             mock.patch.object(clockify, "fast_mutation_snapshot", return_value={"ok": True, "configured": True}):
+                            res = cmd_fn(clockify.build_parser().parse_args(argv))
+                            self.assertTrue(res["ok"], msg=argv)
+                            actual = [(c.args[0], c.args[1]) for c in api.call.call_args_list]
+                            self.assertEqual(actual, exp_calls, msg=argv)
+
+                    # cmd_stop returns error when nothing is running on server
+                    api_none = mock.MagicMock()
+                    api_none.credential = "k1"
+                    api_none.auth_source = "api-key"
+                    with mock.patch.object(clockify, "open_client", return_value=(api_none, ident, "api-key")), \
+                         mock.patch.object(clockify, "time_entries", return_value=[]), \
+                         mock.patch.object(clockify, "fast_mutation_snapshot", return_value={"ok": True, "configured": True}):
+                        res_none = clockify.cmd_stop(clockify.build_parser().parse_args(["stop"]))
+                        self.assertEqual(res_none["error"], "No timer is running")
+                        api_none.call.assert_not_called()
+
+                    # 2. Online cmd_start with --expected-id: mismatch -> 409; match -> PUT then POST; none -> POST only
+                    api_start_bad = mock.MagicMock()
+                    api_start_bad.credential = "k1"
+                    api_start_bad.auth_source = "api-key"
+                    with mock.patch.object(clockify, "open_client", return_value=(api_start_bad, ident, "api-key")), \
+                         mock.patch.object(clockify, "time_entries", return_value=[running_2]):
+                        with self.assertRaises(clockify.ApiError) as err_start:
+                            clockify.cmd_start(clockify.build_parser().parse_args(["start", "--description", "New", "--expected-id", "srv-run-1"]))
+                        self.assertEqual(err_start.exception.code, 409)
+                        api_start_bad.call.assert_not_called()
+
+                    api_start_ok = mock.MagicMock()
+                    api_start_ok.credential = "k1"
+                    api_start_ok.auth_source = "api-key"
+                    api_start_ok.good_host = "1.2.3.4"
+                    api_start_ok.call.return_value = {"id": "srv-new", "timeInterval": {"start": "2026-12-03T10:00:00Z"}}
+                    with mock.patch.object(clockify, "open_client", return_value=(api_start_ok, ident, "api-key")), \
+                         mock.patch.object(clockify, "time_entries", return_value=[running_1]), \
+                         mock.patch.object(clockify, "fast_mutation_snapshot", return_value={"ok": True, "configured": True}):
+                        res_start_ok = clockify.cmd_start(clockify.build_parser().parse_args(["start", "--description", "New", "--expected-id", "srv-run-1"]))
+                        self.assertTrue(res_start_ok["ok"])
+                        self.assertEqual(
+                            [(c.args[0], c.args[1]) for c in api_start_ok.call.call_args_list],
+                            [("PUT", "/workspaces/w1/time-entries/srv-run-1"), ("POST", "/workspaces/w1/time-entries")],
+                        )
+
+                    api_start_idle = mock.MagicMock()
+                    api_start_idle.credential = "k1"
+                    api_start_idle.auth_source = "api-key"
+                    api_start_idle.good_host = "1.2.3.4"
+                    api_start_idle.call.return_value = {"id": "srv-new", "timeInterval": {"start": "2026-12-03T10:00:00Z"}}
+                    with mock.patch.object(clockify, "open_client", return_value=(api_start_idle, ident, "api-key")), \
+                         mock.patch.object(clockify, "time_entries", return_value=[]), \
+                         mock.patch.object(clockify, "fast_mutation_snapshot", return_value={"ok": True, "configured": True}):
+                        res_start_idle = clockify.cmd_start(clockify.build_parser().parse_args(["start", "--description", "New", "--expected-id", "srv-run-1"]))
+                        self.assertTrue(res_start_idle["ok"])
+                        self.assertEqual(
+                            [(c.args[0], c.args[1]) for c in api_start_idle.call.call_args_list],
+                            [("POST", "/workspaces/w1/time-entries")],
+                        )
+
+                    # If server has no running timer and POST hits 429, queued op has stopBeforeStart=False
+                    clockify.clear_pending()
+                    api_start_429 = mock.MagicMock()
+                    api_start_429.credential = "k1"
+                    api_start_429.auth_source = "api-key"
+                    api_start_429.call.side_effect = clockify.ApiError("Free plan limit", 429, retry_after=300)
+                    with mock.patch.object(clockify, "open_client", return_value=(api_start_429, ident, "api-key")), \
+                         mock.patch.object(clockify, "time_entries", return_value=[]):
+                        res_q = clockify.cmd_start(clockify.build_parser().parse_args(["start", "--description", "New", "--expected-id", "srv-run-1"]))
+                        self.assertTrue(res_q["queued"])
+                        ops = clockify.load_pending("w1", user_id="u1", auth_fingerprint=fp)
+                        self.assertFalse(ops[0]["stopBeforeStart"])
+                    clockify.clear_pending()
+
+                    # 3. Online cmd_continue_entry with --expected-running-id: mismatch -> 409; match -> GET+PUT+POST; none -> GET+POST
+                    api_cont_bad = mock.MagicMock()
+                    api_cont_bad.credential = "k1"
+                    api_cont_bad.auth_source = "api-key"
+                    with mock.patch.object(clockify, "open_client", return_value=(api_cont_bad, ident, "api-key")), \
+                         mock.patch.object(clockify, "time_entries", return_value=[running_2]):
+                        with self.assertRaises(clockify.ApiError) as err_cont:
+                            clockify.cmd_continue_entry(clockify.build_parser().parse_args(["continue-entry", "--id", "old-1", "--expected-running-id", "srv-run-1"]))
+                        self.assertEqual(err_cont.exception.code, 409)
+                        api_cont_bad.call.assert_not_called()
+
+                    api_cont_ok = mock.MagicMock()
+                    api_cont_ok.credential = "k1"
+                    api_cont_ok.auth_source = "api-key"
+                    api_cont_ok.good_host = "1.2.3.4"
+                    api_cont_ok.call.side_effect = [
+                        old_entry,
+                        {"id": "srv-run-1", "timeInterval": {"start": stamp, "end": "2026-12-03T10:00:00Z"}},
+                        {"id": "srv-cont-new", "timeInterval": {"start": "2026-12-03T10:00:00Z"}},
+                    ]
+                    with mock.patch.object(clockify, "open_client", return_value=(api_cont_ok, ident, "api-key")), \
+                         mock.patch.object(clockify, "time_entries", return_value=[running_1]), \
+                         mock.patch.object(clockify, "fast_mutation_snapshot", return_value={"ok": True, "configured": True}):
+                        res_cont_ok = clockify.cmd_continue_entry(clockify.build_parser().parse_args(["continue-entry", "--id", "old-1", "--expected-running-id", "srv-run-1"]))
+                        self.assertTrue(res_cont_ok["ok"])
+                        self.assertEqual(
+                            [(c.args[0], c.args[1]) for c in api_cont_ok.call.call_args_list],
+                            [
+                                ("GET", "/workspaces/w1/time-entries/old-1"),
+                                ("PUT", "/workspaces/w1/time-entries/srv-run-1"),
+                                ("POST", "/workspaces/w1/time-entries"),
+                            ],
+                        )
+
+                    api_cont_idle = mock.MagicMock()
+                    api_cont_idle.credential = "k1"
+                    api_cont_idle.auth_source = "api-key"
+                    api_cont_idle.good_host = "1.2.3.4"
+                    api_cont_idle.call.side_effect = [
+                        old_entry,
+                        {"id": "srv-cont-new", "timeInterval": {"start": "2026-12-03T10:00:00Z"}},
+                    ]
+                    with mock.patch.object(clockify, "open_client", return_value=(api_cont_idle, ident, "api-key")), \
+                         mock.patch.object(clockify, "time_entries", return_value=[]), \
+                         mock.patch.object(clockify, "fast_mutation_snapshot", return_value={"ok": True, "configured": True}):
+                        res_cont_idle = clockify.cmd_continue_entry(clockify.build_parser().parse_args(["continue-entry", "--id", "old-1", "--expected-running-id", "srv-run-1"]))
+                        self.assertTrue(res_cont_idle["ok"])
+                        self.assertEqual(
+                            [(c.args[0], c.args[1]) for c in api_cont_idle.call.call_args_list],
+                            [
+                                ("GET", "/workspaces/w1/time-entries/old-1"),
+                                ("POST", "/workspaces/w1/time-entries"),
+                            ],
+                        )
 
 
 if __name__ == "__main__":

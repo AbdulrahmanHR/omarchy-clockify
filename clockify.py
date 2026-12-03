@@ -1972,9 +1972,9 @@ def _require_matching_running_entry(
 def _replay_single_op(ident, api, op):
     kind = str(op.get("kind") or "")
     if kind == "stop":
-        _require_matching_running_entry(ident, api, op, "stop timer")
+        existing = _require_matching_running_entry(ident, api, op, "stop timer")
         end_dt = parse_stamp(op.get("end")) or now_utc()
-        stop_running(ident, api, end_dt=end_dt)
+        stop_running(ident, api, end_dt=end_dt, entry=existing)
         return
     if kind == "discard":
         existing = _require_matching_running_entry(ident, api, op, "discard timer")
@@ -2000,7 +2000,7 @@ def _replay_single_op(ident, api, op):
             )
             if matched is not None:
                 stop_dt = parse_stamp(body.get("start")) or now_utc()
-                stop_running(ident, api, end_dt=stop_dt)
+                stop_running(ident, api, end_dt=stop_dt, entry=matched)
             op["stopBeforeStart"] = False
             op.pop("stopTargetEntryId", None)
             op.pop("stopTargetDescription", None)
@@ -2016,7 +2016,7 @@ def _replay_single_op(ident, api, op):
         existing = _require_matching_running_entry(ident, api, op, "split timer")
         split_at = str(op.get("splitAt") or utc_stamp(now_utc()))
         split_dt = parse_stamp(split_at) or now_utc()
-        stop_running(ident, api, end_dt=split_dt)
+        stop_running(ident, api, end_dt=split_dt, entry=existing)
         new_body = {
             "start": split_at,
             "description": str(existing.get("description") or "").strip(),
@@ -2231,12 +2231,48 @@ def fast_mutation_snapshot(
     return payload
 
 
-def stop_running(ident, api, end_dt=None):
+def _build_stop_put_body(entry, end_dt=None, clamp_end=True):
+    orig_start_str = (entry.get("timeInterval") or {}).get("start") or entry.get("start")
+    orig_start = parse_stamp(orig_start_str)
+    effective_end = end_dt or now_utc()
+    if clamp_end and orig_start is not None and (
+        effective_end <= orig_start or utc_stamp(effective_end) <= utc_stamp(orig_start)
+    ):
+        effective_end = orig_start + timedelta(seconds=1)
+    body = {
+        "start": str(orig_start_str or (utc_stamp(orig_start) if orig_start is not None else "")),
+        "end": utc_stamp(effective_end),
+        "description": str(entry.get("description") or ""),
+        "billable": bool(entry.get("billable")),
+        "tagIds": [str(t) for t in (entry.get("tagIds") or []) if t],
+    }
+    if not body["tagIds"] and isinstance(entry.get("tags"), list):
+        body["tagIds"] = [str(t.get("id") or "") for t in entry["tags"] if isinstance(t, dict) and t.get("id")]
+    project_obj = entry.get("project") if isinstance(entry.get("project"), dict) else {}
+    project_id = str(entry.get("projectId") or project_obj.get("id") or "")
+    if project_id:
+        body["projectId"] = project_id
+        task_obj = entry.get("task") if isinstance(entry.get("task"), dict) else {}
+        task_id = str(entry.get("taskId") or task_obj.get("id") or "")
+        if task_id:
+            body["taskId"] = task_id
+    return body
+
+
+def stop_running(ident, api, end_dt=None, entry=None):
+    if entry is None:
+        running_entries = time_entries(ident, api, {"in-progress": "true"})
+        if not running_entries:
+            return None
+        entry = running_entries[0]
+    entry_id = str(entry.get("id") or "").strip()
+    if not entry_id:
+        return None
     try:
         res = api.call(
-            "PATCH",
-            "/workspaces/%s/user/%s/time-entries" % (ident.workspace_id, ident.user_id),
-            body={"end": utc_stamp(end_dt or now_utc())},
+            "PUT",
+            "/workspaces/%s/time-entries/%s" % (ident.workspace_id, entry_id),
+            body=_build_stop_put_body(entry, end_dt=end_dt, clamp_end=True),
         )
         return res if isinstance(res, dict) else {}
     except ApiError as error:
@@ -2584,8 +2620,10 @@ def cmd_start(args):
     elif _bool_pref(config, "defaultBillable", False):
         body["billable"] = True
 
+    fetched_running = None
     stopped_raw = None
     stopped_on_server = False
+    checked_no_server_running = False
     expected_id = _clean_expected_id(getattr(args, "expected_id", ""))
     overlaid = _cached_state_with_overlay(config, ident, source, auth_fp)
     has_local_running = isinstance(overlaid.get("running"), dict) and str((overlaid.get("running") or {}).get("id") or "").startswith("local:")
@@ -2594,8 +2632,15 @@ def cmd_start(args):
         overlaid = _cached_state_with_overlay(config, ident, source, auth_fp)
         has_local_running = isinstance(overlaid.get("running"), dict) and str((overlaid.get("running") or {}).get("id") or "").startswith("local:")
         if not has_local_running:
-            stopped_raw = stop_running(ident, api)
-            stopped_on_server = True
+            running_entries = time_entries(ident, api, {"in-progress": "true"})
+            fetched_running = running_entries[0] if running_entries else None
+            if fetched_running is not None:
+                if expected_id and str(fetched_running.get("id") or "") != expected_id:
+                    _raise_running_mismatch("start timer", expected_id, fetched_running)
+                stopped_raw = stop_running(ident, api, entry=fetched_running)
+                stopped_on_server = True
+            else:
+                checked_no_server_running = True
         created_raw = api.call("POST", "/workspaces/%s/time-entries" % ident.workspace_id, body=body)
     except ApiError as err:
         if err.code != 429:
@@ -2604,10 +2649,11 @@ def cmd_start(args):
         if stopped_on_server and stopped_raw:
             _persist_stopped_entry_to_cache(config, api, ident, source, auth_fp, stopped_raw)
         _save_start_defaults(config, args, project_id)
-        stop_before = (not stopped_on_server) and (overlaid.get("running") is not None or bool(expected_id))
+        stop_before = (not stopped_on_server) and (not checked_no_server_running) and (overlaid.get("running") is not None or bool(expected_id))
         stop_target_id, stop_target_desc = (
             _resolve_running_target(
                 expected_id,
+                fetched_entry=fetched_running,
                 cached_running=overlaid.get("running") if isinstance(overlaid.get("running"), dict) else None,
             )
             if stop_before
@@ -2697,19 +2743,18 @@ def cmd_stop(args):
     fetched_running = None
     try:
         _flush_before_mutation(config, api, ident, source, auth_fp)
-        if at_val or mins_ago > 0 or expected_id:
-            running_entries = time_entries(ident, api, {"in-progress": "true"})
-            if not running_entries:
-                payload = fast_mutation_snapshot(config, api, ident, auth_source=source, running_raw=None)
-                payload["error"] = "No timer is running"
-                return payload
-            fetched_running = running_entries[0]
-            if expected_id and str(fetched_running.get("id") or "") != expected_id:
-                _raise_running_mismatch("stop timer", expected_id, fetched_running)
-            if at_val or mins_ago > 0:
-                orig_start = parse_stamp((fetched_running.get("timeInterval") or {}).get("start"))
-                end_dt = _compute_stop_dt(orig_start)
-        stopped_raw = stop_running(ident, api, end_dt=end_dt)
+        running_entries = time_entries(ident, api, {"in-progress": "true"})
+        if not running_entries:
+            payload = fast_mutation_snapshot(config, api, ident, auth_source=source, running_raw=None)
+            payload["error"] = "No timer is running"
+            return payload
+        fetched_running = running_entries[0]
+        if expected_id and str(fetched_running.get("id") or "") != expected_id:
+            _raise_running_mismatch("stop timer", expected_id, fetched_running)
+        if at_val or mins_ago > 0:
+            orig_start = parse_stamp((fetched_running.get("timeInterval") or {}).get("start"))
+            end_dt = _compute_stop_dt(orig_start)
+        stopped_raw = stop_running(ident, api, end_dt=end_dt, entry=fetched_running)
     except ApiError as err:
         if err.code != 429:
             raise
@@ -2886,7 +2931,7 @@ def cmd_split_running(args):
             _raise_running_mismatch("split timer", expected_id, existing)
         orig_start = parse_stamp((existing.get("timeInterval") or {}).get("start"))
         split_dt = _compute_split_dt(orig_start)
-        stopped_raw = stop_running(ident, api, end_dt=split_dt)
+        stopped_raw = stop_running(ident, api, end_dt=split_dt, entry=existing)
         stopped_on_server = True
         new_body = {
             "start": utc_stamp(split_dt),
@@ -3227,8 +3272,10 @@ def cmd_continue_entry(args):
         return b
 
     existing = None
+    fetched_running = None
     stopped_raw = None
     stopped_on_server = False
+    checked_no_server_running = False
     body = None
     try:
         if str(args.id).startswith("local:"):
@@ -3238,11 +3285,19 @@ def cmd_continue_entry(args):
         _flush_before_mutation(config, api, ident, source, auth_fp)
         overlaid = _cached_state_with_overlay(config, ident, source, auth_fp)
         has_local_running = isinstance(overlaid.get("running"), dict) and str((overlaid.get("running") or {}).get("id") or "").startswith("local:")
+        if not has_local_running:
+            running_entries = time_entries(ident, api, {"in-progress": "true"})
+            fetched_running = running_entries[0] if running_entries else None
+            if fetched_running is not None and expected_running_id and str(fetched_running.get("id") or "") != expected_running_id:
+                _raise_running_mismatch("continue timer", expected_running_id, fetched_running)
         if existing is None:
             existing = api.call("GET", "/workspaces/%s/time-entries/%s" % (ident.workspace_id, args.id)) or {}
         if not has_local_running:
-            stopped_raw = stop_running(ident, api)
-            stopped_on_server = True
+            if fetched_running is not None:
+                stopped_raw = stop_running(ident, api, entry=fetched_running)
+                stopped_on_server = True
+            else:
+                checked_no_server_running = True
         body = _build_continue_body(existing)
         created_raw = api.call("POST", "/workspaces/%s/time-entries" % ident.workspace_id, body=body)
     except ApiError as err:
@@ -3258,10 +3313,11 @@ def cmd_continue_entry(args):
                 raise
         if stopped_on_server and stopped_raw:
             _persist_stopped_entry_to_cache(config, api, ident, source, auth_fp, stopped_raw)
-        stop_before = (not stopped_on_server) and (overlaid.get("running") is not None or bool(expected_running_id))
+        stop_before = (not stopped_on_server) and (not checked_no_server_running) and (overlaid.get("running") is not None or bool(expected_running_id))
         stop_target_id, stop_target_desc = (
             _resolve_running_target(
                 expected_running_id,
+                fetched_entry=fetched_running,
                 cached_running=overlaid.get("running") if isinstance(overlaid.get("running"), dict) else None,
             )
             if stop_before
