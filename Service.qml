@@ -71,6 +71,8 @@ Item {
   property int pendingCount: 0
   property string pendingSummary: ""
   property string pendingConflict: ""
+  // Entries that may be an unconfirmed create (shown with the conflict); the user decides.
+  property var pendingCandidates: []
 
   // Local Pomodoro session state
   property bool pomodoroRunning: false
@@ -181,13 +183,22 @@ Item {
     }
   }
 
-  // userRetry: the user explicitly pressed Retry Sync on a conflict. Only then may the helper
-  // re-send a create it could not confirm, or apply an untracked pre-1.3.6 edit.
+  // userRetry: the user explicitly pressed Retry Sync on the conflict shown. Only then may the
+  // helper re-send a create it could not confirm (if no new candidate appeared), or apply an
+  // untracked pre-1.3.6 edit.
   function syncPending(userRetry) {
     if (!ready) return
     var cmd = [helperPath, "sync-pending"]
     if (userRetry === true) cmd.push("--user-retry")
     runAction(cmd, true)
+  }
+
+  // The user confirmed that this listed Clockify entry is the one their unconfirmed create made.
+  function adoptPendingEntry(entryId) {
+    if (!ready) return
+    var id = String(entryId || "")
+    if (id === "") return
+    runAction([helperPath, "sync-pending", "--adopt-entry", id], true)
   }
 
   function clearPending() {
@@ -713,6 +724,7 @@ Item {
     if (payload.pendingCount !== undefined) pendingCount = Number(payload.pendingCount)
     if (payload.pendingSummary !== undefined) pendingSummary = String(payload.pendingSummary || "")
     if (payload.pendingConflict !== undefined) pendingConflict = String(payload.pendingConflict || "")
+    if (payload.pendingCandidates !== undefined) pendingCandidates = Array.isArray(payload.pendingCandidates) ? payload.pendingCandidates : []
   }
 
   function _engageRateLimitBackoff(payload, msgText) {
@@ -756,6 +768,7 @@ Item {
     pendingCount = 0
     pendingSummary = ""
     pendingConflict = ""
+    pendingCandidates = []
     quotaUsed = 0
     quotaRemaining = hourlyRequestLimit
     quotaResetSec = 0

@@ -961,7 +961,7 @@ Panel {
           Rectangle {
             visible: clockify.configured && clockify.pendingCount > 0
             width: parent.width
-            implicitHeight: pendingSyncRow.implicitHeight + Style.space(10)
+            implicitHeight: pendingSyncCol.implicitHeight + Style.space(10)
             radius: Style.cornerRadius
             readonly property bool hasConflict: clockify.pendingConflict !== ""
             readonly property color bannerTone: hasConflict ? root.urgent : root.accent
@@ -969,10 +969,17 @@ Panel {
             border.width: 1
             border.color: Qt.rgba(bannerTone.r, bannerTone.g, bannerTone.b, 0.45)
 
+            Column {
+              id: pendingSyncCol
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.top: parent.top
+              anchors.margins: Style.space(6)
+              spacing: Style.space(4)
+
             RowLayout {
               id: pendingSyncRow
-              anchors.fill: parent
-              anchors.margins: Style.space(6)
+              width: parent.width
               spacing: Style.space(6)
 
               Text {
@@ -1007,6 +1014,23 @@ Panel {
                 fontSize: Style.font.caption
                 onClicked: clockify.clearPending()
               }
+            }
+
+            // One explicit "this is my entry" action per candidate of an unconfirmed create.
+            Repeater {
+              model: clockify.pendingConflict !== "" ? clockify.pendingCandidates : []
+              delegate: Button {
+                required property var modelData
+                width: Math.min(implicitWidth, pendingSyncCol.width)
+                text: "Use " + String(modelData.label || modelData.id)
+                bordered: true
+                enabled: !clockify.actionBusy && !clockify.refreshing
+                foreground: root.accent
+                fontFamily: root.fontFamily
+                fontSize: Style.font.caption
+                onClicked: clockify.adoptPendingEntry(String(modelData.id))
+              }
+            }
             }
           }
 

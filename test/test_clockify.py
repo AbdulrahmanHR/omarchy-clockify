@@ -2784,8 +2784,8 @@ class AuthIsolationTests(unittest.TestCase):
         self.assertEqual(res_post["id"], "created-1")
         self.assertEqual(mock_open2.call_count, 2)
 
-        # 5. Reused connection RemoteDisconnected on GET/PUT/DELETE DOES retry and succeed
-        for method in ("GET", "PUT", "DELETE"):
+        # 5. Reused connection RemoteDisconnected on GET (a read) DOES retry and succeed
+        for method in ("GET",):
             api_idem = clockify.Api("k1", addresses=[addr1])
             stale_conn = mock.MagicMock()
             stale_conn.request.side_effect = http.client.RemoteDisconnected("stale")
@@ -2798,6 +2798,47 @@ class AuthIsolationTests(unittest.TestCase):
                 res_idem = api_idem.call(method, "/workspaces/w1/time-entries/e1")
             self.assertEqual(res_idem, {"ok": True}, msg=method)
             mock_open_idem.assert_called_once()
+
+        # 6. v1.3.7: PUT/DELETE/PATCH writes are never re-sent once the request may have been sent
+        for method in ("PUT", "DELETE", "PATCH"):
+            api_w = clockify.Api("k1", addresses=[addr1, addr2])
+            stale_w = mock.MagicMock()
+            stale_w.request.side_effect = http.client.RemoteDisconnected("stale")
+            api_w.connection = stale_w
+            api_w.address = addr1
+            with mock.patch.object(api_w, "_open") as mock_open_w:
+                with self.assertRaises(clockify.ApiError) as err_w:
+                    api_w.call(method, "/workspaces/w1/time-entries/e1", body={"description": "x"})
+            self.assertTrue(err_w.exception.ambiguous, msg=method)
+            mock_open_w.assert_not_called()
+            stale_w.request.assert_called_once()
+            # A timeout after sending: one request only, no failover to the second address.
+            api_t = clockify.Api("k1", addresses=[addr1, addr2])
+            conn_t = mock.MagicMock()
+            conn_t.getresponse.side_effect = TimeoutError("timed out")
+            with mock.patch.object(api_t, "_open", return_value=conn_t) as mock_open_t:
+                with self.assertRaises(clockify.ApiError) as err_t:
+                    api_t.call(method, "/workspaces/w1/time-entries/e1", body={"description": "x"})
+            self.assertTrue(err_t.exception.ambiguous, msg=method)
+            mock_open_t.assert_called_once()
+            conn_t.request.assert_called_once()
+            # 502 after sending a write is ambiguous too.
+            api_g = clockify.Api("k1", addresses=[addr1])
+            conn_g = mock.MagicMock()
+            conn_g.getresponse.return_value = _make_response(502, {"message": "bad gateway"})
+            with mock.patch.object(api_g, "_open", return_value=conn_g), \
+                 mock.patch.object(clockify, "record_workspace_request"):
+                with self.assertRaises(clockify.ApiError) as err_g:
+                    api_g.call(method, "/workspaces/w1/time-entries/e1", body={"description": "x"})
+            self.assertTrue(err_g.exception.ambiguous, msg=method)
+        # Pre-connect failure on a write still fails over (nothing was sent).
+        api_pc = clockify.Api("k1", addresses=[addr1, addr2])
+        conn_pc = mock.MagicMock()
+        conn_pc.getresponse.return_value = _make_response(200, {"id": "e1"})
+        with mock.patch.object(api_pc, "_open", side_effect=[OSError("connect refused"), conn_pc]) as mock_open_pc, \
+             mock.patch.object(clockify, "record_workspace_request"):
+            self.assertEqual(api_pc.call("PUT", "/workspaces/w1/time-entries/e1", body={})["id"], "e1")
+        self.assertEqual(mock_open_pc.call_count, 2)
 
     def test_v134_flush_pending_reconciles_ambiguous_creates(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2881,7 +2922,9 @@ class AuthIsolationTests(unittest.TestCase):
                     saved_after_err = clockify.load_pending("w1", user_id="u1", auth_fingerprint=fp)
                     self.assertTrue(saved_after_err[0].get("createAmbiguous"), msg=label)
 
-                    # Reconciliation finds created entry -> pops op WITHOUT issuing POST
+                    # v1.3.7: a new matching entry is only a candidate. It is listed in a conflict
+                    # (never adopted automatically); the op completes WITHOUT a POST only after the
+                    # user confirms "this is my entry".
                     server_created = {
                         "id": "srv-created-" + label,
                         "description": expected_body["description"],
@@ -2897,10 +2940,20 @@ class AuthIsolationTests(unittest.TestCase):
                     api_found = mock.MagicMock()
                     api_found.credential = "k1"
                     api_found.auth_source = "api-key"
-                    api_found.call.return_value = [server_created]
+                    api_found.call.side_effect = lambda method, path, body=None, params=None, no_resend=False: (
+                        dict(server_created) if path.endswith("/time-entries/" + server_created["id"]) else [server_created]
+                    )
                     res_found = clockify.flush_pending(clockify.load_config(), api_found, ident, "api-key")
-                    self.assertEqual(res_found["synced"], 1, msg=label)
-                    self.assertEqual(res_found["remaining"], 0, msg=label)
+                    self.assertTrue(res_found["conflict"], msg=label)
+                    self.assertEqual(res_found["synced"], 0, msg=label)
+                    self.assertEqual(res_found["remaining"], 1, msg=label)
+                    listed = clockify.load_pending("w1", user_id="u1", auth_fingerprint=fp)[0]
+                    self.assertEqual([c["id"] for c in listed.get("createCandidates") or []], [server_created["id"]], msg=label)
+                    res_adopt = clockify.flush_pending(
+                        clockify.load_config(), api_found, ident, "api-key", adopt_entry_id=server_created["id"]
+                    )
+                    self.assertEqual(res_adopt["synced"], 1, msg=label)
+                    self.assertEqual(res_adopt["remaining"], 0, msg=label)
                     self.assertFalse(any(c.args[0] == "POST" for c in api_found.call.call_args_list), msg=label)
 
                 # Case B (v1.3.6): no new matching entry -> surfaced as a conflict, never re-POSTed
@@ -3054,6 +3107,18 @@ class V135RaceTests(unittest.TestCase):
 
     def _flush(self, api):
         return clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key")
+
+    def _confirm_listed_candidate(self, api, expected_id):
+        """v1.3.7: an unconfirmed create is never adopted automatically. The flush lists the match
+        as a candidate (conflict, no write); the user then confirms it and the queue continues."""
+        res = self._flush(api)
+        self.assertTrue(res["conflict"], msg=res)
+        self.assertEqual(res["synced"], 0)
+        self.assertEqual(api.writes(), [])
+        head = self._pending()[0]
+        self.assertTrue(head["createUnresolved"])
+        self.assertEqual([c["id"] for c in head["createCandidates"]], [expected_id])
+        return clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", adopt_entry_id=expected_id)
 
     # ---- Finding 1: confirmation bound to the displayed entry ID -------------------------------
 
@@ -3296,7 +3361,8 @@ class V135RaceTests(unittest.TestCase):
         self.assertEqual(len(created), 1)
         api.call = orig_call
         api.calls.clear()
-        res = self._flush(api)
+        created_id = created[0]["id"]
+        res = self._confirm_listed_candidate(api, created_id)
         self.assertEqual(res["remaining"], 0)
         self.assertEqual(api.writes("POST"), [])
         self.assertEqual(len([e for e in api.entries.values() if e.get("description") == "Next"]), 1)
@@ -3318,7 +3384,7 @@ class V135RaceTests(unittest.TestCase):
         self.assertTrue(self._pending()[0]["createAmbiguous"])
         api.call = orig_call
         api.calls.clear()
-        self.assertEqual(self._flush(api)["remaining"], 0)
+        self.assertEqual(self._confirm_listed_candidate(api, list(api.entries)[0])["remaining"], 0)
         self.assertEqual(api.writes("POST"), [])
         self.assertEqual(len(api.entries), 1)
 
@@ -3366,7 +3432,7 @@ class V135RaceTests(unittest.TestCase):
         self.assertTrue(self._pending()[0]["createAmbiguous"])
         api.call = orig_call
         api.calls.clear()
-        self.assertEqual(self._flush(api)["remaining"], 0)
+        self.assertEqual(self._confirm_listed_candidate(api, list(api.entries)[0])["remaining"], 0)
         self.assertEqual(api.writes("POST"), [])
         self.assertEqual(len(api.entries), 1)
 
@@ -3436,10 +3502,11 @@ class V135RaceTests(unittest.TestCase):
         self.assertTrue(ops[0]["createAmbiguous"])
         self.assertEqual([o["kind"] for o in ops], ["start", "update-running", "stop"])
         self.assertTrue(all(o.get("targetLocalId") == "local:L" for o in ops[1:]))
-        # The create did reach Clockify: reconcile, rebind, then edit + stop the same entry; no duplicate.
+        # The create did reach Clockify: the user confirms the listed entry, then the bound edit + stop
+        # apply to that same entry; no duplicate. Before confirmation nothing touches it.
         api = FakeClockify([{"id": "srv-L", "description": "Maybe created", "billable": False, "tagIds": [],
                              "timeInterval": {"start": "2026-12-04T11:00:00Z", "end": None}}])
-        res = self._flush(api)
+        res = self._confirm_listed_candidate(api, "srv-L")
         self.assertEqual(res["remaining"], 0, msg=res)
         self.assertEqual(api.writes("POST"), [])
         self.assertEqual(api.entries["srv-L"]["description"], "Renamed")
@@ -3523,7 +3590,7 @@ class V136RaceTests(unittest.TestCase):
         self.assertEqual(api.entries["srv-twin"]["description"], "Standup")
         self.assertEqual(clockify.load_confirmed_ids("w1", "u1", self.fp), {})
 
-    def test_new_unique_match_is_adopted_next_to_preexisting_twin(self):
+    def test_new_match_next_to_twin_is_listed_and_adopted_only_on_user_confirmation(self):
         body = {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T09:00:00Z", "description": "Standup", "billable": False, "tagIds": []}
         twin = {"id": "srv-twin", "description": "Standup", "billable": False, "tagIds": [],
                 "timeInterval": {"start": body["start"], "end": body["end"]}}
@@ -3544,10 +3611,23 @@ class V136RaceTests(unittest.TestCase):
         self.assertEqual([o["kind"] for o in self._pending()], ["add-manual", "update-entry"])
         api.call = orig_call
         api.calls.clear()
+        ours = [k for k in api.entries if k != "srv-twin"][0]
+        # v1.3.7: the unique new match is NOT adopted automatically: listed (twin excluded), no write,
+        # the bound edit stays paused on local:m1 and nothing is recorded as confirmed.
         res = self._flush(api)
+        self.assertTrue(res["conflict"], msg=res)
+        self.assertEqual(api.writes(), [])
+        ops = self._pending()
+        self.assertEqual([c["id"] for c in ops[0]["createCandidates"]], [ours])
+        self.assertEqual(ops[1]["entryId"], "local:m1")
+        self.assertEqual(clockify.load_confirmed_ids("w1", "u1", self.fp), {})
+        # The twin is not offered, so it cannot be confirmed either.
+        res_bad = clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", adopt_entry_id="srv-twin")
+        self.assertTrue(res_bad["conflict"])
+        self.assertEqual(api.writes(), [])
+        res = clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", adopt_entry_id=ours)
         self.assertEqual(res["remaining"], 0, msg=res)
         self.assertEqual(api.writes("POST"), [])
-        ours = [k for k in api.entries if k != "srv-twin"][0]
         self.assertEqual(api.entries[ours]["description"], "Standup notes")  # edit went to OUR entry
         self.assertEqual(api.entries["srv-twin"]["description"], "Standup")
         self.assertEqual(clockify.load_confirmed_ids("w1", "u1", self.fp), {"local:m1": ours})
@@ -3561,11 +3641,16 @@ class V136RaceTests(unittest.TestCase):
         api = FakeClockify([mk(1), mk(2)])
         res = self._flush(api)
         self.assertTrue(res["conflict"])
-        self.assertIn("several", res["error"])
+        self.assertIn("2 matching entries", res["error"])
         self.assertEqual(api.writes(), [])
-        res_retry = clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", user_retry=True)
-        self.assertTrue(res_retry["conflict"])  # user retry never re-POSTs or guesses among copies
+        self.assertEqual(sorted(c["id"] for c in self._pending()[0]["createCandidates"]), ["srv-1", "srv-2"])
+        payload = clockify.apply_pending_overlay({"workspaceId": "w1", "userId": "u1"}, clockify.load_config(), self.fp)
+        self.assertEqual(sorted(c["id"] for c in payload["pendingCandidates"]), ["srv-1", "srv-2"])
+        # Never guessed: the user picks one; only then is it bound.
+        res_pick = clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", adopt_entry_id="srv-2")
+        self.assertEqual(res_pick["remaining"], 0)
         self.assertEqual(api.writes(), [])
+        self.assertEqual(clockify.load_confirmed_ids("w1", "u1", self.fp), {"local:m1": "srv-2"})
 
     def test_legacy_checkpoint_without_snapshot_uses_id_creation_time(self):
         body = {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T09:00:00Z", "description": "Old twin", "billable": False, "tagIds": []}
@@ -3582,6 +3667,9 @@ class V136RaceTests(unittest.TestCase):
         self._enqueue(dict(legacy))
         api_both = FakeClockify([mk(old_id), mk(new_id)])
         res = self._flush(api_both)
+        self.assertTrue(res["conflict"])
+        self.assertEqual([c["id"] for c in self._pending()[0]["createCandidates"]], [new_id])  # old one filtered
+        res = clockify.flush_pending(clockify.load_config(), api_both, self.ident, "api-key", adopt_entry_id=new_id)
         self.assertEqual(res["remaining"], 0)
         self.assertEqual(clockify.load_confirmed_ids("w1", "u1", self.fp), {"local:m1": new_id})
 
@@ -3717,6 +3805,260 @@ class V136RaceTests(unittest.TestCase):
             self._run(api, ["update-running", "--description", "L2", "--expected-id", "local:L"])
         self.assertEqual(captured[-1]["targetLocalId"], "local:L")
         self.assertEqual(captured[-1]["changes"], {"description": "L2"})
+
+
+class V137RaceTests(unittest.TestCase):
+    """v1.3.7: unconfirmed creates are adopted only on user confirmation; uncertain writes are
+    re-read and never re-sent with a stale body."""
+
+    setUp = V135RaceTests.setUp
+    tearDown = V135RaceTests.tearDown
+    _seed_cache = V135RaceTests._seed_cache
+    _view = V135RaceTests._view
+    _run = V135RaceTests._run
+    _pending = V135RaceTests._pending
+    _flush = V135RaceTests._flush
+
+    BODY = {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T09:00:00Z", "description": "Standup", "billable": False, "tagIds": []}
+
+    def _enqueue(self, op):
+        return clockify.enqueue_pending_op(clockify.load_config(), self.ident, self.fp, op)
+
+    def _retry(self, api, **kw):
+        return clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", **kw)
+
+    def _other_client_entry(self, eid="srv-other"):
+        return {"id": eid, "description": "Standup", "billable": False, "tagIds": [],
+                "timeInterval": {"start": self.BODY["start"], "end": self.BODY["end"]}}
+
+    def _queue_lost_create_with_bound_edit_and_delete(self):
+        """Queued create whose POST never reached Clockify, then an edit and a delete bound to it."""
+        self._enqueue({"opId": "m1", "kind": "add-manual", "localId": "local:m1", "body": dict(self.BODY), "queuedAt": "2026-12-04T09:00:00Z"})
+        api = FakeClockify()
+        orig_call = api.call
+
+        def _lost_before_server(method, path, body=None, params=None, no_resend=False):
+            if method == "POST":
+                raise clockify.ApiError("connection reset after send", 0, ambiguous=True)
+            return orig_call(method, path, body=body, params=params)
+
+        api.call = _lost_before_server
+        self.assertEqual(self._flush(api)["remaining"], 1)
+        api.call = orig_call
+        self._enqueue({"opId": "u1", "kind": "update-entry", "entryId": "local:m1", "body": dict(self.BODY, description="Notes"),
+                       "changes": {"description": "Notes"}, "base": {"description": "Standup"}, "queuedAt": "2026-12-04T09:01:00Z"})
+        self._enqueue({"opId": "d1", "kind": "delete-entry", "entryId": "local:m1", "queuedAt": "2026-12-04T09:02:00Z"})
+        self.assertEqual([o["kind"] for o in self._pending()], ["add-manual", "update-entry", "delete-entry"])
+        api.calls.clear()
+        return api
+
+    # ---- Finding 1: a unique new match is never proof that our POST landed ----------------------
+
+    def test_other_clients_entry_after_preflight_is_never_adopted_or_edited(self):
+        api = self._queue_lost_create_with_bound_edit_and_delete()
+        # Another client creates an identical entry AFTER our pre-POST snapshot.
+        api.entries["srv-other"] = self._other_client_entry()
+        for _ in range(3):  # background syncs / later mutations never resolve it on their own
+            res = self._flush(api)
+            self.assertTrue(res["conflict"], msg=res)
+            self.assertEqual(api.writes(), [])
+        ops = self._pending()
+        self.assertEqual([c["id"] for c in ops[0]["createCandidates"]], ["srv-other"])
+        self.assertIn("nothing shows which app created it", ops[0]["conflict"])
+        self.assertEqual([o["entryId"] for o in ops[1:]], ["local:m1", "local:m1"])  # still bound locally
+        self.assertEqual(clockify.load_confirmed_ids("w1", "u1", self.fp), {})
+        self.assertEqual(api.entries["srv-other"], self._other_client_entry())
+        # A later online mutation is blocked by the unresolved create instead of resolving it.
+        with self.assertRaises(clockify.ApiError) as ctx:
+            clockify._flush_before_mutation(clockify.load_config(), api, self.ident, "api-key", self.fp)
+        self.assertEqual(ctx.exception.code, 409)
+        self.assertEqual(api.writes(), [])
+        # The user says "not mine, send mine": one POST; the bound edit and delete go to OUR new entry.
+        res = self._retry(api, user_retry=True)
+        self.assertEqual(res["remaining"], 0, msg=res)
+        self.assertEqual([c[0] for c in api.writes()], ["POST", "PUT", "DELETE"])
+        ours = api.writes("POST") and [c[1] for c in api.writes() if c[0] == "PUT"][0].rsplit("/", 1)[1]
+        self.assertNotEqual(ours, "srv-other")
+        self.assertEqual(api.entries["srv-other"], self._other_client_entry())  # other client's entry untouched
+        self.assertNotIn(ours, api.entries)
+
+    def test_retry_never_resends_when_a_candidate_appeared_after_the_user_saw_the_conflict(self):
+        api = self._queue_lost_create_with_bound_edit_and_delete()
+        res = self._flush(api)
+        self.assertTrue(res["conflict"])
+        self.assertEqual(self._pending()[0]["createCandidates"], [])
+        api.entries["srv-late"] = self._other_client_entry("srv-late")  # appears after it was shown
+        res = self._retry(api, user_retry=True)
+        self.assertTrue(res["conflict"])
+        self.assertEqual(api.writes(), [])
+        self.assertEqual([c["id"] for c in self._pending()[0]["createCandidates"]], ["srv-late"])
+
+    def test_user_answer_applies_only_to_the_conflict_currently_shown(self):
+        self._enqueue({"opId": "m1", "kind": "add-manual", "localId": "local:m1", "body": dict(self.BODY), "createAmbiguous": True,
+                       "preexistingIds": [], "checkpointAt": "2026-12-04T09:00:00Z", "queuedAt": "2026-12-04T09:00:00Z"})
+        api = FakeClockify([self._other_client_entry()])
+        # No conflict shown yet: neither a retry nor an adopt request is honoured; it is listed first.
+        res = self._retry(api, user_retry=True, adopt_entry_id="srv-other")
+        self.assertTrue(res["conflict"])
+        self.assertEqual(api.writes(), [])
+        self.assertEqual(clockify.load_confirmed_ids("w1", "u1", self.fp), {})
+        # A listed candidate deleted before the user confirms it is refused and dropped from the list.
+        del api.entries["srv-other"]
+        res = self._retry(api, adopt_entry_id="srv-other")
+        self.assertTrue(res["conflict"])
+        self.assertIn("no longer exists", res["error"])
+        self.assertEqual(self._pending()[0]["createCandidates"], [])
+        self.assertEqual(api.writes(), [])
+
+    def test_candidate_already_bound_to_another_local_entry_is_not_offered(self):
+        self._enqueue({"opId": "m1", "kind": "add-manual", "localId": "local:m1", "body": dict(self.BODY), "createAmbiguous": True,
+                       "preexistingIds": [], "checkpointAt": "2026-12-04T09:00:00Z", "queuedAt": "2026-12-04T09:00:00Z"})
+        with clockify._state_lock():
+            clockify._record_confirmed_id_locked("w1", "u1", self.fp, "local:earlier", "srv-other")
+        api = FakeClockify([self._other_client_entry()])
+        self.assertTrue(self._flush(api)["conflict"])
+        self.assertEqual(self._pending()[0]["createCandidates"], [])
+
+    def test_sync_pending_cli_passes_adopt_entry_and_panel_wires_it(self):
+        args = clockify.build_parser().parse_args(["sync-pending", "--adopt-entry", "srv-9"])
+        self.assertEqual(args.adopt_entry, "srv-9")
+        with mock.patch.object(clockify, "open_client", return_value=(FakeClockify(), self.ident, "api-key")), \
+             mock.patch.object(clockify, "flush_pending", return_value={"synced": 0, "remaining": 0, "rateLimited": False,
+                                                                       "conflict": False, "retryAfter": 0, "error": ""}) as fp, \
+             mock.patch.object(clockify, "snapshot", return_value={"ok": True}):
+            clockify.cmd_sync_pending(args)
+        self.assertEqual(fp.call_args.kwargs["adopt_entry_id"], "srv-9")
+        self.assertFalse(fp.call_args.kwargs["user_retry"])
+        service = (PLUGIN_DIR / "Service.qml").read_text(encoding="utf-8")
+        panel = (PLUGIN_DIR / "Panel.qml").read_text(encoding="utf-8")
+        self.assertIn('"--adopt-entry", id', service)
+        self.assertIn("pendingCandidates = Array.isArray(payload.pendingCandidates)", service)
+        self.assertIn("clockify.adoptPendingEntry(String(modelData.id))", panel)
+
+    # ---- Finding 2: uncertain writes are re-read, never re-sent with stale fields ----------------
+
+    def _entry(self, **kw):
+        e = {"id": "e1", "description": "Old", "projectId": "p1", "billable": False, "tagIds": [],
+             "timeInterval": {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T09:00:00Z"}}
+        e.update(kw)
+        return e
+
+    def _uncertain(self, api, method, applied):
+        orig_call = api.call
+
+        def _call(m, path, body=None, params=None, no_resend=False):
+            if m == method and not getattr(_call, "done", False):
+                _call.done = True
+                if applied:
+                    orig_call(m, path, body=body, params=params)
+                else:
+                    api.calls.append((m, path, body))
+                raise clockify.ApiError("Clockify did not answer after sending request", 0, ambiguous=True)
+            return orig_call(m, path, body=body, params=params)
+
+        api.call = _call
+        return api
+
+    def test_queued_edit_uncertain_but_applied_completes_without_resend(self):
+        self._enqueue({"opId": "u", "kind": "update-entry", "entryId": "e1", "body": {}, "changes": {"description": "New"},
+                       "base": {"description": "Old"}, "queuedAt": "2026-12-04T09:01:00Z"})
+        api = self._uncertain(FakeClockify([self._entry()]), "PUT", applied=True)
+        res = self._flush(api)
+        self.assertEqual(res["remaining"], 0, msg=res)
+        self.assertEqual(len(api.writes("PUT")), 1)
+        self.assertEqual(api.entries["e1"]["description"], "New")
+
+    def test_queued_edit_uncertain_not_applied_is_unresolved_then_rebuilt_from_fresh_read(self):
+        self._enqueue({"opId": "u", "kind": "update-entry", "entryId": "e1", "body": {}, "changes": {"description": "New"},
+                       "base": {"description": "Old"}, "queuedAt": "2026-12-04T09:01:00Z"})
+        api = self._uncertain(FakeClockify([self._entry()]), "PUT", applied=False)
+        res = self._flush(api)
+        self.assertTrue(res["conflict"], msg=res)
+        self.assertIn("nothing was re-sent", res["error"])
+        self.assertEqual(len(api.writes("PUT")), 1)  # sent once, never replayed inside the call
+        # Meanwhile another client changes a different field: the next attempt starts from a fresh
+        # read (3-way), so their value survives instead of the stale one.
+        api.entries["e1"]["projectId"] = "p2"
+        api.calls.clear()
+        res = self._flush(api)
+        self.assertEqual(res["remaining"], 0, msg=res)
+        put_body = api.writes("PUT")[0][2]
+        self.assertEqual(put_body["projectId"], "p2")
+        self.assertEqual(put_body["description"], "New")
+        # Same field changed by another client after an unresolved attempt -> conflict, no PUT.
+        self._enqueue({"opId": "u2", "kind": "update-entry", "entryId": "e1", "body": {}, "changes": {"description": "Mine"},
+                       "base": {"description": "New"}, "queuedAt": "2026-12-04T09:05:00Z"})
+        api2 = self._uncertain(FakeClockify([self._entry(description="New")]), "PUT", applied=False)
+        self.assertTrue(self._flush(api2)["conflict"])
+        api2.entries["e1"]["description"] = "Theirs"
+        api2.calls.clear()
+        self.assertTrue(self._flush(api2)["conflict"])
+        self.assertEqual(api2.writes(), [])
+
+    def test_queued_running_edit_uncertain_is_reread_not_resent(self):
+        run = {"id": "srv-A", "description": "Old", "billable": False, "tagIds": [], "timeInterval": {"start": "2026-12-04T10:00:00Z", "end": None}}
+        self._enqueue({"opId": "r", "kind": "update-running", "targetEntryId": "srv-A", "body": {},
+                       "changes": {"description": "New"}, "base": {"description": "Old"}, "queuedAt": "2026-12-04T10:30:00Z"})
+        api = self._uncertain(FakeClockify([run]), "PUT", applied=False)
+        res = self._flush(api)
+        self.assertTrue(res["conflict"])
+        self.assertEqual(len(api.writes("PUT")), 1)
+        self.assertEqual(api.entries["srv-A"]["description"], "Old")
+
+    def test_online_edits_uncertain_are_reread_and_never_resent(self):
+        entry = self._entry()
+        for applied in (True, False):
+            self._seed_cache(recent=[self._view(entry)])
+            api = self._uncertain(FakeClockify([entry]), "PUT", applied=applied)
+            argv = ["update-entry", "--id", "e1", "--description", "New", "--project", "p1", "--task", "", "--tags", "",
+                    "--no-billable"]
+            if applied:
+                self.assertTrue(self._run(api, argv)["ok"])
+            else:
+                with self.assertRaises(clockify.ApiError) as ctx:
+                    self._run(api, argv)
+                self.assertEqual(ctx.exception.code, 409)
+                self.assertIn("nothing was re-sent", str(ctx.exception))
+            self.assertEqual(len(api.writes("PUT")), 1, msg=applied)
+            self.assertEqual(self._pending(), [], msg=applied)  # not silently queued for a blind replay
+        run = {"id": "srv-A", "description": "Old", "billable": False, "tagIds": [], "timeInterval": {"start": "2026-12-04T10:00:00Z", "end": None}}
+        for applied in (True, False):
+            self._seed_cache(running=self._view(run))
+            api = self._uncertain(FakeClockify([run]), "PUT", applied=applied)
+            argv = ["update-running", "--description", "New", "--project", "", "--task", "", "--tags", "", "--no-billable",
+                    "--expected-id", "srv-A"]
+            if applied:
+                self.assertTrue(self._run(api, argv)["ok"])
+            else:
+                with self.assertRaises(clockify.ApiError) as ctx:
+                    self._run(api, argv)
+                self.assertEqual(ctx.exception.code, 409)
+            self.assertEqual(len(api.writes("PUT")), 1, msg=applied)
+
+    def test_uncertain_deletes_are_reread_and_never_resent(self):
+        entry = self._entry()
+        # Online delete: gone on re-read -> done; still there -> 409, one DELETE only.
+        for applied in (True, False):
+            self._seed_cache(recent=[self._view(entry)])
+            api = self._uncertain(FakeClockify([entry]), "DELETE", applied=applied)
+            if applied:
+                self.assertTrue(self._run(api, ["delete-entry", "--id", "e1"])["ok"])
+            else:
+                with self.assertRaises(clockify.ApiError) as ctx:
+                    self._run(api, ["delete-entry", "--id", "e1"])
+                self.assertEqual(ctx.exception.code, 409)
+                self.assertIn("still exists", str(ctx.exception))
+            self.assertEqual(len(api.writes("DELETE")), 1, msg=applied)
+        # Queued discard of a running timer: unresolved, one DELETE.
+        run = {"id": "srv-A", "description": "Run", "billable": False, "tagIds": [], "timeInterval": {"start": "2026-12-04T10:00:00Z", "end": None}}
+        self._enqueue({"opId": "d", "kind": "discard", "targetEntryId": "srv-A", "queuedAt": "2026-12-04T10:30:00Z"})
+        api = self._uncertain(FakeClockify([run]), "DELETE", applied=False)
+        self.assertTrue(self._flush(api)["conflict"])
+        self.assertEqual(len(api.writes("DELETE")), 1)
+        self.assertIn("srv-A", api.entries)
+        api_ok = self._uncertain(FakeClockify([run]), "DELETE", applied=True)
+        self.assertEqual(self._flush(api_ok)["remaining"], 0)
+        self.assertEqual(len(api_ok.writes("DELETE")), 1)
 
 
 if __name__ == "__main__":

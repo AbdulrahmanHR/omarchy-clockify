@@ -745,8 +745,11 @@ class Api:
         self.connection = None
 
     def call(self, method, path, body=None, params=None, no_resend=False):
-        """no_resend=True: never re-send this request after it may have reached Clockify (a later
-        failure raises ApiError(ambiguous=True)); used for writes whose body must not go stale."""
+        """Reads (GET/HEAD/OPTIONS) may fail over to another address and be re-sent. Writes
+        (POST/PUT/PATCH/DELETE) are never re-sent once the request may have reached Clockify: they
+        fail over only before a request was sent, and a later failure raises
+        ApiError(ambiguous=True) so the caller re-reads instead of replaying a stale body.
+        no_resend=True applies the write rule to any method."""
         http_method = str(method or "").strip().upper()
         if self.auth_source == "desktop-app" and http_method not in ("GET", "HEAD", "OPTIONS"):
             raise ApiError(
@@ -769,7 +772,7 @@ class Api:
         candidates.extend(a for a in self.addresses if a != self.address and a[1][0] == self.preferred)
         candidates.extend(a for a in self.addresses if a != self.address and a[1][0] != self.preferred)
 
-        is_idempotent = http_method in ("GET", "HEAD", "PUT", "DELETE", "OPTIONS") and not no_resend
+        is_idempotent = http_method in ("GET", "HEAD", "OPTIONS") and not no_resend
         failure = None
         expiry = monotonic() + DEADLINE
         while candidates and monotonic() < expiry:
@@ -1251,6 +1254,7 @@ def base_payload():
         "pendingCount": 0,
         "pendingSummary": "",
         "pendingConflict": "",
+        "pendingCandidates": [],
         "queued": False,
         "running": None,
         "recentEntries": [],
@@ -1908,6 +1912,18 @@ def _pending_conflict_text(ops):
     return ""
 
 
+def _pending_candidates(ops):
+    """Candidate entries listed for the conflict currently shown (head conflict op), for the panel."""
+    for op in (ops or []):
+        if isinstance(op, dict) and str(op.get("conflict") or "").strip():
+            out = []
+            for c in (op.get("createCandidates") or [])[:MAX_CREATE_CANDIDATES]:
+                if isinstance(c, dict) and str(c.get("id") or "").strip():
+                    out.append({"id": str(c["id"]), "label": str(c.get("label") or c["id"])})
+            return out
+    return []
+
+
 def apply_pending_overlay(payload, config, auth_fingerprint=""):
     ws_id = str(payload.get("workspaceId") or "").strip()
     user_id = str(payload.get("userId") or "").strip()
@@ -1916,6 +1932,7 @@ def apply_pending_overlay(payload, config, auth_fingerprint=""):
     payload["pendingCount"] = len(ops)
     payload["pendingSummary"] = _pending_summary_text(len(ops))
     payload["pendingConflict"] = _pending_conflict_text(ops)
+    payload["pendingCandidates"] = _pending_candidates(ops)
     if not ops or payload.get("rangeOnly"):
         return payload
 
@@ -2012,10 +2029,12 @@ def _attach_quota_and_pending(payload, config, workspace_id="", user_id="", auth
         payload["pendingCount"] = len(ops)
         payload["pendingSummary"] = _pending_summary_text(len(ops))
         payload["pendingConflict"] = _pending_conflict_text(ops)
+        payload["pendingCandidates"] = _pending_candidates(ops)
     else:
         payload["pendingCount"] = int(payload.get("pendingCount") or 0)
         payload["pendingSummary"] = str(payload.get("pendingSummary") or "")
         payload["pendingConflict"] = str(payload.get("pendingConflict") or "")
+        payload["pendingCandidates"] = list(payload.get("pendingCandidates") or [])
     return payload
 
 
@@ -2204,7 +2223,7 @@ def _checkpointed_create(
     request_path = path or ("/workspaces/%s/time-entries" % ident.workspace_id)
     # Hold the sync lock so no concurrent flush reconciles (and re-POSTs) this op while it is in flight.
     with _sync_lock():
-        # Pre-POST snapshot of entries that already match: reconciliation never adopts these.
+        # Pre-POST snapshot of entries that already match: these are never offered as candidates.
         op["preexistingIds"] = _snapshot_preexisting_matches(ident, api, body, known_running_ids=known_running_ids)
         op["checkpointAt"] = utc_stamp(now_utc())
         _write_pending_ops_strict(ws_id, uid, fp, expected_auth_sig, lambda latest: latest + [dict(op)])
@@ -2213,8 +2232,8 @@ def _checkpointed_create(
         except ApiError as err:
             if getattr(err, "ambiguous", False):
                 unconfirmed = ApiError(
-                    "%s — Clockify did not confirm the new entry; it is saved locally and will be verified "
-                    "against Clockify (not re-sent blindly) on the next sync" % (str(err),),
+                    "%s — Clockify did not confirm the new entry; it is saved locally, and the next sync checks "
+                    "Clockify and asks you before anything is re-sent or linked to an existing entry" % (str(err),),
                     err.code,
                     retry_after=getattr(err, "retry_after", 0),
                     ambiguous=True,
@@ -2475,11 +2494,11 @@ def _snapshot_preexisting_matches(ident, api, body, known_running_ids=None):
     return sorted(ids)
 
 
-def _reconcile_created_time_entry(ident, api, body, exclude_ids=None, not_before=None):
-    """Classify the outcome of an unconfirmed create: ("adopted", entry) only when exactly one
-    matching entry exists that is new (not in the pre-POST snapshot / exclusions and, when its ID
-    carries a creation time, not created well before the checkpoint); otherwise ("absent", None)
-    or ("multiple", None)."""
+def _new_create_candidates(ident, api, body, exclude_ids=None, not_before=None):
+    """Matching entries that appeared after an unconfirmed create was sent: not in the pre-POST
+    snapshot / exclusions and, when the ID carries a creation time, not created well before the
+    checkpoint. These are only candidates: without a client marker readable back from Clockify,
+    nothing proves one of them is ours, so they are never adopted without the user's confirmation."""
     excluded = {str(x) for x in (exclude_ids or []) if x}
     floor = (not_before - timedelta(seconds=CREATE_ID_SKEW_SEC)) if not_before is not None else None
     fresh = []
@@ -2491,11 +2510,7 @@ def _reconcile_created_time_entry(ident, api, body, exclude_ids=None, not_before
         if floor is not None and created_at is not None and created_at < floor:
             continue
         fresh.append(candidate)
-    if len(fresh) == 1:
-        return "adopted", fresh[0]
-    if not fresh:
-        return "absent", None
-    return "multiple", None
+    return fresh
 
 
 def _create_label(body):
@@ -2503,41 +2518,103 @@ def _create_label(body):
     return '"%s" starting %s' % (desc[:60], str((body or {}).get("start") or "?"))
 
 
-def _replay_create_time_entry(ident, api, op, body, checkpoint=None, user_retry=False, known_running_ids=None):
-    """Replay a create. If an earlier attempt may have reached Clockify, reconcile first and adopt
-    only a unique new match; zero or several new matches are surfaced as a conflict and re-sent
-    only on an explicit user retry. Before any POST: snapshot pre-existing matches and durably
-    checkpoint "create in flight"."""
-    if op.get("createAmbiguous"):
-        status, matched = _reconcile_created_time_entry(
-            ident,
-            api,
-            body,
-            exclude_ids=list(op.get("reconcileExcludeIds") or []) + list(op.get("preexistingIds") or []),
-            not_before=parse_stamp(op.get("checkpointAt") or op.get("queuedAt")),
+MAX_CREATE_CANDIDATES = 5
+
+
+def _candidate_label(entry):
+    """Short user-facing label for a candidate entry: description, local times and an ID suffix."""
+    fields = _entry_fields(entry)
+    desc = str((entry or {}).get("description") or "").strip() or "(no description)"
+    start_dt = parse_stamp(fields.get("start"))
+    end_dt = parse_stamp(fields.get("end"))
+    when = start_dt.astimezone().strftime("%a %H:%M") if start_dt else "?"
+    until = end_dt.astimezone().strftime("%H:%M") if end_dt else "running"
+    return '"%s" %s-%s (id ...%s)' % (desc[:40], when, until, str((entry or {}).get("id") or "")[-6:])
+
+
+def _clear_create_flags(op):
+    for key in ("createAmbiguous", "createUnresolved", "createCandidates", "preexistingIds", "checkpointAt"):
+        op.pop(key, None)
+
+
+def _adopt_create_candidate(ident, api, op, body, adopt_entry_id):
+    """The user confirmed that `adopt_entry_id` is the entry this unconfirmed create made. Accept
+    only an ID that was shown to them as a candidate for this op, and only if it still exists."""
+    shown = [str(c.get("id") or "") for c in (op.get("createCandidates") or []) if isinstance(c, dict)]
+    if not op.get("createUnresolved") or adopt_entry_id not in shown:
+        raise ApiError(
+            "Cannot use that entry: it is not one of the entries shown for new entry %s — refresh and choose again"
+            % _create_label(body),
+            409,
         )
-        if status == "adopted":
-            for key in ("createAmbiguous", "createUnresolved", "preexistingIds", "checkpointAt"):
-                op.pop(key, None)
-            return matched
-        if status == "multiple":
-            op["createUnresolved"] = True
-            raise ApiError(
-                "Cannot confirm new entry %s: several new matching entries exist on Clockify — remove the "
-                "extra copy on Clockify, then press Retry Sync (or Clear)" % _create_label(body),
-                409,
+    try:
+        entry = api.call("GET", "/workspaces/%s/time-entries/%s" % (ident.workspace_id, adopt_entry_id))
+    except ApiError as err:
+        if err.code != 404:
+            raise
+        entry = None
+    if not isinstance(entry, dict) or str(entry.get("id") or "") != adopt_entry_id:
+        op["createCandidates"] = [c for c in op.get("createCandidates") or [] if str(c.get("id") or "") != adopt_entry_id]
+        raise ApiError(
+            "Cannot use that entry: it no longer exists on Clockify — press Retry Sync to check again, or Clear",
+            409,
+        )
+    if str(entry.get("userId") or ident.user_id) != str(ident.user_id):
+        raise ApiError("Cannot use that entry: it belongs to another user", 409)
+    _clear_create_flags(op)
+    return entry
+
+
+def _replay_create_time_entry(
+    ident, api, op, body, checkpoint=None, user_retry=False, known_running_ids=None, adopt_entry_id="", taken_ids=None
+):
+    """Replay a create. If an earlier attempt may have reached Clockify the outcome is never
+    inferred: matching entries that appeared since are listed as candidates and the op stays
+    unresolved (409) until the user picks "this is my entry" (adopt_entry_id), re-sends it (Retry
+    Sync, honoured only while the candidates are exactly those shown) or clears it. Queued edits
+    bound to its local ID stay paused behind it. Before any POST: snapshot pre-existing matches and
+    durably checkpoint "create in flight"."""
+    if op.get("createAmbiguous"):
+        if adopt_entry_id:
+            return _adopt_create_candidate(ident, api, op, body, str(adopt_entry_id))
+        taken = {str(x) for x in (taken_ids or []) if x}
+        fresh = [
+            c
+            for c in _new_create_candidates(
+                ident,
+                api,
+                body,
+                exclude_ids=list(op.get("reconcileExcludeIds") or []) + list(op.get("preexistingIds") or []),
+                not_before=parse_stamp(op.get("checkpointAt") or op.get("queuedAt")),
             )
-        if not user_retry:
+            if str(c.get("id") or "") not in taken
+        ][:MAX_CREATE_CANDIDATES]
+        fresh_ids = {str(c.get("id") or "") for c in fresh}
+        shown_ids = {str(c.get("id") or "") for c in (op.get("createCandidates") or []) if isinstance(c, dict)}
+        # Consent to re-send covers only the situation the user saw: same op, no new candidate since.
+        resend = bool(user_retry and op.get("createUnresolved") and fresh_ids <= shown_ids)
+        if not resend:
             op["createUnresolved"] = True
+            op["createCandidates"] = [{"id": str(c.get("id") or ""), "label": _candidate_label(c)} for c in fresh]
+            if not fresh:
+                raise ApiError(
+                    "Cannot confirm whether new entry %s reached Clockify (no matching entry appeared after it "
+                    "was sent). If it is missing on Clockify, press Retry Sync to send it again; Clear drops it"
+                    % _create_label(body),
+                    409,
+                )
             raise ApiError(
-                "Cannot confirm whether new entry %s reached Clockify (no new matching entry found). If it is "
-                "missing on Clockify, press Retry Sync to send it again; Clear drops it" % _create_label(body),
+                "Cannot confirm whether new entry %s reached Clockify: %d matching entr%s appeared after it was "
+                "sent, but nothing shows which app created %s. If one is yours, choose \"Use\" on it; Retry Sync "
+                "sends yours again as another entry; Clear drops it"
+                % (_create_label(body), len(fresh), "y" if len(fresh) == 1 else "ies", "it" if len(fresh) == 1 else "them"),
                 409,
             )
     op["preexistingIds"] = _snapshot_preexisting_matches(ident, api, body, known_running_ids=known_running_ids)
     op["checkpointAt"] = utc_stamp(now_utc())
     op["createAmbiguous"] = True
     op.pop("createUnresolved", None)
+    op.pop("createCandidates", None)
     if checkpoint is not None:
         checkpoint(op)
     try:
@@ -2550,8 +2627,7 @@ def _replay_create_time_entry(ident, api, op, body, checkpoint=None, user_retry=
         raise
     if not isinstance(created, dict) or not str(created.get("id") or "").strip():
         raise ApiError("Clockify returned no entry for a queued create; it will be verified on the next sync", 0, ambiguous=True)
-    for key in ("createAmbiguous", "preexistingIds", "checkpointAt"):
-        op.pop(key, None)
+    _clear_create_flags(op)
     return created
 
 
@@ -2715,6 +2791,86 @@ def _require_unchanged_since(fresh_raw, base_fields, action_label):
         )
 
 
+def _entry_reflects_body(fresh_raw, body, keep_running=False):
+    """True when the entry re-read from Clockify already carries every field of a PUT body we sent."""
+    if not isinstance(fresh_raw, dict) or not str(fresh_raw.get("id") or "").strip():
+        return False
+    if _body_changes(fresh_raw, body, keep_running=keep_running):
+        return False
+    if keep_running and _entry_fields(fresh_raw).get("end"):
+        return False
+    return True
+
+
+def _put_entry_confirmed(ident, api, entry_id, body, action_label, keep_running=False):
+    """PUT an edited entry exactly once. Api.call never re-sends a write that may have reached
+    Clockify; after such an uncertain outcome the entry is re-read: if it already shows every field
+    we sent the edit counts as applied, otherwise it is left unresolved (409) and nothing is re-sent.
+    A queued edit is later rebuilt only from a fresh read via the three-way merge against its base."""
+    path = "/workspaces/%s/time-entries/%s" % (ident.workspace_id, entry_id)
+    try:
+        return api.call("PUT", path, body=body)
+    except ApiError as err:
+        if not getattr(err, "ambiguous", False):
+            raise
+        uncertain = err
+    try:
+        fresh = api.call("GET", path)
+    except ApiError as err:
+        if err.code == 404:
+            raise ApiError(
+                "Cannot confirm %s: Clockify did not answer and entry %s no longer exists — nothing was re-sent"
+                % (action_label, _entry_label(entry_id, (body or {}).get("description"))),
+                409,
+            ) from uncertain
+        raise ApiError(
+            "%s — Clockify did not confirm %s and the entry could not be re-read; nothing was re-sent, refresh to check"
+            % (str(uncertain), action_label),
+            0,
+            ambiguous=True,
+        ) from uncertain
+    if _entry_reflects_body(fresh, body, keep_running=keep_running):
+        return fresh
+    raise ApiError(
+        "Cannot confirm %s: Clockify did not answer, and entry %s does not show the change — nothing was "
+        "re-sent; refresh and check it before applying the edit again"
+        % (action_label, _entry_label(entry_id, (fresh or {}).get("description"))),
+        409,
+    ) from uncertain
+
+
+def _delete_entry_confirmed(ident, api, entry_id, action_label, description=""):
+    """DELETE an entry exactly once; 404 counts as deleted. After an uncertain outcome the entry is
+    re-read: gone means applied, still present means unresolved (409) with nothing re-sent."""
+    path = "/workspaces/%s/time-entries/%s" % (ident.workspace_id, entry_id)
+    try:
+        api.call("DELETE", path)
+        return
+    except ApiError as err:
+        if err.code == 404:
+            return
+        if not getattr(err, "ambiguous", False):
+            raise
+        uncertain = err
+    try:
+        fresh = api.call("GET", path)
+    except ApiError as err:
+        if err.code == 404:
+            return
+        raise ApiError(
+            "%s — Clockify did not confirm %s and the entry could not be re-read; nothing was re-sent, refresh to check"
+            % (str(uncertain), action_label),
+            0,
+            ambiguous=True,
+        ) from uncertain
+    raise ApiError(
+        "Cannot confirm %s: Clockify did not answer and entry %s still exists — nothing was re-sent; "
+        "refresh and check it before trying again"
+        % (action_label, _entry_label(entry_id, (fresh or {}).get("description") or description)),
+        409,
+    ) from uncertain
+
+
 def _require_user_retry_for_legacy_edit(op, user_retry):
     if user_retry:
         return
@@ -2726,7 +2882,7 @@ def _require_user_retry_for_legacy_edit(op, user_retry):
     )
 
 
-def _replay_single_op(ident, api, op, checkpoint=None, user_retry=False):
+def _replay_single_op(ident, api, op, checkpoint=None, user_retry=False, adopt_entry_id="", taken_ids=None):
     """Replay one queued op. Returns the created/matched server entry for create kinds, else None."""
     kind = str(op.get("kind") or "")
     if kind == "stop":
@@ -2751,11 +2907,7 @@ def _replay_single_op(ident, api, op, checkpoint=None, user_retry=False):
         existing = _require_matching_running_entry(ident, api, op, "discard timer")
         eid = str(existing.get("id") or "")
         if eid:
-            try:
-                api.call("DELETE", "/workspaces/%s/time-entries/%s" % (ident.workspace_id, eid))
-            except ApiError as err:
-                if err.code != 404:
-                    raise
+            _delete_entry_confirmed(ident, api, eid, "queued discard timer", existing.get("description"))
         return None
     if kind == "start":
         body = dict(op.get("body") or {})
@@ -2775,7 +2927,7 @@ def _replay_single_op(ident, api, op, checkpoint=None, user_retry=False):
             op["stopBeforeStart"] = False
             op.pop("stopTargetEntryId", None)
             op.pop("stopTargetDescription", None)
-        return _replay_create_time_entry(ident, api, op, body, checkpoint=checkpoint, user_retry=user_retry)
+        return _replay_create_time_entry(ident, api, op, body, checkpoint=checkpoint, user_retry=user_retry, adopt_entry_id=adopt_entry_id, taken_ids=taken_ids)
     if kind == "update-running":
         existing = _require_matching_running_entry(ident, api, op, "update running timer")
         eid = str(existing.get("id") or "")
@@ -2786,7 +2938,7 @@ def _replay_single_op(ident, api, op, checkpoint=None, user_retry=False):
         else:
             _require_user_retry_for_legacy_edit(op, user_retry)
             body = _merge_entry_edit(existing, {}, _body_changes(existing, op.get("body") or {}, keep_running=True), "sync running timer edit", keep_running=True)
-        api.call("PUT", "/workspaces/%s/time-entries/%s" % (ident.workspace_id, eid), body=body)
+        _put_entry_confirmed(ident, api, eid, body, "queued running timer edit", keep_running=True)
         return None
     if kind == "split-running":
         split_at = str(op.get("splitAt") or utc_stamp(now_utc()))
@@ -2820,9 +2972,9 @@ def _replay_single_op(ident, api, op, checkpoint=None, user_retry=False):
         op.pop("splitAt", None)
         op.pop("targetEntryId", None)
         op.pop("targetDescription", None)
-        return _replay_create_time_entry(ident, api, op, new_body, checkpoint=checkpoint, user_retry=user_retry)
+        return _replay_create_time_entry(ident, api, op, new_body, checkpoint=checkpoint, user_retry=user_retry, adopt_entry_id=adopt_entry_id, taken_ids=taken_ids)
     if kind == "add-manual":
-        return _replay_create_time_entry(ident, api, op, dict(op.get("body") or {}), checkpoint=checkpoint, user_retry=user_retry)
+        return _replay_create_time_entry(ident, api, op, dict(op.get("body") or {}), checkpoint=checkpoint, user_retry=user_retry, adopt_entry_id=adopt_entry_id, taken_ids=taken_ids)
     if kind == "update-entry":
         eid = str(op.get("entryId") or "")
         if not eid or eid.startswith("local:"):
@@ -2852,7 +3004,7 @@ def _replay_single_op(ident, api, op, checkpoint=None, user_retry=False):
             legacy_body = dict(op.get("body") or {})
             body = _merge_entry_edit(fresh or {}, {}, _body_changes(fresh or {}, legacy_body, keep_running=False), "sync entry edit", keep_running=False)
         try:
-            api.call("PUT", "/workspaces/%s/time-entries/%s" % (ident.workspace_id, eid), body=body)
+            _put_entry_confirmed(ident, api, eid, body, "queued entry edit", keep_running=False)
         except ApiError as err:
             if err.code != 404:
                 raise
@@ -2872,16 +3024,14 @@ def _replay_single_op(ident, api, op, checkpoint=None, user_retry=False):
                     return None
                 raise
             _require_unchanged_since(fresh or {}, op["base"], "sync entry delete")
-        try:
-            api.call("DELETE", "/workspaces/%s/time-entries/%s" % (ident.workspace_id, eid))
-        except ApiError as err:
-            if err.code != 404:
-                raise
+        _delete_entry_confirmed(ident, api, eid, "queued entry delete")
         return None
     return None
 
 
-def flush_pending(config, api, ident, auth_source, user_retry=False):
+def flush_pending(config, api, ident, auth_source, user_retry=False, adopt_entry_id=""):
+    """Replay the queue in order. user_retry / adopt_entry_id are the user's answer to the conflict
+    currently shown, so they apply only to the head op that carries that conflict."""
     expected_auth_sig = _auth_signature(config)
     auth_fp = _credential_fingerprint(api.credential, auth_source or api.auth_source)
     with _sync_lock():
@@ -2895,8 +3045,17 @@ def flush_pending(config, api, ident, auth_source, user_retry=False):
         synced = 0
         while ops:
             current = dict(ops[0])
+            answering = synced == 0 and bool(str(current.get("conflict") or "").strip())
             try:
-                result = _replay_single_op(ident, api, current, checkpoint=_checkpoint, user_retry=user_retry)
+                result = _replay_single_op(
+                    ident,
+                    api,
+                    current,
+                    checkpoint=_checkpoint,
+                    user_retry=bool(user_retry and answering),
+                    adopt_entry_id=(str(adopt_entry_id or "") if answering else ""),
+                    taken_ids=list(load_confirmed_ids(ident.workspace_id, ident.user_id, auth_fp).values()),
+                )
             except ApiError as err:
                 if err.code == 409:
                     current["conflict"] = str(err)
@@ -3809,7 +3968,7 @@ def cmd_discard(args):
         entry_id = str(fetched_running.get("id") or "")
         if expected_id and entry_id != expected_id:
             _raise_running_mismatch("discard timer", expected_id, fetched_running)
-        api.call("DELETE", "/workspaces/%s/time-entries/%s" % (ident.workspace_id, entry_id))
+        _delete_entry_confirmed(ident, api, entry_id, "discard timer", fetched_running.get("description"))
     except ApiError as err:
         if err.code != 429:
             raise
@@ -4129,7 +4288,7 @@ def cmd_update_running(args):
         changes = _body_changes(base_raw, desired, keep_running=True)
         body = _merge_entry_edit(existing, _entry_fields(base_raw), changes, "update running timer", keep_running=True)
         # Nothing changed -> no write at all (a no-op PUT could still clobber a concurrent edit).
-        updated_raw = api.call("PUT", "/workspaces/%s/time-entries/%s" % (ident.workspace_id, entry_id), body=body) if changes else existing
+        updated_raw = _put_entry_confirmed(ident, api, entry_id, body, "update running timer", keep_running=True) if changes else existing
     except ApiError as err:
         if err.code != 429:
             raise
@@ -4516,7 +4675,7 @@ def cmd_update_entry(args):
         desired = _build_entry_put_body(base_raw, args, keep_running=False)
         changes = _body_changes(base_raw, desired, keep_running=False)
         body = _merge_entry_edit(existing, _entry_fields(base_raw), changes, "update entry", keep_running=False)
-        updated_raw = api.call("PUT", "/workspaces/%s/time-entries/%s" % (ident.workspace_id, args.id), body=body) if changes else existing
+        updated_raw = _put_entry_confirmed(ident, api, args.id, body, "update entry", keep_running=False) if changes else existing
     except ApiError as err:
         if err.code != 429:
             raise
@@ -4588,7 +4747,7 @@ def cmd_delete_entry(args):
                 fresh = None
             if isinstance(fresh, dict):
                 _require_unchanged_since(fresh, base_fields, "delete entry")
-        api.call("DELETE", "/workspaces/%s/time-entries/%s" % (ident.workspace_id, args.id))
+        _delete_entry_confirmed(ident, api, args.id, "delete entry")
     except ApiError as err:
         if err.code != 429:
             raise
@@ -4939,7 +5098,14 @@ def cmd_sync_pending(args):
         _attach_quota_and_pending(payload, config)
         return payload
     auth_fp = _credential_fingerprint(api.credential, source)
-    flush_res = flush_pending(config, api, ident, source, user_retry=bool(getattr(args, "user_retry", False)))
+    flush_res = flush_pending(
+        config,
+        api,
+        ident,
+        source,
+        user_retry=bool(getattr(args, "user_retry", False)),
+        adopt_entry_id=str(getattr(args, "adopt_entry", "") or ""),
+    )
     if flush_res["remaining"] > 0:
         default_err = "Clockify quota still reached" if flush_res["rateLimited"] else "Failed to sync queued changes"
         return _pending_flush_incomplete_payload(
@@ -5250,6 +5416,11 @@ def build_parser():
         "--user-retry",
         action="store_true",
         help="explicit user retry: re-send creates that could not be confirmed and apply untracked legacy edits",
+    )
+    sync_pend.add_argument(
+        "--adopt-entry",
+        default="",
+        help="user confirmation that this Clockify entry ID (one of the listed candidates) is the unconfirmed create",
     )
     sync_pend.set_defaults(handler=cmd_sync_pending)
 
