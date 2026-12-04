@@ -488,6 +488,7 @@ def save_pending(ops, workspace_id, user_id, auth_fingerprint, expected_auth_sig
         latest_config = load_config()
         if expected_auth_sig is not None and _auth_signature(latest_config) != expected_auth_sig:
             return
+        prev_meta = _hold_meta(load_pending(ws_id, user_id=uid, auth_fingerprint=fp))
         if not ops:
             clear_pending()
             return
@@ -498,14 +499,66 @@ def save_pending(ops, workspace_id, user_id, auth_fingerprint, expected_auth_sig
             "workspaceId": ws_id,
             "ops": list(ops),
         }
-        _write_pending_file(safe_pending)
+        _write_pending_file(safe_pending, prev_meta)
 
 
-def _write_pending_file(safe_pending):
+def _hold_meta(ops):
+    """(opId, clearHeld flag) of each op, captured before a mutation (ops may be edited in place)."""
+    return [(str(o.get("opId") or ""), bool(o.get("clearHeld"))) for o in (ops or []) if isinstance(o, dict)]
+
+
+def held_op_ids(ops):
+    """Queued ops held back by a failed Clear: those flagged clearHeld in pending.json (source of
+    truth, carried through every rewrite) plus those listed in a marker copy (backup for when the
+    flag could not be written because pending.json itself was unwritable)."""
+    marker = clear_block_op_ids()
+    out = set()
+    for op in ops or []:
+        if isinstance(op, dict):
+            oid = str(op.get("opId") or "")
+            if op.get("clearHeld") or (oid and oid in marker):
+                out.add(oid)
+    return out
+
+
+def _carry_clear_hold(prev_meta, new_ops):
+    """Make it impossible for a rewrite to drop the hold: an op keeps it if it was held; and when a
+    write removes held ops while introducing new op IDs (fold of a stop/split into a queued start,
+    coalescing, conversions), every new op may derive from a held one and inherits the hold. A pure
+    removal (e.g. the user discarded that local timer) introduces nothing and inherits nothing."""
+    marker = clear_block_op_ids()
+    prev_ids = {oid for oid, _ in prev_meta}
+    held_prev = {oid for oid, flag in prev_meta if flag or oid in marker}
+    new_ids = {str(o.get("opId") or "") for o in new_ops if isinstance(o, dict)}
+    inherit = bool(held_prev - new_ids)
+    out = []
+    for op in new_ops:
+        oid = str(op.get("opId") or "") if isinstance(op, dict) else ""
+        if isinstance(op, dict) and (op.get("clearHeld") or oid in held_prev or (inherit and oid not in prev_ids)):
+            op = dict(op, clearHeld=True)
+        out.append(op)
+    held_now = {str(o.get("opId") or "") for o in out if isinstance(o, dict) and o.get("clearHeld")}
+    return out, held_now, marker
+
+
+def _write_pending_file(safe_pending, prev_meta=None):
+    """The one writer of pending.json. prev_meta (from _hold_meta of the queue before this change)
+    carries a failed-Clear hold through the rewrite; marker copies are updated in the same critical
+    section (callers hold _state_lock) so the backup never lags behind new held op IDs."""
+    held_now, marker = set(), set()
+    if prev_meta is not None:
+        safe_pending = dict(safe_pending)
+        safe_pending["ops"], held_now, marker = _carry_clear_hold(prev_meta, list(safe_pending.get("ops") or []))
     try:
         _write_private_json(pending_path(), safe_pending, indent=None, durable=True)
     except OSError as error:
         raise PendingStoreError("Could not save the local queue file %s (%s)" % (pending_path(), error), 0) from error
+    if held_now and not held_now <= marker:
+        try:
+            write_clear_block(held_now | marker)
+        except OSError:
+            pass  # the clearHeld flags just written in pending.json still hold the queue
+    return safe_pending["ops"]
 
 
 def clear_pending():
@@ -574,16 +627,57 @@ def clear_block_op_ids():
     return blocked
 
 
+def _strip_clear_hold_locked(workspace_id, user_id, auth_fingerprint):
+    """Remove clearHeld flags from pending.json (caller holds _state_lock). Raises PendingStoreError."""
+    ops = load_pending(workspace_id, user_id=user_id, auth_fingerprint=auth_fingerprint)
+    if not any(isinstance(o, dict) and o.get("clearHeld") for o in ops):
+        return
+    stripped = [{k: v for k, v in o.items() if k != "clearHeld"} if isinstance(o, dict) else o for o in ops]
+    _write_pending_file({
+        "version": CACHE_VERSION,
+        "authFingerprint": str(auth_fingerprint),
+        "userId": str(user_id),
+        "workspaceId": str(workspace_id),
+        "ops": stripped,
+    })
+
+
+def hold_queue_after_failed_clear():
+    """Fail closed after a failed Clear (caller holds the sync + state locks): flag every queued op
+    clearHeld in pending.json and write both marker copies with their IDs. Returns None if at least
+    one of them persisted, else an error describing why the queue could not be held."""
+    raw = _read_pending_bytes()
+    try:
+        data = json.loads(raw.decode("utf-8")) if raw else {}
+    except (UnicodeDecodeError, ValueError):
+        data = {}
+    ops = data.get("ops") if isinstance(data, dict) and isinstance(data.get("ops"), list) else []
+    ids = [str(o.get("opId") or "") for o in ops if isinstance(o, dict)]
+    errors = []
+    try:
+        flagged = dict(data, ops=[dict(o, clearHeld=True) if isinstance(o, dict) else o for o in ops])
+        _write_private_json(pending_path(), flagged, indent=None, durable=True)
+        flags_ok = True
+    except OSError as error:
+        flags_ok = False
+        errors.append("queue flags: %s" % (error,))
+    try:
+        write_clear_block(ids)
+        markers_ok = True
+    except OSError as error:
+        markers_ok = False
+        errors.append("markers: %s" % (error,))
+    return None if (flags_ok or markers_ok) else OSError("; ".join(errors))
+
+
 def clear_block_state(ops):
-    """("", False) when nothing is held; (message, True) while the queue must not be replayed.
-    Held while ANY blocked op is still queued: the queue is FIFO, so later ops (even ones enqueued
-    after the failed Clear) would push the blocked head ops out with them. Once none remain the
-    marker is lifted; if a copy cannot be removed the hold stays."""
-    blocked = clear_block_op_ids()
-    if not blocked:
-        return "", False
-    if any(str(op.get("opId") or "") in blocked for op in (ops or []) if isinstance(op, dict)):
+    """(message, True) while a failed Clear holds the queue: while ANY held op is queued nothing is
+    replayed, because the queue is FIFO and later ops would push the held head ops out with them.
+    Once none remain, leftover markers are removed; if a copy cannot be removed the hold stays."""
+    if held_op_ids(ops):
         return CLEAR_BLOCKED_MSG, True
+    if not clear_block_op_ids():
+        return "", False
     failed = remove_clear_block()
     if failed:
         return "Could not remove the failed-Clear marker %s; queued changes stay held until it is removed" % failed, True
@@ -2001,6 +2095,7 @@ def enqueue_pending_op(config, ident, auth_fp, new_op):
         if _auth_signature(latest_config) != expected_auth_sig:
             return []
         ops = load_pending(ident.workspace_id, user_id=ident.user_id, auth_fingerprint=auth_fp)
+        prev_meta = _hold_meta(ops)
         confirmed = load_confirmed_ids(ident.workspace_id, ident.user_id, auth_fp)
         updated = _compact_and_append_op(ops, new_op, confirmed=confirmed)
         if not updated:
@@ -2014,7 +2109,7 @@ def enqueue_pending_op(config, ident, auth_fp, new_op):
             "ops": updated,
         }
         try:
-            _write_pending_file(safe_pending)
+            updated = _write_pending_file(safe_pending, prev_meta)
         except PendingStoreError as error:
             raise PendingStoreError("%s — the change was NOT saved" % (error,), 0) from error
         return updated
@@ -2116,8 +2211,7 @@ def _pending_conflict_fields(ops, queue_token):
 
 def _apply_pending_fields(payload, ops, queue_token):
     """All pending fields of a payload, from one snapshot (see pending_snapshot)."""
-    blocked = clear_block_op_ids() if ops else set()
-    payload["pendingClearBlocked"] = bool(blocked) and any(str(op.get("opId") or "") in blocked for op in ops if isinstance(op, dict))
+    payload["pendingClearBlocked"] = bool(ops) and bool(held_op_ids(ops))
     payload["pendingCount"] = len(ops)
     payload["pendingSummary"] = _pending_summary_text(len(ops))
     payload["pendingConflict"] = _pending_conflict_text(ops)
@@ -2305,6 +2399,7 @@ def _commit_pending_update(
         if expected_auth_sig is not None and _auth_signature(latest_config) != expected_auth_sig:
             return []
         latest = load_pending(ws_id, user_id=uid, auth_fingerprint=fp)
+        prev_meta = _hold_meta(latest)
         if completed_op_id:
             cid = str(completed_op_id)
             for idx, item in enumerate(latest):
@@ -2330,8 +2425,7 @@ def _commit_pending_update(
             "workspaceId": ws_id,
             "ops": latest,
         }
-        _write_pending_file(safe_pending)
-        return latest
+        return _write_pending_file(safe_pending, prev_meta)
 
 
 def _rebind_local_refs(ops, local_id, server_id):
@@ -2360,7 +2454,9 @@ def _write_pending_ops_strict(ws_id, uid, fp, expected_auth_sig, mutate):
         latest_config = load_config()
         if expected_auth_sig is not None and _auth_signature(latest_config) != expected_auth_sig:
             raise ApiError("Account changed while saving a local sync checkpoint; request not sent")
-        latest = mutate(load_pending(ws_id, user_id=uid, auth_fingerprint=fp))
+        current = load_pending(ws_id, user_id=uid, auth_fingerprint=fp)
+        prev_meta = _hold_meta(current)
+        latest = mutate(current)
         safe_pending = {
             "version": CACHE_VERSION,
             "authFingerprint": fp,
@@ -2369,10 +2465,9 @@ def _write_pending_ops_strict(ws_id, uid, fp, expected_auth_sig, mutate):
             "ops": latest,
         }
         try:
-            _write_private_json(pending_path(), safe_pending, indent=None, durable=True)
-        except OSError as error:
-            raise ApiError("Could not save local sync checkpoint (%s); request not sent" % (error,)) from error
-        return latest
+            return _write_pending_file(safe_pending, prev_meta)
+        except PendingStoreError as error:
+            raise ApiError("Could not save local sync checkpoint (%s); request not sent" % (error.__cause__ or error,)) from error
 
 
 def _checkpoint_pending_op(workspace_id, user_id, auth_fingerprint, expected_auth_sig, op):
@@ -3286,7 +3381,16 @@ CONFLICT_CHANGED_MSG = (
 
 
 def flush_pending(
-    config, api, ident, auth_source, user_retry=False, adopt_entry_id="", expected_op="", conflict_token_arg="", user_sync=False
+    config,
+    api,
+    ident,
+    auth_source,
+    user_retry=False,
+    adopt_entry_id="",
+    expected_op="",
+    conflict_token_arg="",
+    user_sync=False,
+    queue_token_arg="",
 ):
     """Replay the queue in order. user_retry / adopt_entry_id are the user's answer to the conflict
     the panel showed; they are honoured only if, under the sync lock, the head op is still that op
@@ -3297,26 +3401,20 @@ def flush_pending(
     answering_requested = bool(user_retry or adopt_entry_id)
     with _sync_lock():
         ops, queue_token = pending_snapshot(ident.workspace_id, ident.user_id, auth_fp)
-        # A failed Clear blocks replay of exactly that queue (every path: sync-pending, status refresh,
-        # flush-before-mutation) until the user explicitly syncs (user_sync) or Clear succeeds.
-        if ops:
-            if user_sync:
-                failed = remove_clear_block()
-                hold = ("Could not lift the failed-Clear hold: %s — nothing was sent" % failed) if failed else ""
-            else:
-                hold, _held = clear_block_state(ops)
-            if hold:
-                return {
-                    "synced": 0,
-                    "remaining": len(ops),
-                    "rateLimited": False,
-                    "conflict": False,
-                    "clearBlocked": True,
-                    "retryAfter": 0,
-                    "error": hold,
-                }
-        elif clear_block_op_ids():
-            remove_clear_block()  # queue empty: nothing left to hold
+
+        def _held(message):
+            return {
+                "synced": 0,
+                "remaining": len(ops),
+                "rateLimited": False,
+                "conflict": False,
+                "clearBlocked": True,
+                "retryAfter": 0,
+                "error": message,
+            }
+
+        # 1. Validate the user's answer first (head op + token as shown, which includes any clearHeld
+        #    flag). A stale answer changes nothing: the hold, if any, stays intact.
         if answering_requested:
             head = ops[0] if ops else None
             if (
@@ -3335,6 +3433,24 @@ def flush_pending(
                     "retryAfter": 0,
                     "error": CONFLICT_CHANGED_MSG,
                 }
+        # 2. A failed Clear holds the queue on every path (sync-pending, status refresh,
+        #    flush-before-mutation). Only an explicit Sync Now / Retry Sync for the exact queue shown
+        #    lifts it, in the same locked step that goes on to send.
+        if ops:
+            hold, held = clear_block_state(ops)
+            if held:
+                if not user_sync:
+                    return _held(hold)
+                if not str(queue_token_arg or "") or str(queue_token_arg) != queue_token:
+                    return _held("The held queue changed since it was shown — nothing was sent; review it again")
+                failed = remove_clear_block()
+                if failed:
+                    return _held("Could not lift the failed-Clear hold: %s — nothing was sent" % failed)
+                with _state_lock():
+                    _strip_clear_hold_locked(ident.workspace_id, ident.user_id, auth_fp)
+                ops, queue_token = pending_snapshot(ident.workspace_id, ident.user_id, auth_fp)
+        elif clear_block_op_ids():
+            remove_clear_block()  # queue empty: nothing left to hold
         if not ops:
             return {"synced": 0, "remaining": 0, "rateLimited": False, "conflict": False, "retryAfter": 0, "error": ""}
 
@@ -5416,6 +5532,7 @@ def cmd_sync_pending(args):
         expected_op=str(getattr(args, "expected_op", "") or ""),
         conflict_token_arg=str(getattr(args, "conflict_token", "") or ""),
         user_sync=bool(getattr(args, "user_sync", False)),
+        queue_token_arg=str(getattr(args, "queue_token", "") or ""),
     )
     if flush_res["remaining"] > 0:
         default_err = "Clockify quota still reached" if flush_res["rateLimited"] else "Failed to sync queued changes"
@@ -5461,18 +5578,19 @@ def cmd_clear_pending(args):
             # An empty token means the panel showed no queued changes: nothing of this queue to clear.
             if expected_queue is None or str(expected_queue):
                 attempted = True
-                blocked_ids = [str(o.get("opId") or "") for o in load_pending() if isinstance(o, dict)]
                 try:
                     clear_pending()
                 except PendingStoreError as error:
                     failure = error
                     # Fail closed: the user asked to drop these ops; hold the queue while any remains.
-                    try:
-                        write_clear_block(blocked_ids)
-                    except OSError as marker_error:
-                        block_error = marker_error
+                    block_error = hold_queue_after_failed_clear()
                 else:
-                    marker_left = remove_clear_block()
+                    # Lift the hold only once the queue is confirmed gone.
+                    if pending_path().exists() or load_pending():
+                        failure = PendingStoreError("Could not remove the local queue file %s (it is still present)" % pending_path(), 0)
+                        block_error = hold_queue_after_failed_clear()
+                    else:
+                        marker_left = remove_clear_block()
     cred, _, source = resolve_auth(config)
     if not cred:
         payload = unconfigured(config)
@@ -5492,10 +5610,9 @@ def cmd_clear_pending(args):
     # Acknowledge only once the queue is gone: the payload above re-read it (one snapshot).
     if failure is None and attempted and (int(payload.get("pendingCount") or 0) > 0 or pending_path().exists()):
         failure = PendingStoreError("Could not remove the local queue file %s (it is still present)" % pending_path(), 0)
-        try:
-            write_clear_block([str(o.get("opId") or "") for o in load_pending() if isinstance(o, dict)])
-        except OSError as marker_error:
-            block_error = marker_error
+        with _sync_lock():
+            with _state_lock():
+                block_error = hold_queue_after_failed_clear()
         _attach_quota_and_pending(payload, config, payload.get("workspaceId"), payload.get("userId"),
                                   _credential_fingerprint(cred, source) if cred else "")
     if failure is not None:
@@ -5791,6 +5908,7 @@ def build_parser():
         action="store_true",
         help="explicit Sync Now / Retry Sync from the user: lifts a failed-Clear block on the queue",
     )
+    sync_pend.add_argument("--queue-token", default="", help="token of the queue the user saw (pendingQueueToken); required to lift a failed-Clear hold")
     sync_pend.add_argument("--expected-op", default="", help="opId of the conflict the user answered (pendingConflictOpId)")
     sync_pend.add_argument("--conflict-token", default="", help="token of the conflict the user answered (pendingConflictToken)")
     sync_pend.set_defaults(handler=cmd_sync_pending)

@@ -214,11 +214,11 @@ Item {
   // untracked pre-1.3.6 edit.
   // The conflict answer is bound to the op and conflict state shown (--expected-op/--conflict-token).
   // Called with an argument only from the panel buttons (explicit: --user-sync lifts a failed-Clear
-  // block); the background timer passes none.
+  // hold, but only for the exact queue shown, --queue-token); the background timer passes none.
   function syncPending(userRetry) {
     if (!ready) return
     var cmd = [helperPath, "sync-pending"]
-    if (userRetry !== undefined) cmd.push("--user-sync")
+    if (userRetry !== undefined) cmd.push("--user-sync", "--queue-token", pendingQueueToken)
     if (userRetry === true) {
       if (!pendingActionArmed || pendingConflictToken === "") return
       cmd.push("--user-retry", "--expected-op", pendingConflictOpId, "--conflict-token", pendingConflictToken)

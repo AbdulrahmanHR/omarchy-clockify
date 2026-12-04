@@ -4499,7 +4499,7 @@ class V1310QueueStoreTests(unittest.TestCase):
         # Block state is derived from every helper payload (durable marker), not kept in panel memory.
         self.assertIn("pendingClearBlocked = payload.pendingClearBlocked === true", service)
         self.assertIn("&& !root.pendingClearBlocked", service)
-        self.assertIn('if (userRetry !== undefined) cmd.push("--user-sync")', service)
+        self.assertIn('if (userRetry !== undefined) cmd.push("--user-sync", "--queue-token", pendingQueueToken)', service)
         self.assertIn("clockify.pendingClearBlocked", panel)
 
     # ---- Durable "Clear failed" marker honoured by every replay path ----------------------------
@@ -4546,7 +4546,8 @@ class V1310QueueStoreTests(unittest.TestCase):
         api = FakeClockify()
         with mock.patch.object(clockify, "open_client", return_value=(api, self.ident, "api-key")), \
              mock.patch.object(clockify, "snapshot", return_value={"ok": True, "configured": True}):
-            payload = clockify.cmd_sync_pending(clockify.build_parser().parse_args(["sync-pending", "--user-sync"]))
+            payload = clockify.cmd_sync_pending(clockify.build_parser().parse_args(
+                ["sync-pending", "--user-sync", "--queue-token", clockify.pending_queue_token()]))
         self.assertIsNot(payload.get("ok"), False)
         self.assertEqual([c[0] for c in api.writes()], ["POST"])
         self.assertEqual(self._pending(), [])
@@ -4566,13 +4567,21 @@ class V1310QueueStoreTests(unittest.TestCase):
         self.assertTrue(payload["pendingClearBlocked"])
         self.assertEqual(payload["pendingCount"], 2)
         # Only the user's explicit Sync Now sends them, all of them, and lifts the hold.
-        res = clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", user_sync=True)
+        res = clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", user_sync=True,
+                                     queue_token_arg=clockify.pending_queue_token())
         self.assertEqual(res["remaining"], 0, msg=res)
         self.assertEqual(len(api.writes("POST")), 2)
         self.assertEqual(clockify.clear_block_op_ids(), set())
 
+    def _strip_flags_on_disk(self):
+        """Simulate a failed Clear whose clearHeld flag write also failed: only the markers remain."""
+        data = json.loads(clockify.pending_path().read_text(encoding="utf-8"))
+        data["ops"] = [{k: v for k, v in o.items() if k != "clearHeld"} for o in data["ops"]]
+        clockify._write_private_json(clockify.pending_path(), data, indent=None)
+
     def test_state_dir_copy_alone_still_blocks_after_reboot(self):
         self._failed_clear()
+        self._strip_flags_on_disk()
         runtime_copy = [p for p in clockify.clear_block_paths() if str(p).startswith(os.environ["XDG_RUNTIME_DIR"])][0]
         runtime_copy.unlink()  # tmpfs wiped by a reboot
         api = FakeClockify()
@@ -4582,6 +4591,7 @@ class V1310QueueStoreTests(unittest.TestCase):
         state_copy = clockify.clear_block_paths()[0]
         clockify.write_clear_block(["m1"])
         state_copy.unlink()
+        self.assertFalse(any(o.get("clearHeld") for o in self._pending()))
         self.assertTrue(self._flush(api)["clearBlocked"])
         self.assertEqual(api.writes(), [])
 
@@ -4590,7 +4600,8 @@ class V1310QueueStoreTests(unittest.TestCase):
         api = FakeClockify()
         state_copy = clockify.clear_block_paths()[0]
         with self._deny_unlink_of(state_copy):
-            res = clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", user_sync=True)
+            res = clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", user_sync=True,
+                                         queue_token_arg=clockify.pending_queue_token())
         self.assertTrue(res["clearBlocked"])
         self.assertIn("Could not lift the failed-Clear hold", res["error"])
         self.assertEqual(api.writes(), [])
@@ -4604,7 +4615,7 @@ class V1310QueueStoreTests(unittest.TestCase):
         state_copy = clockify.clear_block_paths()[0]
 
         def _no_state_copy(path, data, indent=2, durable=False):
-            if path == state_copy:
+            if path in (state_copy, clockify.pending_path()):  # no flags, no state copy: runtime copy only
                 raise OSError(30, "Read-only file system")
             return real_write(path, data, indent=indent, durable=durable)
 
@@ -4613,11 +4624,12 @@ class V1310QueueStoreTests(unittest.TestCase):
             payload = self._clear(clockify.pending_queue_token())
         self.assertNotIn("could not be blocked", payload["error"])
         self.assertTrue(payload["pendingClearBlocked"])
+        self.assertFalse(any(o.get("clearHeld") for o in self._pending()))
         self.assertTrue(self._flush(FakeClockify())["clearBlocked"])
 
     def test_successful_clear_removes_the_marker(self):
-        token = self._failed_clear()
-        self.assertEqual(self._clear(token)["note"], "Cleared local pending queue")
+        self._failed_clear()
+        self.assertEqual(self._clear(clockify.pending_queue_token())["note"], "Cleared local pending queue")
         self.assertEqual(clockify.clear_block_op_ids(), set())
         self.assertFalse(any(p.exists() for p in clockify.clear_block_paths()))
 
@@ -4637,13 +4649,148 @@ class V1310QueueStoreTests(unittest.TestCase):
     def test_clear_fails_closed_when_the_marker_cannot_be_written_either(self):
         self._seed_cache()
         self._enqueue("m1")
+        real_write = clockify._write_private_json
+
+        def _ro_pending(path, data, indent=2, durable=False):
+            if path == clockify.pending_path():
+                raise PermissionError(13, "Permission denied")
+            return real_write(path, data, indent=indent, durable=durable)
+
         with self._deny_unlink_of(clockify.pending_path()), \
+             mock.patch.object(clockify, "_write_private_json", side_effect=_ro_pending), \
              mock.patch.object(clockify, "write_clear_block", side_effect=PermissionError(13, "Permission denied")):
             payload = self._clear(clockify.pending_queue_token())
         self.assertIs(payload["ok"], False)
         self.assertIn("Automatic sync could not be blocked either", payload["error"])
         self.assertIn("may be sent on the next sync or action", payload["error"])
         self.assertFalse(payload["pendingClearBlocked"])
+
+
+class V1311HoldCarryTests(unittest.TestCase):
+    """v1.3.11: a failed-Clear hold survives every rewrite of the held ops, and is lifted only by a
+    validated explicit sync or a Clear that confirmed the queue is gone."""
+
+    setUp = V135RaceTests.setUp
+    tearDown = V135RaceTests.tearDown
+    _seed_cache = V135RaceTests._seed_cache
+    _view = V135RaceTests._view
+    _run = V135RaceTests._run
+    _pending = V135RaceTests._pending
+    _flush = V135RaceTests._flush
+    _clear = V1310QueueStoreTests._clear
+    _deny_unlink_of = staticmethod(V1310QueueStoreTests._deny_unlink_of)
+
+    def _queue_local_start(self):
+        self._seed_cache()
+        clockify.enqueue_pending_op(clockify.load_config(), self.ident, self.fp, {
+            "opId": "sL", "kind": "start", "localId": "local:L", "stopBeforeStart": False,
+            "body": {"start": "2026-12-04T11:00:00Z", "description": "Retained", "billable": False, "tagIds": []},
+            "queuedAt": "2026-12-04T11:00:00Z"})
+
+    def _fail_clear(self):
+        with self._deny_unlink_of(clockify.pending_path()):
+            payload = self._clear(clockify.pending_queue_token())
+        self.assertTrue(payload["clearFailed"])
+        self.assertTrue(all(o.get("clearHeld") for o in self._pending()))
+        return payload
+
+    def _assert_held(self, api):
+        before = self._pending()
+        self.assertTrue(before and all(o.get("clearHeld") for o in before), msg=before)
+        res = self._flush(api)
+        self.assertTrue(res.get("clearBlocked"), msg=res)
+        self.assertEqual(api.writes(), [])
+        self.assertEqual(self._pending(), before)
+
+    def test_stop_of_retained_local_timer_keeps_the_hold(self):
+        self._queue_local_start()
+        self._fail_clear()
+        res = self._run(FakeClockify(), ["stop", "--expected-id", "local:L"])
+        self.assertTrue(res["ok"])
+        ops = self._pending()
+        self.assertNotIn("sL", [o["opId"] for o in ops])  # folded: the op ID changed
+        self._assert_held(FakeClockify())
+        self.assertTrue(set(o["opId"] for o in ops) <= clockify.clear_block_op_ids())  # markers follow
+
+    def test_split_of_retained_local_timer_keeps_the_hold(self):
+        self._queue_local_start()
+        self._fail_clear()
+        res = self._run(FakeClockify(), ["split-running", "--expected-id", "local:L", "--minutes-ago", "5"])
+        self.assertTrue(res["ok"])
+        self._assert_held(FakeClockify())
+
+    def test_coalesced_edit_of_a_held_op_keeps_the_hold(self):
+        self._queue_local_start()
+        self._fail_clear()
+        self._run(FakeClockify(), ["update-running", "--description", "Renamed", "--expected-id", "local:L"])
+        self._assert_held(FakeClockify())
+        self._run(FakeClockify(), ["discard", "--expected-id", "local:L"])  # the user's own removal
+        self.assertEqual(self._pending(), [])
+
+    def test_marker_backup_carries_the_hold_when_flags_were_never_written(self):
+        self._queue_local_start()
+        clockify.write_clear_block(["sL"])  # only the external marker (pending.json was unwritable)
+        self.assertFalse(any(o.get("clearHeld") for o in self._pending()))
+        self._run(FakeClockify(), ["stop", "--expected-id", "local:L"])
+        self._assert_held(FakeClockify())
+
+    def test_stale_sync_or_retry_keeps_the_hold_and_a_valid_one_sends(self):
+        self._queue_local_start()
+        self._fail_clear()
+        api = FakeClockify()
+        stale_queue = clockify.pending_queue_token()
+        clockify.enqueue_pending_op(clockify.load_config(), self.ident, self.fp, {
+            "opId": "m2", "kind": "add-manual", "localId": "local:m2", "queuedAt": "2026-12-04T11:10:00Z",
+            "body": {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T09:00:00Z", "description": "Later"}})
+        res = clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", user_sync=True, queue_token_arg=stale_queue)
+        self.assertTrue(res["clearBlocked"])
+        self.assertIn("changed since it was shown", res["error"])
+        self.assertEqual(api.writes(), [])
+        self.assertTrue(clockify.clear_block_op_ids())
+        self.assertTrue(any(o.get("clearHeld") for o in self._pending()))
+        # A stale conflict answer (Retry Sync) is refused before the hold is touched.
+        res = clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", user_sync=True, user_retry=True,
+                                     expected_op="sL", conflict_token_arg="stale", queue_token_arg=clockify.pending_queue_token())
+        self.assertTrue(res["staleAnswer"])
+        self.assertEqual(api.writes(), [])
+        self.assertTrue(clockify.clear_block_op_ids())
+        self.assertTrue(any(o.get("clearHeld") for o in self._pending()))
+        # The explicit sync for the queue as shown lifts the hold and sends everything.
+        res = clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", user_sync=True,
+                                     queue_token_arg=clockify.pending_queue_token())
+        self.assertEqual(res["remaining"], 0, msg=res)
+        self.assertEqual(len(api.writes("POST")), 2)
+        self.assertEqual(clockify.clear_block_op_ids(), set())
+
+    def test_valid_conflict_retry_on_a_held_queue_validates_first_then_sends(self):
+        body = {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T09:00:00Z", "description": "Lost", "billable": False, "tagIds": []}
+        clockify.enqueue_pending_op(clockify.load_config(), self.ident, self.fp, {
+            "opId": "m1", "kind": "add-manual", "localId": "local:m1", "body": body, "createAmbiguous": True,
+            "preexistingIds": [], "checkpointAt": "2026-12-04T09:00:00Z", "queuedAt": "2026-12-04T09:00:00Z"})
+        api = FakeClockify()
+        self.assertTrue(self._flush(api)["conflict"])
+        self._seed_cache()
+        self._fail_clear()
+        head = self._pending()[0]
+        res = clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", user_sync=True, user_retry=True,
+                                     expected_op="m1", conflict_token_arg=clockify.conflict_token(head),
+                                     queue_token_arg=clockify.pending_queue_token())
+        self.assertEqual(res["remaining"], 0, msg=res)
+        self.assertEqual([c[0] for c in api.writes()], ["POST"])
+
+    def test_clear_lifts_the_hold_only_after_the_queue_is_confirmed_gone(self):
+        self._queue_local_start()
+        self._fail_clear()
+        with mock.patch.object(clockify, "clear_pending", side_effect=lambda: None), \
+             mock.patch.object(clockify, "remove_clear_block", wraps=clockify.remove_clear_block) as lift:  # "succeeds" but the file stays
+            payload = self._clear(clockify.pending_queue_token())
+        lift.assert_not_called()  # never lifted, not even momentarily
+        self.assertIs(payload["ok"], False)
+        self.assertTrue(clockify.clear_block_op_ids())  # hold not lifted
+        self.assertTrue(payload["pendingClearBlocked"])
+        payload = self._clear(clockify.pending_queue_token())
+        self.assertEqual(payload["note"], "Cleared local pending queue")
+        self.assertEqual(clockify.clear_block_op_ids(), set())
 
 
 if __name__ == "__main__":
