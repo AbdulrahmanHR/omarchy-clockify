@@ -181,9 +181,13 @@ Item {
     }
   }
 
-  function syncPending() {
+  // userRetry: the user explicitly pressed Retry Sync on a conflict. Only then may the helper
+  // re-send a create it could not confirm, or apply an untracked pre-1.3.6 edit.
+  function syncPending(userRetry) {
     if (!ready) return
-    runAction([helperPath, "sync-pending"], true)
+    var cmd = [helperPath, "sync-pending"]
+    if (userRetry === true) cmd.push("--user-retry")
+    runAction(cmd, true)
   }
 
   function clearPending() {

@@ -93,6 +93,10 @@ def pending_path():
     return _xdg_omarchy_dir() / "clockify-pending.json"
 
 
+def confirmed_ids_path():
+    return _xdg_omarchy_dir() / "clockify-confirmed-ids.json"
+
+
 def clockify_desktop_leveldb_dir():
     base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
     return Path(base) / "Clockify" / "Local Storage" / "leveldb"
@@ -438,6 +442,68 @@ def clear_pending():
         pass
 
 
+CONFIRMED_IDS_MAX = 200
+CONFIRMED_IDS_MAX_AGE_SEC = 14 * 86400
+
+
+def load_confirmed_ids(workspace_id, user_id, auth_fingerprint):
+    """local:<id> -> server entry ID for queued/unconfirmed entries Clockify has since confirmed.
+
+    Kept outside pending.json so it survives the queue emptying: a later action bound to a local
+    timer the panel still shows is redirected to that timer's server ID instead of being dropped
+    or applied to whatever is running now.
+    """
+    data = _read_json_dict(confirmed_ids_path())
+    if (
+        data.get("version") != CACHE_VERSION
+        or str(data.get("workspaceId") or "") != str(workspace_id or "")
+        or str(data.get("userId") or "") != str(user_id or "")
+        or str(data.get("authFingerprint") or "") != str(auth_fingerprint or "")
+    ):
+        return {}
+    ids = data.get("ids")
+    if not isinstance(ids, dict):
+        return {}
+    return {str(k): str((v or {}).get("id") or "") for k, v in ids.items() if isinstance(v, dict) and (v or {}).get("id")}
+
+
+def _record_confirmed_id_locked(workspace_id, user_id, auth_fingerprint, local_id, server_id):
+    """Caller must hold _state_lock."""
+    lid, sid = str(local_id or ""), str(server_id or "")
+    if not lid.startswith("local:") or not sid:
+        return
+    data = _read_json_dict(confirmed_ids_path())
+    same_scope = (
+        data.get("version") == CACHE_VERSION
+        and str(data.get("workspaceId") or "") == str(workspace_id)
+        and str(data.get("userId") or "") == str(user_id)
+        and str(data.get("authFingerprint") or "") == str(auth_fingerprint)
+    )
+    ids = dict(data.get("ids") or {}) if same_scope and isinstance(data.get("ids"), dict) else {}
+    now_ts = now_utc()
+    ids[lid] = {"id": sid, "at": utc_stamp(now_ts)}
+    cutoff = now_ts - timedelta(seconds=CONFIRMED_IDS_MAX_AGE_SEC)
+    kept = sorted(
+        ((k, v) for k, v in ids.items() if isinstance(v, dict) and (parse_stamp(v.get("at")) or now_ts) >= cutoff),
+        key=lambda kv: str(kv[1].get("at") or ""),
+    )[-CONFIRMED_IDS_MAX:]
+    try:
+        _write_private_json(
+            confirmed_ids_path(),
+            {
+                "version": CACHE_VERSION,
+                "workspaceId": str(workspace_id),
+                "userId": str(user_id),
+                "authFingerprint": str(auth_fingerprint),
+                "ids": dict(kept),
+            },
+            indent=None,
+            durable=True,
+        )
+    except OSError:
+        pass
+
+
 # ----------------------------------------------------- leveldb / jwt auth
 
 def _snappy_decompress(data):
@@ -678,7 +744,9 @@ class Api:
                 pass
         self.connection = None
 
-    def call(self, method, path, body=None, params=None):
+    def call(self, method, path, body=None, params=None, no_resend=False):
+        """no_resend=True: never re-send this request after it may have reached Clockify (a later
+        failure raises ApiError(ambiguous=True)); used for writes whose body must not go stale."""
         http_method = str(method or "").strip().upper()
         if self.auth_source == "desktop-app" and http_method not in ("GET", "HEAD", "OPTIONS"):
             raise ApiError(
@@ -701,7 +769,7 @@ class Api:
         candidates.extend(a for a in self.addresses if a != self.address and a[1][0] == self.preferred)
         candidates.extend(a for a in self.addresses if a != self.address and a[1][0] != self.preferred)
 
-        is_idempotent = http_method in ("GET", "HEAD", "PUT", "DELETE", "OPTIONS")
+        is_idempotent = http_method in ("GET", "HEAD", "PUT", "DELETE", "OPTIONS") and not no_resend
         failure = None
         expiry = monotonic() + DEADLINE
         while candidates and monotonic() < expiry:
@@ -1488,6 +1556,9 @@ def _extract_stop_before_start_op(start_op, end_fallback="", queued_fallback="")
         "queuedAt": str(start_op.get("queuedAt") or queued_fallback or ""),
         "summary": "Stop previous timer",
     }
+    if not stop_op["targetEntryId"] and str(start_op.get("stopTargetLocalId") or ""):
+        stop_op.pop("targetEntryId", None)
+        stop_op["targetLocalId"] = str(start_op["stopTargetLocalId"])
     stop_desc = str(start_op.get("stopTargetDescription") or "").strip()
     if stop_desc:
         stop_op["targetDescription"] = stop_desc
@@ -1533,9 +1604,56 @@ def _append_bound_to_frozen(out, new_op, frozen_op, key="targetLocalId"):
     return out
 
 
-def _compact_and_append_op(ops, new_op):
+_RUNNING_TARGET_KINDS = ("stop", "discard", "split-running", "update-running")
+
+
+def _compact_and_append_op(ops, new_op, confirmed=None):
     out = [dict(o) for o in (ops or [])]
+    new_op = dict(new_op)
     kind = str(new_op.get("kind") or "")
+    confirmed = confirmed or {}
+
+    # Binding gate (runs under the state lock, against the queue as it is now):
+    # an op only folds into the queued local timer it was issued for.
+    if kind in _RUNNING_TARGET_KINDS or (kind == "start" and new_op.get("stopBeforeStart")):
+        lkey, skey = ("stopTargetLocalId", "stopTargetEntryId") if kind == "start" else ("targetLocalId", "targetEntryId")
+        gate_idx = _find_active_local_start_idx(out)
+        active_lid = str(out[gate_idx].get("localId") or "") if gate_idx >= 0 else ""
+        bound_lid = str(new_op.get(lkey) or "")
+        bound_sid = str(new_op.get(skey) or "")
+        if bound_lid:
+            if bound_lid != active_lid:
+                confirmed_sid = confirmed.get(bound_lid)
+                if not confirmed_sid:
+                    raise ApiError(
+                        "Cannot %s: local timer %s is no longer the running timer here (it was replaced, "
+                        "discarded or synced) — nothing was changed; refresh and retry"
+                        % (str(new_op.get("summary") or kind).lower(), bound_lid),
+                        409,
+                    )
+                # The local timer the user acted on has been confirmed on Clockify: bind to its server
+                # ID and never fold into whatever local timer is queued now.
+                new_op[skey] = confirmed_sid
+                new_op.pop(lkey, None)
+                out.append(new_op)
+                return out
+        elif bound_sid and gate_idx >= 0:
+            # Aimed at a server timer while a queued local timer has replaced it: keep it separate so
+            # replay surfaces the conflict instead of stopping/discarding/editing the replacement.
+            out.append(new_op)
+            return out
+
+    if kind in ("update-entry", "delete-entry"):
+        target_local = str(new_op.get("entryId") or "")
+        if target_local.startswith("local:") and not any(str(o.get("localId") or "") == target_local for o in out):
+            confirmed_sid = confirmed.get(target_local)
+            if not confirmed_sid:
+                raise ApiError(
+                    "Cannot change local entry %s: it is no longer queued (it was removed or synced) — "
+                    "nothing was changed; refresh and retry" % target_local,
+                    409,
+                )
+            new_op["entryId"] = confirmed_sid
 
     active_idx = _find_active_local_start_idx(out)
     if active_idx >= 0 and _is_frozen_create(out[active_idx]):
@@ -1588,6 +1706,7 @@ def _compact_and_append_op(ops, new_op):
             next_op = dict(new_op)
             next_op["stopBeforeStart"] = False
             next_op.pop("stopTargetEntryId", None)
+            next_op.pop("stopTargetLocalId", None)
             next_op.pop("stopTargetDescription", None)
             out.append(next_op)
             return out
@@ -1724,7 +1843,8 @@ def enqueue_pending_op(config, ident, auth_fp, new_op):
         if _auth_signature(latest_config) != expected_auth_sig:
             return []
         ops = load_pending(ident.workspace_id, user_id=ident.user_id, auth_fingerprint=auth_fp)
-        updated = _compact_and_append_op(ops, new_op)
+        confirmed = load_confirmed_ids(ident.workspace_id, ident.user_id, auth_fp)
+        updated = _compact_and_append_op(ops, new_op, confirmed=confirmed)
         if not updated:
             clear_pending()
             return []
@@ -1958,6 +2078,7 @@ def _commit_pending_update(
                     latest.pop(idx)
                     break
             if rebind:
+                _record_confirmed_id_locked(ws_id, uid, fp, rebind[0], rebind[1])
                 _rebind_local_refs(latest, rebind[0], rebind[1])
         elif mutated_op is not None:
             mid = str(mutated_op.get("opId") or "")
@@ -2043,7 +2164,18 @@ def _checkpoint_pending_op(workspace_id, user_id, auth_fingerprint, expected_aut
     )
 
 
-def _checkpointed_create(config, api, ident, auth_fp, body, kind="add-manual", summary="Create entry", path=None, exclude_ids=None):
+def _checkpointed_create(
+    config,
+    api,
+    ident,
+    auth_fp,
+    body,
+    kind="add-manual",
+    summary="Create entry",
+    path=None,
+    exclude_ids=None,
+    known_running_ids=None,
+):
     """POST a new time entry behind a durable "create in flight" checkpoint in pending.json.
 
     The checkpoint is written (fsync + rename) before the POST and removed only after a confirmed
@@ -2072,6 +2204,9 @@ def _checkpointed_create(config, api, ident, auth_fp, body, kind="add-manual", s
     request_path = path or ("/workspaces/%s/time-entries" % ident.workspace_id)
     # Hold the sync lock so no concurrent flush reconciles (and re-POSTs) this op while it is in flight.
     with _sync_lock():
+        # Pre-POST snapshot of entries that already match: reconciliation never adopts these.
+        op["preexistingIds"] = _snapshot_preexisting_matches(ident, api, body, known_running_ids=known_running_ids)
+        op["checkpointAt"] = utc_stamp(now_utc())
         _write_pending_ops_strict(ws_id, uid, fp, expected_auth_sig, lambda latest: latest + [dict(op)])
         try:
             created = api.call("POST", request_path, body=(None if path else body))
@@ -2107,6 +2242,15 @@ def _checkpointed_create(config, api, ident, auth_fp, body, kind="add-manual", s
         return created
 
 
+def _known_running_ids(has_local_running, fetched_running):
+    """IDs from the caller's in-progress read made just before the create (None = unknown)."""
+    if has_local_running:
+        return None
+    if isinstance(fetched_running, dict) and fetched_running.get("id"):
+        return [str(fetched_running["id"])]
+    return []
+
+
 def _unconfirmed_create_payload(config, api, ident, source, auth_fp, err, stopped_raw=None):
     if stopped_raw:
         try:
@@ -2122,27 +2266,32 @@ def _unconfirmed_create_payload(config, api, ident, source, auth_fp, err, stoppe
     return payload
 
 
-def _guard_local_expected(raw_expected, local_run, action_label):
+def _guard_local_expected(raw_expected, local_run, action_label, confirmed=None):
     """Bind an action to the timer the panel displayed, including queued local timers.
 
-    raw_expected is the --expected-id exactly as sent by the panel (may be "local:..."). If the
-    displayed timer was local and is no longer the overlay's running timer (synced, discarded or
-    replaced), refuse with 409 rather than acting on whatever is running now.
+    raw_expected is the --expected-id exactly as sent by the panel (may be "local:..."). Returns
+    the server entry ID the action must target ("" for the local-queue path or no expectation).
+    A displayed local timer that Clockify has since confirmed resolves to its server ID; one that
+    is no longer the running timer (replaced or discarded) is refused with 409.
     """
     raw = str(raw_expected or "").strip()
     if not raw:
-        return
+        return ""
     local_id = str(local_run.get("id") or "") if isinstance(local_run, dict) else ""
     if local_id.startswith("local:"):
         if raw != local_id:
             _raise_running_mismatch(action_label, raw, local_run)
-        return
+        return ""
     if raw.startswith("local:"):
+        confirmed_sid = (confirmed or {}).get(raw)
+        if confirmed_sid:
+            return confirmed_sid
         raise ApiError(
-            "Cannot %s: the timer you confirmed (%s) is no longer the running timer here (it may have synced "
-            "or changed) — refresh and retry" % (action_label, raw),
+            "Cannot %s: the timer you confirmed (%s) is no longer the running timer here (it may have been "
+            "replaced or discarded) — refresh and retry" % (action_label, raw),
             409,
         )
+    return raw
 
 
 def _clean_expected_id(raw_id):
@@ -2274,16 +2423,31 @@ def _entry_matches_create_body(server_entry, body):
     return srv_tags == body_tags
 
 
-def _reconcile_created_time_entry(ident, api, body, exclude_ids=None):
-    excluded = {str(x) for x in (exclude_ids or []) if x}
-    if not isinstance(body, dict):
+CREATE_ID_SKEW_SEC = 600
+
+
+def _objectid_time(entry_id):
+    """Creation time embedded in a Mongo ObjectId-shaped entry ID (first 4 bytes), else None.
+    Used only as a secondary filter; IDs that do not look like ObjectIds are not filtered."""
+    eid = str(entry_id or "")
+    if len(eid) != 24:
         return None
+    try:
+        return datetime.fromtimestamp(int(eid[:8], 16), tz=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _matching_create_candidates(ident, api, body, include_running=True):
+    """Server entries matching a create body (same queries before the POST and at reconciliation)."""
+    if not isinstance(body, dict):
+        return []
     start_dt = parse_stamp(body.get("start"))
     if start_dt is None:
-        return None
+        return []
     end_dt = parse_stamp(body.get("end")) if body.get("end") else None
     candidates = []
-    if not body.get("end"):
+    if include_running and not body.get("end"):
         candidates.extend(time_entries(ident, api, {"in-progress": "true"}))
     params = {
         "start": utc_stamp(start_dt - timedelta(seconds=5)),
@@ -2291,24 +2455,89 @@ def _reconcile_created_time_entry(ident, api, body, exclude_ids=None):
         "page-size": "50",
     }
     candidates.extend(time_entries(ident, api, params))
+    seen = set()
+    out = []
     for candidate in candidates:
-        if isinstance(candidate, dict) and str(candidate.get("id") or "") in excluded:
+        cid = str(candidate.get("id") or "") if isinstance(candidate, dict) else ""
+        if cid and cid not in seen and _entry_matches_create_body(candidate, body):
+            seen.add(cid)
+            out.append(candidate)
+    return out
+
+
+def _snapshot_preexisting_matches(ident, api, body, known_running_ids=None):
+    """IDs of entries that already match `body` before we POST it, so reconciliation can never
+    adopt one of them as "our" create. known_running_ids: the caller's fresh in-progress read
+    (saves a request); None means read in-progress here for running-timer bodies."""
+    include_running = known_running_ids is None
+    ids = {str(c.get("id")) for c in _matching_create_candidates(ident, api, body, include_running=include_running)}
+    ids.update(str(x) for x in (known_running_ids or []) if x)
+    return sorted(ids)
+
+
+def _reconcile_created_time_entry(ident, api, body, exclude_ids=None, not_before=None):
+    """Classify the outcome of an unconfirmed create: ("adopted", entry) only when exactly one
+    matching entry exists that is new (not in the pre-POST snapshot / exclusions and, when its ID
+    carries a creation time, not created well before the checkpoint); otherwise ("absent", None)
+    or ("multiple", None)."""
+    excluded = {str(x) for x in (exclude_ids or []) if x}
+    floor = (not_before - timedelta(seconds=CREATE_ID_SKEW_SEC)) if not_before is not None else None
+    fresh = []
+    for candidate in _matching_create_candidates(ident, api, body, include_running=True):
+        cid = str(candidate.get("id") or "")
+        if cid in excluded:
             continue
-        if _entry_matches_create_body(candidate, body):
-            return candidate
-    return None
+        created_at = _objectid_time(cid)
+        if floor is not None and created_at is not None and created_at < floor:
+            continue
+        fresh.append(candidate)
+    if len(fresh) == 1:
+        return "adopted", fresh[0]
+    if not fresh:
+        return "absent", None
+    return "multiple", None
 
 
-def _replay_create_time_entry(ident, api, op, body, checkpoint=None):
-    """Replay a queued create. Reconcile first if an earlier attempt may have reached Clockify;
-    otherwise durably checkpoint "create in flight" before the POST so a lost response or crash
-    is reconciled on the next flush instead of being re-POSTed."""
+def _create_label(body):
+    desc = str((body or {}).get("description") or "").strip() or "(no description)"
+    return '"%s" starting %s' % (desc[:60], str((body or {}).get("start") or "?"))
+
+
+def _replay_create_time_entry(ident, api, op, body, checkpoint=None, user_retry=False, known_running_ids=None):
+    """Replay a create. If an earlier attempt may have reached Clockify, reconcile first and adopt
+    only a unique new match; zero or several new matches are surfaced as a conflict and re-sent
+    only on an explicit user retry. Before any POST: snapshot pre-existing matches and durably
+    checkpoint "create in flight"."""
     if op.get("createAmbiguous"):
-        matched = _reconcile_created_time_entry(ident, api, body, exclude_ids=op.get("reconcileExcludeIds"))
-        if matched is not None:
-            op.pop("createAmbiguous", None)
+        status, matched = _reconcile_created_time_entry(
+            ident,
+            api,
+            body,
+            exclude_ids=list(op.get("reconcileExcludeIds") or []) + list(op.get("preexistingIds") or []),
+            not_before=parse_stamp(op.get("checkpointAt") or op.get("queuedAt")),
+        )
+        if status == "adopted":
+            for key in ("createAmbiguous", "createUnresolved", "preexistingIds", "checkpointAt"):
+                op.pop(key, None)
             return matched
+        if status == "multiple":
+            op["createUnresolved"] = True
+            raise ApiError(
+                "Cannot confirm new entry %s: several new matching entries exist on Clockify — remove the "
+                "extra copy on Clockify, then press Retry Sync (or Clear)" % _create_label(body),
+                409,
+            )
+        if not user_retry:
+            op["createUnresolved"] = True
+            raise ApiError(
+                "Cannot confirm whether new entry %s reached Clockify (no new matching entry found). If it is "
+                "missing on Clockify, press Retry Sync to send it again; Clear drops it" % _create_label(body),
+                409,
+            )
+    op["preexistingIds"] = _snapshot_preexisting_matches(ident, api, body, known_running_ids=known_running_ids)
+    op["checkpointAt"] = utc_stamp(now_utc())
     op["createAmbiguous"] = True
+    op.pop("createUnresolved", None)
     if checkpoint is not None:
         checkpoint(op)
     try:
@@ -2316,11 +2545,13 @@ def _replay_create_time_entry(ident, api, op, body, checkpoint=None):
     except ApiError as err:
         if not getattr(err, "ambiguous", False):
             # Definitive rejection (e.g. 4xx/429): the entry was not created.
-            op.pop("createAmbiguous", None)
+            for key in ("createAmbiguous", "preexistingIds", "checkpointAt"):
+                op.pop(key, None)
         raise
     if not isinstance(created, dict) or not str(created.get("id") or "").strip():
         raise ApiError("Clockify returned no entry for a queued create; it will be verified on the next sync", 0, ambiguous=True)
-    op.pop("createAmbiguous", None)
+    for key in ("createAmbiguous", "preexistingIds", "checkpointAt"):
+        op.pop(key, None)
     return created
 
 
@@ -2484,7 +2715,18 @@ def _require_unchanged_since(fresh_raw, base_fields, action_label):
         )
 
 
-def _replay_single_op(ident, api, op, checkpoint=None):
+def _require_user_retry_for_legacy_edit(op, user_retry):
+    if user_retry:
+        return
+    raise ApiError(
+        "Queued edit \"%s\" was saved by an older version without change tracking, so it could overwrite "
+        "newer changes on Clockify — press Retry Sync to apply it anyway, or Clear to drop it"
+        % str(op.get("summary") or "Update entry"),
+        409,
+    )
+
+
+def _replay_single_op(ident, api, op, checkpoint=None, user_retry=False):
     """Replay one queued op. Returns the created/matched server entry for create kinds, else None."""
     kind = str(op.get("kind") or "")
     if kind == "stop":
@@ -2533,7 +2775,7 @@ def _replay_single_op(ident, api, op, checkpoint=None):
             op["stopBeforeStart"] = False
             op.pop("stopTargetEntryId", None)
             op.pop("stopTargetDescription", None)
-        return _replay_create_time_entry(ident, api, op, body, checkpoint=checkpoint)
+        return _replay_create_time_entry(ident, api, op, body, checkpoint=checkpoint, user_retry=user_retry)
     if kind == "update-running":
         existing = _require_matching_running_entry(ident, api, op, "update running timer")
         eid = str(existing.get("id") or "")
@@ -2542,7 +2784,8 @@ def _replay_single_op(ident, api, op, checkpoint=None):
                 return None
             body = _merge_entry_edit(existing, op.get("base") or {}, op["changes"], "sync running timer edit", keep_running=True)
         else:
-            body = _merge_put_body(existing, op.get("body") or {}, keep_running=True)
+            _require_user_retry_for_legacy_edit(op, user_retry)
+            body = _merge_entry_edit(existing, {}, _body_changes(existing, op.get("body") or {}, keep_running=True), "sync running timer edit", keep_running=True)
         api.call("PUT", "/workspaces/%s/time-entries/%s" % (ident.workspace_id, eid), body=body)
         return None
     if kind == "split-running":
@@ -2577,9 +2820,9 @@ def _replay_single_op(ident, api, op, checkpoint=None):
         op.pop("splitAt", None)
         op.pop("targetEntryId", None)
         op.pop("targetDescription", None)
-        return _replay_create_time_entry(ident, api, op, new_body, checkpoint=checkpoint)
+        return _replay_create_time_entry(ident, api, op, new_body, checkpoint=checkpoint, user_retry=user_retry)
     if kind == "add-manual":
-        return _replay_create_time_entry(ident, api, op, dict(op.get("body") or {}), checkpoint=checkpoint)
+        return _replay_create_time_entry(ident, api, op, dict(op.get("body") or {}), checkpoint=checkpoint, user_retry=user_retry)
     if kind == "update-entry":
         eid = str(op.get("entryId") or "")
         if not eid or eid.startswith("local:"):
@@ -2598,7 +2841,16 @@ def _replay_single_op(ident, api, op, checkpoint=None):
                 raise
             body = _merge_entry_edit(fresh or {}, op.get("base") or {}, op["changes"], "sync entry edit", keep_running=False)
         else:
-            body = dict(op.get("body") or {})
+            # Pre-1.3.6 op: full body captured at queue time with no record of what the user saw.
+            _require_user_retry_for_legacy_edit(op, user_retry)
+            try:
+                fresh = api.call("GET", "/workspaces/%s/time-entries/%s" % (ident.workspace_id, eid))
+            except ApiError as err:
+                if err.code == 404:
+                    return None
+                raise
+            legacy_body = dict(op.get("body") or {})
+            body = _merge_entry_edit(fresh or {}, {}, _body_changes(fresh or {}, legacy_body, keep_running=False), "sync entry edit", keep_running=False)
         try:
             api.call("PUT", "/workspaces/%s/time-entries/%s" % (ident.workspace_id, eid), body=body)
         except ApiError as err:
@@ -2629,7 +2881,7 @@ def _replay_single_op(ident, api, op, checkpoint=None):
     return None
 
 
-def flush_pending(config, api, ident, auth_source):
+def flush_pending(config, api, ident, auth_source, user_retry=False):
     expected_auth_sig = _auth_signature(config)
     auth_fp = _credential_fingerprint(api.credential, auth_source or api.auth_source)
     with _sync_lock():
@@ -2644,7 +2896,7 @@ def flush_pending(config, api, ident, auth_source):
         while ops:
             current = dict(ops[0])
             try:
-                result = _replay_single_op(ident, api, current, checkpoint=_checkpoint)
+                result = _replay_single_op(ident, api, current, checkpoint=_checkpoint, user_retry=user_retry)
             except ApiError as err:
                 if err.code == 409:
                     current["conflict"] = str(err)
@@ -2872,24 +3124,6 @@ def _stop_end_stamp(entry, end_dt=None, clamp_end=True):
     return utc_stamp(effective_end)
 
 
-def _restore_running_entry(ident, api, stopped_entry):
-    """Reopen an entry the user-scoped stop PATCH hit by mistake, from the server's own post-image."""
-    eid = str(stopped_entry.get("id") or "").strip() if isinstance(stopped_entry, dict) else ""
-    if not eid:
-        return False
-    try:
-        res = api.call(
-            "PUT",
-            "/workspaces/%s/time-entries/%s" % (ident.workspace_id, eid),
-            body=_entry_to_put_body(stopped_entry, keep_running=True),
-        )
-    except ApiError:
-        return False
-    if not isinstance(res, dict):
-        return False
-    return not bool((res.get("timeInterval") or {}).get("end"))
-
-
 def _stop_already_applied(ident, api, entry_id, end_stamp):
     """True if entry_id is stopped on Clockify at exactly end_stamp (an earlier attempt landed)."""
     eid = str(entry_id or "").strip()
@@ -2911,85 +3145,72 @@ def _stop_already_applied(ident, api, entry_id, end_stamp):
 
 
 def stop_running(ident, api, end_dt=None, entry=None, require_running=False, clamp_end=None, verified=False):
-    """Stop the running timer, writing only `end`.
+    """Stop the target timer with a PUT addressed to its entry ID only.
 
-    Clockify has no conditional or entry-addressed partial update, so this uses the user-scoped
-    stop PATCH ({"end"}) which never touches description/project/tags/start/custom fields. It is
-    issued only right after an in-progress read confirms the running entry is `entry` (callers that
-    just did that read pass verified=True to keep the read->write window to one round trip). The
-    PATCH response id is checked: if a different timer replaced the target inside that window, it is
-    restored to running from the server's own response and a 409 is raised.
+    Clockify has no conditional write and its only end-only call (the user-scoped stop PATCH)
+    cannot name an entry, so it is not used: no other entry is ever written and there is no
+    compensating write. The PUT body is built from a GET of the same entry issued immediately
+    before it, and the PUT is never re-sent with that body after it may have reached Clockify;
+    after an uncertain outcome the entry is re-read first (at most one rebuilt re-attempt).
+    `verified` is accepted for call-site compatibility; the per-entry GET always runs.
     """
     if clamp_end is None:
         clamp_end = end_dt is None
-    target = entry if isinstance(entry, dict) else None
-    target_id = str(target.get("id") or "").strip() if target is not None else ""
-    if target is None or not verified:
+    if entry is None:
         running_entries = time_entries(ident, api, {"in-progress": "true"})
-        current = running_entries[0] if running_entries else None
-        current_id = str(current.get("id") or "").strip() if isinstance(current, dict) else ""
-        if target is None:
-            if current is None or not current_id:
+        if not running_entries:
+            return None
+        entry = running_entries[0]
+    entry_id = str(entry.get("id") or "").strip() if isinstance(entry, dict) else ""
+    if not entry_id:
+        return None
+    path = "/workspaces/%s/time-entries/%s" % (ident.workspace_id, entry_id)
+    sent_end = ""
+    for attempt in range(2):
+        try:
+            fresh = api.call("GET", path)
+        except ApiError as error:
+            if error.code == 404:
+                if require_running:
+                    raise ApiError(
+                        "Cannot stop timer: entry %s was deleted on Clockify" % _entry_label(entry_id, entry.get("description")),
+                        409,
+                    ) from error
                 return None
-            target, target_id = current, current_id
-        elif current is None:
+            raise
+        if not isinstance(fresh, dict) or not str(fresh.get("id") or "").strip():
+            return None
+        if str(fresh.get("id") or "").strip() != entry_id:
+            _raise_running_mismatch("stop timer", entry_id, fresh)
+        srv_end = parse_stamp((fresh.get("timeInterval") or {}).get("end"))
+        if srv_end is not None:
+            if sent_end and utc_stamp(srv_end) == sent_end:
+                return fresh  # our earlier, unconfirmed PUT landed
             if require_running:
                 raise ApiError(
-                    "Cannot stop timer: entry %s is no longer running on Clockify (it was stopped or deleted elsewhere)"
-                    % _entry_label(target_id, target.get("description")),
+                    "Cannot stop timer: entry %s was already stopped on Clockify"
+                    % _entry_label(entry_id, fresh.get("description")),
                     409,
                 )
             return None
-        elif current_id != target_id:
-            _raise_running_mismatch("stop timer", target_id, current)
-        else:
-            target = current
-    if not target_id:
-        return None
-    end_stamp = _stop_end_stamp(target, end_dt=end_dt, clamp_end=clamp_end)
-    try:
-        res = api.call(
-            "PATCH",
-            "/workspaces/%s/user/%s/time-entries" % (ident.workspace_id, ident.user_id),
-            body={"end": end_stamp},
-        )
-    except ApiError as err:
-        if getattr(err, "ambiguous", False):
-            applied = _stop_already_applied(ident, api, target_id, end_stamp)
-            if applied is not None:
-                return applied
-            raise
-        if 400 <= int(err.code or 0) < 500 and err.code != 429:
-            running_entries = time_entries(ident, api, {"in-progress": "true"})
-            current = running_entries[0] if running_entries else None
-            current_id = str(current.get("id") or "").strip() if isinstance(current, dict) else ""
-            if current is None:
+        sent_end = _stop_end_stamp(fresh, end_dt=end_dt, clamp_end=clamp_end)
+        try:
+            res = api.call("PUT", path, body=_entry_to_put_body(fresh, end_override=sent_end), no_resend=True)
+        except ApiError as error:
+            if error.code == 404:
                 if require_running:
                     raise ApiError(
-                        "Cannot stop timer: entry %s was stopped or deleted on Clockify before the stop was applied"
-                        % _entry_label(target_id, target.get("description")),
+                        "Cannot stop timer: entry %s was deleted on Clockify" % _entry_label(entry_id, fresh.get("description")),
                         409,
-                    ) from err
+                    ) from error
                 return None
-            if current_id != target_id:
-                _raise_running_mismatch("stop timer", target_id, current)
-        raise
-    res_id = str(res.get("id") or "").strip() if isinstance(res, dict) else ""
-    if not res_id:
+            if getattr(error, "ambiguous", False) and attempt == 0:
+                continue  # re-read before deciding; never re-send the stale body
+            raise
+        if isinstance(res, dict) and str(res.get("id") or "").strip():
+            return res
         raise ApiError("Clockify returned no entry for the stop request; refresh to verify", 0, ambiguous=True)
-    if res_id != target_id:
-        restored = _restore_running_entry(ident, api, res)
-        raise ApiError(
-            "Cannot stop timer %s: the running timer changed to %s just before the stop was applied; %s"
-            % (
-                _entry_label(target_id, target.get("description")),
-                _entry_label(res_id, res.get("description")),
-                "that timer was restored to running" if restored
-                else "Clockify stopped that timer and it could not be restored automatically — please check it",
-            ),
-            409,
-        )
-    return res
+    raise ApiError("Clockify did not confirm the stop; refresh to verify", 0, ambiguous=True)
 
 
 def _parse_tag_csv(raw):
@@ -3337,7 +3558,10 @@ def cmd_start(args):
     checked_no_server_running = False
     expected_id = _clean_expected_id(getattr(args, "expected_id", ""))
     overlaid = _cached_state_with_overlay(config, ident, source, auth_fp)
-    _guard_local_expected(getattr(args, "expected_id", ""), overlaid.get("running"), "start timer")
+    expected_id = _guard_local_expected(
+        getattr(args, "expected_id", ""), overlaid.get("running"), "start timer",
+        load_confirmed_ids(ident.workspace_id, ident.user_id, auth_fp),
+    )
     has_local_running = isinstance(overlaid.get("running"), dict) and str((overlaid.get("running") or {}).get("id") or "").startswith("local:")
     try:
         _flush_before_mutation(config, api, ident, source, auth_fp)
@@ -3353,7 +3577,10 @@ def cmd_start(args):
                 stopped_on_server = True
             else:
                 checked_no_server_running = True
-        created_raw = _checkpointed_create(config, api, ident, auth_fp, body, kind="start", summary="Start timer")
+        created_raw = _checkpointed_create(
+            config, api, ident, auth_fp, body, kind="start", summary="Start timer",
+            known_running_ids=_known_running_ids(has_local_running, fetched_running),
+        )
     except ApiError as err:
         if getattr(err, "checkpointed", False):
             _save_start_defaults(config, args, project_id)
@@ -3385,6 +3612,12 @@ def cmd_start(args):
         }
         if stop_before:
             op["stopTargetEntryId"] = stop_target_id
+            prev_run = overlaid.get("running") if isinstance(overlaid.get("running"), dict) else None
+            prev_id = str((prev_run or {}).get("id") or "")
+            if not stop_target_id and prev_id.startswith("local:"):
+                # Bind the implied stop to the queued local timer that was displayed.
+                op["stopTargetLocalId"] = prev_id
+                op.pop("stopTargetEntryId", None)
             if stop_target_desc:
                 op["stopTargetDescription"] = stop_target_desc
         return _queued_response(
@@ -3422,7 +3655,10 @@ def cmd_stop(args):
     expected_id = _clean_expected_id(getattr(args, "expected_id", ""))
     overlaid = _cached_state_with_overlay(config, ident, source, auth_fp)
     local_run = overlaid.get("running")
-    _guard_local_expected(getattr(args, "expected_id", ""), local_run, "stop timer")
+    expected_id = _guard_local_expected(
+        getattr(args, "expected_id", ""), local_run, "stop timer",
+        load_confirmed_ids(ident.workspace_id, ident.user_id, auth_fp),
+    )
     is_local_running = isinstance(local_run, dict) and str(local_run.get("id") or "").startswith("local:")
 
     def _compute_stop_dt(orig_start):
@@ -3442,6 +3678,7 @@ def cmd_stop(args):
             "opId": uuid.uuid4().hex,
             "kind": "stop",
             "end": utc_stamp(end_dt),
+            "targetLocalId": str(local_run.get("id") or ""),
             "queuedAt": utc_stamp(now_utc()),
             "summary": "Stop timer",
         }
@@ -3546,11 +3783,15 @@ def cmd_discard(args):
     expected_id = _clean_expected_id(getattr(args, "expected_id", ""))
     overlaid = _cached_state_with_overlay(config, ident, source, auth_fp)
     local_run = overlaid.get("running")
-    _guard_local_expected(getattr(args, "expected_id", ""), local_run, "discard timer")
+    expected_id = _guard_local_expected(
+        getattr(args, "expected_id", ""), local_run, "discard timer",
+        load_confirmed_ids(ident.workspace_id, ident.user_id, auth_fp),
+    )
     if isinstance(local_run, dict) and str(local_run.get("id") or "").startswith("local:"):
         op = {
             "opId": uuid.uuid4().hex,
             "kind": "discard",
+            "targetLocalId": str(local_run.get("id") or ""),
             "queuedAt": utc_stamp(now_utc()),
             "summary": "Discard running timer",
         }
@@ -3612,7 +3853,10 @@ def cmd_split_running(args):
     expected_id = _clean_expected_id(getattr(args, "expected_id", ""))
     overlaid = _cached_state_with_overlay(config, ident, source, auth_fp)
     local_run = overlaid.get("running")
-    _guard_local_expected(getattr(args, "expected_id", ""), local_run, "split timer")
+    expected_id = _guard_local_expected(
+        getattr(args, "expected_id", ""), local_run, "split timer",
+        load_confirmed_ids(ident.workspace_id, ident.user_id, auth_fp),
+    )
 
     def _compute_split_dt(orig_start):
         if at_val:
@@ -3635,6 +3879,7 @@ def cmd_split_running(args):
             "kind": "split-running",
             "splitAt": utc_stamp(split_dt),
             "newLocalId": "local:" + uuid.uuid4().hex,
+            "targetLocalId": str(local_run.get("id") or ""),
             "queuedAt": utc_stamp(now_utc()),
             "summary": "Split timer",
         }
@@ -3835,14 +4080,22 @@ def cmd_update_running(args):
     expected_id = _clean_expected_id(getattr(args, "expected_id", ""))
     overlaid = _cached_state_with_overlay(config, ident, source, auth_fp)
     local_run = overlaid.get("running")
-    _guard_local_expected(getattr(args, "expected_id", ""), local_run, "update running timer")
+    expected_id = _guard_local_expected(
+        getattr(args, "expected_id", ""), local_run, "update running timer",
+        load_confirmed_ids(ident.workspace_id, ident.user_id, auth_fp),
+    )
     if isinstance(local_run, dict) and str(local_run.get("id") or "").startswith("local:"):
         raw_local = _view_to_raw(local_run)
         body = _build_entry_put_body(raw_local, args, keep_running=True)
         body.setdefault("billable", bool(raw_local.get("billable")))
+        local_changes = _body_changes(raw_local, body, keep_running=True)
+        local_base = _entry_fields(raw_local)
         op = {
             "opId": uuid.uuid4().hex,
             "kind": "update-running",
+            "targetLocalId": str(local_run.get("id") or ""),
+            "changes": local_changes,
+            "base": {f: local_base.get(f) for f in local_changes},
             "body": body,
             "queuedAt": utc_stamp(now_utc()),
             "summary": "Update running timer",
@@ -3996,7 +4249,10 @@ def cmd_continue_entry(args):
     auth_fp = _credential_fingerprint(api.credential, source)
     expected_running_id = _clean_expected_id(getattr(args, "expected_running_id", ""))
     overlaid = _cached_state_with_overlay(config, ident, source, auth_fp)
-    _guard_local_expected(getattr(args, "expected_running_id", ""), overlaid.get("running"), "continue timer")
+    expected_running_id = _guard_local_expected(
+        getattr(args, "expected_running_id", ""), overlaid.get("running"), "continue timer",
+        load_confirmed_ids(ident.workspace_id, ident.user_id, auth_fp),
+    )
     cached_match = _find_cached_entry(overlaid, args.id)
     has_local_running = isinstance(overlaid.get("running"), dict) and str((overlaid.get("running") or {}).get("id") or "").startswith("local:")
 
@@ -4045,7 +4301,10 @@ def cmd_continue_entry(args):
             else:
                 checked_no_server_running = True
         body = _build_continue_body(existing)
-        created_raw = _checkpointed_create(config, api, ident, auth_fp, body, kind="start", summary="Continue entry")
+        created_raw = _checkpointed_create(
+            config, api, ident, auth_fp, body, kind="start", summary="Continue entry",
+            known_running_ids=_known_running_ids(has_local_running, fetched_running),
+        )
     except ApiError as err:
         if getattr(err, "checkpointed", False):
             return _unconfirmed_create_payload(config, api, ident, source, auth_fp, err, stopped_raw if stopped_on_server else None)
@@ -4082,6 +4341,12 @@ def cmd_continue_entry(args):
         }
         if stop_before:
             op["stopTargetEntryId"] = stop_target_id
+            prev_run = overlaid.get("running") if isinstance(overlaid.get("running"), dict) else None
+            prev_id = str((prev_run or {}).get("id") or "")
+            if not stop_target_id and prev_id.startswith("local:"):
+                # Bind the implied stop to the queued local timer that was displayed.
+                op["stopTargetLocalId"] = prev_id
+                op.pop("stopTargetEntryId", None)
             if stop_target_desc:
                 op["stopTargetDescription"] = stop_target_desc
         return _queued_response(
@@ -4220,10 +4485,14 @@ def cmd_update_entry(args):
         raw_local = _view_to_raw(cached_match)
         body = _build_entry_put_body(raw_local, args, keep_running=False)
         body.setdefault("billable", bool(raw_local.get("billable")))
+        local_changes = _body_changes(raw_local, body, keep_running=False)
+        local_base = _entry_fields(raw_local)
         op = {
             "opId": uuid.uuid4().hex,
             "kind": "update-entry",
             "entryId": str(args.id),
+            "changes": local_changes,
+            "base": {f: local_base.get(f) for f in local_changes},
             "body": body,
             "queuedAt": utc_stamp(now_utc()),
             "summary": "Update entry",
@@ -4670,7 +4939,7 @@ def cmd_sync_pending(args):
         _attach_quota_and_pending(payload, config)
         return payload
     auth_fp = _credential_fingerprint(api.credential, source)
-    flush_res = flush_pending(config, api, ident, source)
+    flush_res = flush_pending(config, api, ident, source, user_retry=bool(getattr(args, "user_retry", False)))
     if flush_res["remaining"] > 0:
         default_err = "Clockify quota still reached" if flush_res["rateLimited"] else "Failed to sync queued changes"
         return _pending_flush_incomplete_payload(
@@ -4977,6 +5246,11 @@ def build_parser():
     clear_key.set_defaults(handler=cmd_clear_key)
 
     sync_pend = commands.add_parser("sync-pending", help="replay locally queued Clockify changes")
+    sync_pend.add_argument(
+        "--user-retry",
+        action="store_true",
+        help="explicit user retry: re-send creates that could not be confirmed and apply untracked legacy edits",
+    )
     sync_pend.set_defaults(handler=cmd_sync_pending)
 
     clr_pend = commands.add_parser("clear-pending", help="clear locally queued Clockify changes")

@@ -995,7 +995,7 @@ Panel {
                 foreground: clockify.pendingConflict !== "" ? root.urgent : root.accent
                 fontFamily: root.fontFamily
                 fontSize: Style.font.caption
-                onClicked: clockify.syncPending()
+                onClicked: clockify.syncPending(clockify.pendingConflict !== "")
               }
 
               Button {

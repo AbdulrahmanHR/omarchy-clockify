@@ -1896,7 +1896,7 @@ class AuthIsolationTests(unittest.TestCase):
                 for op in (
                     {"opId": "m-stop", "kind": "stop", "end": end_stamp, "targetEntryId": "srv-run-1", "queuedAt": end_stamp},
                     {"opId": "m-disc", "kind": "discard", "targetEntryId": "srv-run-1", "queuedAt": end_stamp},
-                    {"opId": "m-upd", "kind": "update-running", "targetEntryId": "srv-run-1", "body": {"start": stamp, "description": "Edited", "billable": False, "tagIds": []}, "queuedAt": end_stamp},
+                    {"opId": "m-upd", "kind": "update-running", "targetEntryId": "srv-run-1", "body": {"start": stamp, "description": "Edited", "billable": False, "tagIds": []}, "changes": {"description": "Edited"}, "base": {"description": "Server orig"}, "queuedAt": end_stamp},
                     {"opId": "m-split", "kind": "split-running", "targetEntryId": "srv-run-1", "splitAt": end_stamp, "newLocalId": "local:s2", "queuedAt": end_stamp},
                     {"opId": "m-start", "kind": "start", "localId": "local:s3", "stopBeforeStart": True, "stopTargetEntryId": "srv-run-1", "body": {"start": end_stamp, "description": "Next", "billable": False, "tagIds": []}, "queuedAt": end_stamp},
                 ):
@@ -1912,6 +1912,25 @@ class AuthIsolationTests(unittest.TestCase):
                         self.assertEqual(res["synced"], 1, msg=op["kind"])
                         self.assertEqual(res["remaining"], 0, msg=op["kind"])
                         self.assertFalse(res["conflict"], msg=op["kind"])
+
+                # v1.3.6: a pre-1.3.6 update-running op (full body, no change tracking) pauses with a
+                # conflict instead of overwriting newer server values; an explicit user retry applies it.
+                clockify.clear_pending()
+                clockify.enqueue_pending_op(clockify.load_config(), ident, fp, {
+                    "opId": "legacy-upd", "kind": "update-running", "targetEntryId": "srv-run-1",
+                    "body": {"start": stamp, "description": "Edited", "billable": False, "tagIds": []}, "queuedAt": end_stamp,
+                })
+                api_l = mock.MagicMock()
+                api_l.credential = "k1"
+                api_l.auth_source = "api-key"
+                api_l.call.return_value = {"id": "srv-run-1"}
+                with mock.patch.object(clockify, "time_entries", return_value=matching_srv):
+                    res_l = clockify.flush_pending(clockify.load_config(), api_l, ident, "api-key")
+                    self.assertTrue(res_l["conflict"])
+                    api_l.call.assert_not_called()
+                    res_l2 = clockify.flush_pending(clockify.load_config(), api_l, ident, "api-key", user_retry=True)
+                    self.assertEqual(res_l2["remaining"], 0)
+                    self.assertEqual(api_l.call.call_args_list[0].args[0], "PUT")
 
     def test_v132_online_expected_id_mismatch_and_qml_conflict_ui(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2095,9 +2114,9 @@ class AuthIsolationTests(unittest.TestCase):
             proc = subprocess.run([node, "-e", script], capture_output=True, text=True, check=False)
             self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
 
-    def test_v135_stop_running_writes_only_end_via_verified_patch(self):
+    def test_v136_stop_running_entry_addressed_put_no_patch_no_restore(self):
         ident = clockify.Identity("u1", "w1", "Tester")
-        patch_path = "/workspaces/w1/user/u1/time-entries"
+        path = "/workspaces/w1/time-entries/srv-run-1"
         orig_entry = {
             "id": "srv-run-1",
             "description": "Deep work",
@@ -2105,129 +2124,117 @@ class AuthIsolationTests(unittest.TestCase):
             "projectId": "p1",
             "taskId": "t1",
             "tagIds": ["g1", "g2"],
+            "type": "REGULAR",
+            "customFieldValues": [{"customFieldId": "cf1", "value": "v", "name": "Ticket"}],
             "timeInterval": {"start": "2026-12-03T10:00:00Z"},
         }
-        # Server-side post-image reflects a concurrent edit (description) that we never overwrite.
-        stopped_resp = {
-            "id": "srv-run-1",
-            "description": "Deep work (edited on web)",
-            "timeInterval": {"start": "2026-12-03T10:00:00Z", "end": "2026-12-03T10:05:00Z"},
-        }
+        stopped = dict(orig_entry, timeInterval={"start": "2026-12-03T10:00:00Z", "end": "2026-12-03T10:05:00Z"})
         end_dt = datetime(2026, 12, 3, 10, 5, 0, tzinfo=timezone.utc)
 
-        # 1. verified=True: exactly one write, the user-scoped PATCH carrying only `end`.
+        # 1. GET the same entry immediately before, then one PUT addressed to that ID only.
         api = mock.MagicMock()
-        api.call.side_effect = [dict(stopped_resp)]
-        res = clockify.stop_running(ident, api, end_dt=end_dt, entry=orig_entry, verified=True)
-        self.assertEqual(res["description"], "Deep work (edited on web)")
-        self.assertEqual(api.call.call_args_list, [mock.call("PATCH", patch_path, body={"end": "2026-12-03T10:05:00Z"})])
-        self.assertFalse(any(c.args[0] == "PUT" for c in api.call.call_args_list))
+        api.call.side_effect = [dict(orig_entry), dict(stopped)]
+        res = clockify.stop_running(ident, api, end_dt=end_dt, entry={"id": "srv-run-1"}, verified=True)
+        self.assertEqual(res["id"], "srv-run-1")
+        self.assertEqual(
+            api.call.call_args_list,
+            [
+                mock.call("GET", path),
+                mock.call(
+                    "PUT",
+                    path,
+                    body={
+                        "start": "2026-12-03T10:00:00Z",
+                        "end": "2026-12-03T10:05:00Z",
+                        "description": "Deep work",
+                        "billable": True,
+                        "tagIds": ["g1", "g2"],
+                        "projectId": "p1",
+                        "taskId": "t1",
+                        "type": "REGULAR",
+                        "customFields": [{"customFieldId": "cf1", "value": "v"}],
+                    },
+                    no_resend=True,
+                ),
+            ],
+        )
+        # Never the user-scoped PATCH, never a write to another entry.
+        self.assertFalse(any(c.args[0] == "PATCH" for c in api.call.call_args_list))
 
-        # 2. Not verified: re-reads in-progress first; PATCH only if it is still the target.
-        api_v = mock.MagicMock()
-        api_v.call.side_effect = [dict(stopped_resp)]
-        with mock.patch.object(clockify, "time_entries", return_value=[dict(orig_entry)]) as mock_te:
-            clockify.stop_running(ident, api_v, end_dt=end_dt, entry=orig_entry)
-            mock_te.assert_called_once_with(ident, api_v, {"in-progress": "true"})
-        self.assertEqual([c.args[0] for c in api_v.call.call_args_list], ["PATCH"])
+        # 2. Clamp end > start on clock skew / sub-second tie.
+        for skew_end in (
+            datetime(2026, 12, 3, 9, 59, 58, tzinfo=timezone.utc),
+            datetime(2026, 12, 3, 10, 0, 0, 400000, tzinfo=timezone.utc),
+        ):
+            api_clamp = mock.MagicMock()
+            api_clamp.call.side_effect = [dict(orig_entry), dict(stopped)]
+            clockify.stop_running(ident, api_clamp, end_dt=skew_end, entry=orig_entry, clamp_end=True)
+            self.assertEqual(api_clamp.call.call_args_list[-1].kwargs["body"]["end"], "2026-12-03T10:00:01Z")
 
-        # 3. Target no longer running: 409 (require_running) / None, and no PATCH at all.
-        for require in (True, False):
-            api_gone = mock.MagicMock()
-            with mock.patch.object(clockify, "time_entries", return_value=[]):
+        # 3. Deleted (404) or already stopped elsewhere: no write; 409 when require_running.
+        for first in (clockify.ApiError("Not found", 404), dict(orig_entry, timeInterval={"start": "2026-12-03T10:00:00Z", "end": "2026-12-03T10:02:00Z"})):
+            for require in (True, False):
+                api_gone = mock.MagicMock()
+                api_gone.call.side_effect = [first]
                 if require:
                     with self.assertRaises(clockify.ApiError) as ctx:
                         clockify.stop_running(ident, api_gone, end_dt=end_dt, entry=orig_entry, require_running=True)
                     self.assertEqual(ctx.exception.code, 409)
                 else:
                     self.assertIsNone(clockify.stop_running(ident, api_gone, end_dt=end_dt, entry=orig_entry))
-            api_gone.call.assert_not_called()
+                self.assertEqual([c.args[0] for c in api_gone.call.call_args_list], ["GET"])
 
-        # 4. Replaced before we write: 409 and no PATCH.
-        api_repl = mock.MagicMock()
-        with mock.patch.object(clockify, "time_entries", return_value=[{"id": "srv-run-2", "timeInterval": {"start": "2026-12-03T10:01:00Z"}}]):
-            with self.assertRaises(clockify.ApiError) as ctx:
-                clockify.stop_running(ident, api_repl, end_dt=end_dt, entry=orig_entry, require_running=True)
+        # 4. Lost PUT response: re-read first; our end landed -> success without re-sending.
+        api_amb = mock.MagicMock()
+        api_amb.call.side_effect = [dict(orig_entry), clockify.ApiError("lost", 0, ambiguous=True), dict(stopped)]
+        res_amb = clockify.stop_running(ident, api_amb, end_dt=end_dt, entry=orig_entry, require_running=True)
+        self.assertEqual(res_amb["id"], "srv-run-1")
+        self.assertEqual([c.args[0] for c in api_amb.call.call_args_list], ["GET", "PUT", "GET"])
+
+        # 5. Lost PUT response and the entry is still running: rebuild from the new read (keeping a
+        #    concurrent edit seen there) and send once more; a second unknown outcome is surfaced.
+        edited = dict(orig_entry, description="Edited on web")
+        api_amb2 = mock.MagicMock()
+        api_amb2.call.side_effect = [dict(orig_entry), clockify.ApiError("lost", 0, ambiguous=True), dict(edited), dict(stopped, description="Edited on web")]
+        clockify.stop_running(ident, api_amb2, end_dt=end_dt, entry=orig_entry)
+        self.assertEqual([c.args[0] for c in api_amb2.call.call_args_list], ["GET", "PUT", "GET", "PUT"])
+        self.assertEqual(api_amb2.call.call_args_list[3].kwargs["body"]["description"], "Edited on web")
+        api_amb3 = mock.MagicMock()
+        api_amb3.call.side_effect = [dict(orig_entry), clockify.ApiError("lost", 0, ambiguous=True), dict(orig_entry), clockify.ApiError("lost", 0, ambiguous=True)]
+        with self.assertRaises(clockify.ApiError) as ctx:
+            clockify.stop_running(ident, api_amb3, end_dt=end_dt, entry=orig_entry)
+        self.assertTrue(ctx.exception.ambiguous)
+        self.assertEqual([c.args[0] for c in api_amb3.call.call_args_list], ["GET", "PUT", "GET", "PUT"])
+
+        # 6. Lost PUT response and someone else stopped it with another end: 409, no further write.
+        api_amb4 = mock.MagicMock()
+        api_amb4.call.side_effect = [dict(orig_entry), clockify.ApiError("lost", 0, ambiguous=True),
+                                     dict(orig_entry, timeInterval={"start": "2026-12-03T10:00:00Z", "end": "2026-12-03T10:03:00Z"})]
+        with self.assertRaises(clockify.ApiError) as ctx:
+            clockify.stop_running(ident, api_amb4, end_dt=end_dt, entry=orig_entry, require_running=True)
         self.assertEqual(ctx.exception.code, 409)
-        api_repl.call.assert_not_called()
-
-        # 5. Clamp end > start on clock skew / sub-second tie.
-        for skew_end in (
-            datetime(2026, 12, 3, 9, 59, 58, tzinfo=timezone.utc),
-            datetime(2026, 12, 3, 10, 0, 0, 400000, tzinfo=timezone.utc),
-        ):
-            api_clamp = mock.MagicMock()
-            api_clamp.call.side_effect = [dict(stopped_resp)]
-            clockify.stop_running(ident, api_clamp, end_dt=skew_end, entry=orig_entry, clamp_end=True, verified=True)
-            self.assertEqual(api_clamp.call.call_args_list[-1].kwargs["body"], {"end": "2026-12-03T10:00:01Z"})
-
-        # 6. PATCH 4xx because nothing is running any more (stopped elsewhere inside the window).
-        api_404 = mock.MagicMock()
-        api_404.call.side_effect = clockify.ApiError("No running timer", 404)
-        with mock.patch.object(clockify, "time_entries", return_value=[]):
-            self.assertIsNone(clockify.stop_running(ident, api_404, end_dt=end_dt, entry=orig_entry, verified=True))
-            with self.assertRaises(clockify.ApiError) as ctx:
-                clockify.stop_running(ident, api_404, end_dt=end_dt, entry=orig_entry, require_running=True, verified=True)
-            self.assertEqual(ctx.exception.code, 409)
 
         api_500 = mock.MagicMock()
-        api_500.call.side_effect = clockify.ApiError("Server error", 500)
+        api_500.call.side_effect = [dict(orig_entry), clockify.ApiError("Server error", 500)]
         with self.assertRaises(clockify.ApiError) as err_ctx:
-            clockify.stop_running(ident, api_500, end_dt=end_dt, entry=orig_entry, verified=True)
+            clockify.stop_running(ident, api_500, end_dt=end_dt, entry=orig_entry)
         self.assertEqual(err_ctx.exception.code, 500)
 
-        # 7. Wrong target: the timer was replaced inside the GET->PATCH window, so PATCH stopped Y.
-        #    Y is restored to running from the PATCH post-image (no end) and a 409 names both.
-        wrong = {
-            "id": "srv-run-2",
-            "description": "Started on phone",
-            "billable": False,
-            "projectId": "p2",
-            "tagIds": ["g9"],
-            "type": "REGULAR",
-            "customFieldValues": [{"customFieldId": "cf1", "value": "v", "name": "Ticket"}],
-            "timeInterval": {"start": "2026-12-03T10:04:00Z", "end": "2026-12-03T10:05:00Z"},
-        }
-        restored = dict(wrong, timeInterval={"start": "2026-12-03T10:04:00Z", "end": None})
-        api_wrong = mock.MagicMock()
-        api_wrong.call.side_effect = [dict(wrong), restored]
-        with self.assertRaises(clockify.ApiError) as ctx:
-            clockify.stop_running(ident, api_wrong, end_dt=end_dt, entry=orig_entry, require_running=True, verified=True)
-        self.assertEqual(ctx.exception.code, 409)
-        self.assertIn("srv-run-1", str(ctx.exception))
-        self.assertIn("srv-run-2", str(ctx.exception))
-        self.assertIn("restored to running", str(ctx.exception))
-        restore_call = api_wrong.call.call_args_list[1]
-        self.assertEqual((restore_call.args[0], restore_call.args[1]), ("PUT", "/workspaces/w1/time-entries/srv-run-2"))
-        self.assertNotIn("end", restore_call.kwargs["body"])
-        self.assertEqual(restore_call.kwargs["body"]["start"], "2026-12-03T10:04:00Z")
-        self.assertEqual(restore_call.kwargs["body"]["description"], "Started on phone")
-        self.assertEqual(restore_call.kwargs["body"]["customFields"], [{"customFieldId": "cf1", "value": "v"}])
-
-        api_wrong_fail = mock.MagicMock()
-        api_wrong_fail.call.side_effect = [dict(wrong), clockify.ApiError("boom", 500)]
-        with self.assertRaises(clockify.ApiError) as ctx:
-            clockify.stop_running(ident, api_wrong_fail, end_dt=end_dt, entry=orig_entry, verified=True)
-        self.assertEqual(ctx.exception.code, 409)
-        self.assertIn("could not be restored", str(ctx.exception))
-
-        # 8. Ambiguous PATCH (response lost): read target back; same end -> success, else re-raise.
-        api_amb = mock.MagicMock()
-        api_amb.call.side_effect = [clockify.ApiError("lost", 0, ambiguous=True), dict(stopped_resp)]
-        res_amb = clockify.stop_running(ident, api_amb, end_dt=end_dt, entry=orig_entry, verified=True)
-        self.assertEqual(res_amb["id"], "srv-run-1")
-        self.assertEqual(api_amb.call.call_args_list[1].args, ("GET", "/workspaces/w1/time-entries/srv-run-1"))
-        api_amb2 = mock.MagicMock()
-        api_amb2.call.side_effect = [clockify.ApiError("lost", 0, ambiguous=True), dict(orig_entry)]
-        with self.assertRaises(clockify.ApiError) as ctx:
-            clockify.stop_running(ident, api_amb2, end_dt=end_dt, entry=orig_entry, verified=True)
-        self.assertTrue(ctx.exception.ambiguous)
-
-        # 9. entry=None fetches in-progress and returns None when empty
+        # 7. entry=None fetches in-progress and returns None when empty
         api_empty = mock.MagicMock()
         with mock.patch.object(clockify, "time_entries", return_value=[]):
             self.assertIsNone(clockify.stop_running(ident, api_empty))
             api_empty.call.assert_not_called()
+
+    def test_v136_api_put_with_no_resend_is_never_replayed_after_send(self):
+        api = clockify.Api("k1", addresses=[(2, ("1.1.1.1", 443)), (2, ("2.2.2.2", 443))], ssl_context=mock.MagicMock())
+        conn = mock.MagicMock()
+        conn.getresponse.side_effect = TimeoutError("timed out")
+        with mock.patch.object(api, "_open", return_value=conn):
+            with self.assertRaises(clockify.ApiError) as ctx:
+                api.call("PUT", "/workspaces/w1/time-entries/e1", body={"start": "x"}, no_resend=True)
+        self.assertTrue(ctx.exception.ambiguous)
+        self.assertEqual(conn.request.call_count, 1)
 
     def test_v133_queued_replay_stop_split_and_stop_before_start_use_bound_put(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2250,28 +2257,30 @@ class AuthIsolationTests(unittest.TestCase):
                     "timeInterval": {"start": start_stamp},
                 }
                 stopped_entry = dict(srv_entry, timeInterval={"start": start_stamp, "end": end_stamp})
-                patch_path = "/workspaces/w1/user/u1/time-entries"
+                entry_path = "/workspaces/w1/time-entries/srv-run-1"
                 cases = [
                     (
                         {"opId": "q-stop", "kind": "stop", "end": end_stamp, "targetEntryId": "srv-run-1", "queuedAt": end_stamp},
-                        [("PATCH", patch_path)],
-                        [dict(stopped_entry)],
+                        [("GET", entry_path), ("PUT", entry_path)],
+                        [dict(srv_entry), dict(stopped_entry)],
                     ),
                     (
                         {"opId": "q-split", "kind": "split-running", "targetEntryId": "srv-run-1", "splitAt": end_stamp, "newLocalId": "local:s2", "queuedAt": end_stamp},
                         [
-                            ("PATCH", patch_path),
+                            ("GET", entry_path),
+                            ("PUT", entry_path),
                             ("POST", "/workspaces/w1/time-entries"),
                         ],
-                        [dict(stopped_entry), {"id": "srv-res"}],
+                        [dict(srv_entry), dict(stopped_entry), {"id": "srv-res"}],
                     ),
                     (
                         {"opId": "q-start", "kind": "start", "localId": "local:s3", "stopBeforeStart": True, "stopTargetEntryId": "srv-run-1", "body": {"start": end_stamp, "description": "Next"}, "queuedAt": end_stamp},
                         [
-                            ("PATCH", patch_path),
+                            ("GET", entry_path),
+                            ("PUT", entry_path),
                             ("POST", "/workspaces/w1/time-entries"),
                         ],
-                        [dict(stopped_entry), {"id": "srv-res"}],
+                        [dict(srv_entry), dict(stopped_entry), {"id": "srv-res"}],
                     ),
                 ]
                 for op, expected_calls, side_effects in cases:
@@ -2287,11 +2296,12 @@ class AuthIsolationTests(unittest.TestCase):
                     self.assertEqual(res["remaining"], 0, msg=op["kind"])
                     actual_calls = [(c.args[0], c.args[1]) for c in api.call.call_args_list]
                     self.assertEqual(actual_calls, expected_calls, msg=op["kind"])
-                    # v1.3.5: the stop write carries only `end`; no full-entry PUT on stop.
-                    self.assertFalse(any(m == "PUT" for m, _ in actual_calls), msg=op["kind"])
-                    self.assertEqual(api.call.call_args_list[0].kwargs["body"], {"end": end_stamp}, msg=op["kind"])
+                    # v1.3.6: the stop is an entry-addressed PUT (never the user-scoped PATCH), sent without resend.
+                    self.assertFalse(any(m == "PATCH" for m, _ in actual_calls), msg=op["kind"])
+                    self.assertEqual(api.call.call_args_list[1].kwargs["body"]["end"], end_stamp, msg=op["kind"])
+                    self.assertTrue(api.call.call_args_list[1].kwargs["no_resend"], msg=op["kind"])
                     if op["kind"] == "split-running":
-                        self.assertEqual(api.call.call_args_list[1].kwargs["body"]["start"], end_stamp)
+                        self.assertEqual(api.call.call_args_list[2].kwargs["body"]["start"], end_stamp)
 
     def test_v133_online_stop_split_start_continue_entry_bound_put_and_expected_id_checks(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2330,25 +2340,26 @@ class AuthIsolationTests(unittest.TestCase):
                 stopped_1 = dict(running_1, timeInterval={"start": stamp, "end": "2026-12-03T10:00:00Z"})
 
                 with mock.patch.object(clockify, "now_utc", return_value=fixed_now):
-                    # 1. v1.3.5: online cmd_stop / cmd_split_running write only `end` via the stop PATCH,
-                    #    right after the in-progress read verified the expected entry (no full-entry PUT).
-                    patch_path = "/workspaces/w1/user/u1/time-entries"
+                    # 1. v1.3.6: online cmd_stop / cmd_split_running re-read the verified entry by ID and
+                    #    stop it with a PUT addressed to that ID only (never the user-scoped PATCH).
+                    entry_path = "/workspaces/w1/time-entries/srv-run-1"
                     stopped_split = dict(running_1, timeInterval={"start": stamp, "end": "2026-12-03T09:50:00Z"})
                     for cmd_fn, argv, exp_calls, side_effects in (
                         (
                             clockify.cmd_stop,
                             ["stop", "--expected-id", "srv-run-1"],
-                            [("PATCH", patch_path)],
-                            [dict(stopped_1)],
+                            [("GET", entry_path), ("PUT", entry_path)],
+                            [dict(running_1), dict(stopped_1)],
                         ),
                         (
                             clockify.cmd_split_running,
                             ["split-running", "--expected-id", "srv-run-1", "--minutes-ago", "10"],
                             [
-                                ("PATCH", patch_path),
+                                ("GET", entry_path),
+                                ("PUT", entry_path),
                                 ("POST", "/workspaces/w1/time-entries"),
                             ],
-                            [dict(stopped_split), {"id": "srv-res", "timeInterval": {"start": "2026-12-03T09:50:00Z"}}],
+                            [dict(running_1), dict(stopped_split), {"id": "srv-res", "timeInterval": {"start": "2026-12-03T09:50:00Z"}}],
                         ),
                     ):
                         api = mock.MagicMock()
@@ -2391,6 +2402,7 @@ class AuthIsolationTests(unittest.TestCase):
                     api_start_ok.auth_source = "api-key"
                     api_start_ok.good_host = "1.2.3.4"
                     api_start_ok.call.side_effect = [
+                        dict(running_1),
                         dict(stopped_1),
                         {"id": "srv-new", "timeInterval": {"start": "2026-12-03T10:00:00Z"}},
                     ]
@@ -2402,7 +2414,8 @@ class AuthIsolationTests(unittest.TestCase):
                         self.assertEqual(
                             [(c.args[0], c.args[1]) for c in api_start_ok.call.call_args_list],
                             [
-                                ("PATCH", patch_path),
+                                ("GET", entry_path),
+                                ("PUT", entry_path),
                                 ("POST", "/workspaces/w1/time-entries"),
                             ],
                         )
@@ -2454,6 +2467,7 @@ class AuthIsolationTests(unittest.TestCase):
                     api_cont_ok.good_host = "1.2.3.4"
                     api_cont_ok.call.side_effect = [
                         old_entry,
+                        dict(running_1),
                         dict(stopped_1),
                         {"id": "srv-cont-new", "timeInterval": {"start": "2026-12-03T10:00:00Z"}},
                     ]
@@ -2466,7 +2480,8 @@ class AuthIsolationTests(unittest.TestCase):
                             [(c.args[0], c.args[1]) for c in api_cont_ok.call.call_args_list],
                             [
                                 ("GET", "/workspaces/w1/time-entries/old-1"),
-                                ("PATCH", patch_path),
+                                ("GET", entry_path),
+                                ("PUT", entry_path),
                                 ("POST", "/workspaces/w1/time-entries"),
                             ],
                         )
@@ -2493,8 +2508,8 @@ class AuthIsolationTests(unittest.TestCase):
                         )
 
     def test_v134_stop_running_preserves_concurrent_edits_and_rejects_already_stopped(self):
-        # v1.3.5 form: the in-progress read is the last read before the write, and the write is the
-        # stop PATCH carrying only `end`, so concurrent field edits on the server are never overwritten.
+        # v1.3.6 form: the entry is re-read by ID immediately before the PUT, so any edit made
+        # before that read is carried into the body instead of being overwritten with stale values.
         ident = clockify.Identity("u1", "w1", "Tester")
         stale_entry = {
             "id": "srv-run-1",
@@ -2518,36 +2533,39 @@ class AuthIsolationTests(unittest.TestCase):
         end_dt = datetime(2026, 12, 3, 10, 0, 0, tzinfo=timezone.utc)
         api = mock.MagicMock()
         api.call.side_effect = [
+            dict(fresh_entry),
             dict(fresh_entry, timeInterval={"start": "2026-12-03T09:05:00Z", "end": "2026-12-03T10:00:00Z"}),
         ]
-        with mock.patch.object(clockify, "time_entries", return_value=[dict(fresh_entry)]):
-            res = clockify.stop_running(ident, api, end_dt=end_dt, entry=stale_entry, require_running=True, clamp_end=False)
+        res = clockify.stop_running(ident, api, end_dt=end_dt, entry=stale_entry, require_running=True, clamp_end=False)
         self.assertEqual(res["description"], "Concurrent mobile edit")
-        self.assertEqual(
-            api.call.call_args_list,
-            [mock.call("PATCH", "/workspaces/w1/user/u1/time-entries", body={"end": "2026-12-03T10:00:00Z"})],
-        )
+        put_body = api.call.call_args_list[1].kwargs["body"]
+        self.assertEqual(put_body["description"], "Concurrent mobile edit")
+        self.assertEqual(put_body["projectId"], "p-new")
+        self.assertEqual(put_body["start"], "2026-12-03T09:05:00Z")
+        self.assertEqual(put_body["end"], "2026-12-03T10:00:00Z")
+        self.assertEqual(put_body["customFields"], [{"customFieldId": "cf1", "value": "abc"}])
 
         # Already stopped concurrently -> 409 when require_running=True, None when False, no write issued
+        already_stopped = dict(fresh_entry, timeInterval={"start": "2026-12-03T09:05:00Z", "end": "2026-12-03T09:45:00Z"})
         for require in (True, False):
             api_gone = mock.MagicMock()
-            with mock.patch.object(clockify, "time_entries", return_value=[]):
-                if require:
-                    with self.assertRaises(clockify.ApiError) as err_stop:
-                        clockify.stop_running(ident, api_gone, end_dt=end_dt, entry=stale_entry, require_running=True)
-                    self.assertEqual(err_stop.exception.code, 409)
-                else:
-                    self.assertIsNone(clockify.stop_running(ident, api_gone, end_dt=end_dt, entry=stale_entry, require_running=False))
-            api_gone.call.assert_not_called()
+            api_gone.call.return_value = already_stopped
+            if require:
+                with self.assertRaises(clockify.ApiError) as err_stop:
+                    clockify.stop_running(ident, api_gone, end_dt=end_dt, entry=stale_entry, require_running=True)
+                self.assertEqual(err_stop.exception.code, 409)
+            else:
+                self.assertIsNone(clockify.stop_running(ident, api_gone, end_dt=end_dt, entry=stale_entry, require_running=False))
+            api_gone.call.assert_called_once_with("GET", "/workspaces/w1/time-entries/srv-run-1")
 
         # Concurrent start moved past explicit stop time with clamp_end=False -> 409 without any write
         moved_start = dict(fresh_entry, timeInterval={"start": "2026-12-03T10:15:00Z"})
         api_moved = mock.MagicMock()
-        with mock.patch.object(clockify, "time_entries", return_value=[moved_start]):
-            with self.assertRaises(clockify.ApiError) as err_moved:
-                clockify.stop_running(ident, api_moved, end_dt=end_dt, entry=stale_entry, require_running=True, clamp_end=False)
+        api_moved.call.return_value = moved_start
+        with self.assertRaises(clockify.ApiError) as err_moved:
+            clockify.stop_running(ident, api_moved, end_dt=end_dt, entry=stale_entry, require_running=True, clamp_end=False)
         self.assertEqual(err_moved.exception.code, 409)
-        api_moved.call.assert_not_called()
+        api_moved.call.assert_called_once_with("GET", "/workspaces/w1/time-entries/srv-run-1")
 
     def test_v134_split_and_stop_require_confirmed_stop_and_preserve_concurrent_edits(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2588,15 +2606,15 @@ class AuthIsolationTests(unittest.TestCase):
                     api_404 = mock.MagicMock()
                     api_404.credential = "k1"
                     api_404.auth_source = "api-key"
-                    api_404.call.side_effect = [clockify.ApiError("Not found", 404)]
+                    api_404.call.side_effect = [dict(stale_running), clockify.ApiError("Not found", 404)]
                     with mock.patch.object(clockify, "open_client", return_value=(api_404, ident, "api-key")), \
-                         mock.patch.object(clockify, "time_entries", side_effect=[[stale_running], []]):
+                         mock.patch.object(clockify, "time_entries", return_value=[stale_running]):
                         with self.assertRaises(clockify.ApiError) as err_split_404:
                             clockify.cmd_split_running(clockify.build_parser().parse_args(["split-running", "--minutes-ago", "10"]))
                         self.assertEqual(err_split_404.exception.code, 409)
                         self.assertEqual(
                             [(c.args[0], c.args[1]) for c in api_404.call.call_args_list],
-                            [("PATCH", "/workspaces/w1/user/u1/time-entries")],
+                            [("GET", "/workspaces/w1/time-entries/srv-run-1"), ("PUT", "/workspaces/w1/time-entries/srv-run-1")],
                         )
 
                     # 2. Online cmd_split_running preserves concurrent edits in successor POST body
@@ -2605,6 +2623,7 @@ class AuthIsolationTests(unittest.TestCase):
                     api_ok.auth_source = "api-key"
                     api_ok.good_host = "1.2.3.4"
                     api_ok.call.side_effect = [
+                        dict(fresh_running),
                         dict(fresh_stopped),
                         {"id": "srv-run-2", "timeInterval": {"start": "2026-12-03T09:50:00Z"}},
                     ]
@@ -2613,7 +2632,7 @@ class AuthIsolationTests(unittest.TestCase):
                          mock.patch.object(clockify, "fast_mutation_snapshot", return_value={"ok": True, "configured": True}):
                         res_ok = clockify.cmd_split_running(clockify.build_parser().parse_args(["split-running", "--minutes-ago", "10"]))
                         self.assertTrue(res_ok["ok"])
-                        post_call = api_ok.call.call_args_list[1]
+                        post_call = api_ok.call.call_args_list[2]
                         self.assertEqual(post_call.args[0], "POST")
                         self.assertEqual(
                             post_call.kwargs["body"],
@@ -2643,13 +2662,14 @@ class AuthIsolationTests(unittest.TestCase):
                     api_q_404.credential = "k1"
                     api_q_404.auth_source = "api-key"
                     api_q_404.call.side_effect = clockify.ApiError("Not found", 404)
-                    with mock.patch.object(clockify, "time_entries", side_effect=[[stale_running], []]):
+                    with mock.patch.object(clockify, "time_entries", return_value=[stale_running]):
                         res_q_404 = clockify.flush_pending(clockify.load_config(), api_q_404, ident, "api-key")
                     self.assertTrue(res_q_404["conflict"])
                     self.assertEqual(res_q_404["remaining"], 1)
+                    # Entry read (404) then the already-applied check; never a write.
                     self.assertEqual(
                         [(c.args[0], c.args[1]) for c in api_q_404.call.call_args_list],
-                        [("PATCH", "/workspaces/w1/user/u1/time-entries"), ("GET", "/workspaces/w1/time-entries/srv-run-1")],
+                        [("GET", "/workspaces/w1/time-entries/srv-run-1"), ("GET", "/workspaces/w1/time-entries/srv-run-1")],
                     )
                     saved_q = clockify.load_pending("w1", user_id="u1", auth_fingerprint=fp)
                     self.assertEqual(saved_q[0]["kind"], "split-running")
@@ -2668,6 +2688,7 @@ class AuthIsolationTests(unittest.TestCase):
                     api_q_ok.credential = "k1"
                     api_q_ok.auth_source = "api-key"
                     api_q_ok.call.side_effect = [
+                        dict(fresh_running),
                         dict(fresh_stopped),
                         {"id": "srv-run-3"},
                     ]
@@ -2675,7 +2696,7 @@ class AuthIsolationTests(unittest.TestCase):
                         res_q_ok = clockify.flush_pending(clockify.load_config(), api_q_ok, ident, "api-key")
                     self.assertEqual(res_q_ok["synced"], 1)
                     self.assertEqual(res_q_ok["remaining"], 0)
-                    q_post_call = api_q_ok.call.call_args_list[1]
+                    q_post_call = api_q_ok.call.call_args_list[2]
                     self.assertEqual(q_post_call.args[0], "POST")
                     self.assertEqual(q_post_call.kwargs["body"]["description"], "Updated remotely")
                     self.assertEqual(q_post_call.kwargs["body"]["customFields"], [{"customFieldId": "cf1", "value": "val"}])
@@ -2687,7 +2708,7 @@ class AuthIsolationTests(unittest.TestCase):
                     api_stop_404.auth_source = "api-key"
                     api_stop_404.call.side_effect = clockify.ApiError("Not found", 404)
                     with mock.patch.object(clockify, "open_client", return_value=(api_stop_404, ident, "api-key")), \
-                         mock.patch.object(clockify, "time_entries", side_effect=[[stale_running], []]):
+                         mock.patch.object(clockify, "time_entries", return_value=[stale_running]):
                         with self.assertRaises(clockify.ApiError) as err_stop_404:
                             clockify.cmd_stop(clockify.build_parser().parse_args(["stop"]))
                         self.assertEqual(err_stop_404.exception.code, 409)
@@ -2700,7 +2721,7 @@ class AuthIsolationTests(unittest.TestCase):
                         "end": "2026-12-03T10:00:00Z",
                         "queuedAt": "2026-12-03T10:00:00Z",
                     })
-                    with mock.patch.object(clockify, "time_entries", side_effect=[[stale_running], []]):
+                    with mock.patch.object(clockify, "time_entries", return_value=[stale_running]):
                         res_q_stop_404 = clockify.flush_pending(clockify.load_config(), api_stop_404, ident, "api-key")
                     self.assertTrue(res_q_stop_404["conflict"])
 
@@ -2825,13 +2846,21 @@ class AuthIsolationTests(unittest.TestCase):
                         }
                         srv_stopped = dict(srv_base, timeInterval={"start": "2026-12-03T09:00:00Z", "end": start_iso})
                         api1.call.side_effect = [
-                            [srv_base],
-                            dict(srv_stopped),  # v1.3.5: stop PATCH (end only) returns the stopped entry
+                            [srv_base],          # in-progress read binding the queued split
+                            dict(srv_base),      # v1.3.6: GET the entry immediately before the stop PUT
+                            dict(srv_stopped),   # entry-addressed stop PUT
+                            [],                  # pre-POST snapshot: in-progress
+                            [],                  # pre-POST snapshot: window
                             clockify.ApiError("Timeout after POST", 0, ambiguous=True),
                         ]
                         expected_body = dict(start_body, description="Split base", tagIds=["g2", "g1"])
                     else:
-                        api1.call.side_effect = clockify.ApiError("Gateway timeout", 504, ambiguous=True)
+                        def _snapshot_then_504(method, path, body=None, params=None, no_resend=False):
+                            if method == "GET":
+                                return []  # pre-POST snapshot: nothing matching exists yet
+                            raise clockify.ApiError("Gateway timeout", 504, ambiguous=True)
+
+                        api1.call.side_effect = _snapshot_then_504
                         expected_body = body_hint
 
                     res1 = clockify.flush_pending(clockify.load_config(), api1, ident, "api-key")
@@ -2874,7 +2903,8 @@ class AuthIsolationTests(unittest.TestCase):
                     self.assertEqual(res_found["remaining"], 0, msg=label)
                     self.assertFalse(any(c.args[0] == "POST" for c in api_found.call.call_args_list), msg=label)
 
-                # Case B: Reconciliation confirms entry absent -> clears createAmbiguous and safely issues POST
+                # Case B (v1.3.6): no new matching entry -> surfaced as a conflict, never re-POSTed
+                # automatically; only an explicit user retry re-sends it (with a fresh snapshot).
                 clockify.clear_pending()
                 clockify.enqueue_pending_op(clockify.load_config(), ident, fp, {
                     "opId": "op-absent",
@@ -2887,16 +2917,22 @@ class AuthIsolationTests(unittest.TestCase):
                 api_absent = mock.MagicMock()
                 api_absent.credential = "k1"
                 api_absent.auth_source = "api-key"
-                api_absent.call.side_effect = [
-                    [],
-                    {"id": "srv-new-manual"},
-                ]
+                api_absent.call.side_effect = lambda method, path, body=None, params=None, no_resend=False: (
+                    [] if method == "GET" else {"id": "srv-new-manual"}
+                )
                 res_absent = clockify.flush_pending(clockify.load_config(), api_absent, ident, "api-key")
-                self.assertEqual(res_absent["synced"], 1)
-                self.assertEqual(res_absent["remaining"], 0)
+                self.assertTrue(res_absent["conflict"])
+                self.assertEqual(res_absent["remaining"], 1)
+                self.assertIn("Retry Sync", res_absent["error"])
+                self.assertFalse(any(c.args[0] == "POST" for c in api_absent.call.call_args_list))
+                api_absent.call.reset_mock()
+                res_retry = clockify.flush_pending(clockify.load_config(), api_absent, ident, "api-key", user_retry=True)
+                self.assertEqual(res_retry["synced"], 1)
+                self.assertEqual(res_retry["remaining"], 0)
                 self.assertEqual(
                     [(c.args[0], c.args[1]) for c in api_absent.call.call_args_list],
                     [
+                        ("GET", "/workspaces/w1/user/u1/time-entries"),
                         ("GET", "/workspaces/w1/user/u1/time-entries"),
                         ("POST", "/workspaces/w1/time-entries"),
                     ],
@@ -2918,7 +2954,7 @@ class FakeClockify:
     def running(self):
         return [e for e in self.entries.values() if not (e.get("timeInterval") or {}).get("end")]
 
-    def call(self, method, path, body=None, params=None):
+    def call(self, method, path, body=None, params=None, no_resend=False):
         self.calls.append((method, path, json.loads(json.dumps(body)) if body is not None else None))
         hook = self.hooks.get(method)
         if hook is not None:
@@ -3090,7 +3126,7 @@ class V135RaceTests(unittest.TestCase):
 
     # ---- Finding 2: stop writes only `end`; edits never overwrite concurrent server changes -------
 
-    def test_stop_never_overwrites_concurrent_edit(self):
+    def test_stop_rereads_entry_and_never_writes_another_entry(self):
         run = {"id": "srv-A", "description": "Mine", "projectId": "p1", "tagIds": ["g1"], "timeInterval": {"start": "2026-12-04T10:00:00Z"}}
         self._seed_cache(running=self._view(run))
         api = FakeClockify([run])
@@ -3098,7 +3134,8 @@ class V135RaceTests(unittest.TestCase):
 
         def _te_then_edit(ident, a, params, hydrated=True):
             res = orig_te(ident, a, params, hydrated)
-            # Concurrent edit on another client lands right after our verifying read.
+            # Concurrent edit on another client lands after the in-progress read; the stop re-reads
+            # the entry by ID right before its PUT, so the edit is carried, not overwritten.
             api.entries["srv-A"]["description"] = "Edited on web"
             api.entries["srv-A"]["tagIds"] = ["g2"]
             return res
@@ -3106,12 +3143,12 @@ class V135RaceTests(unittest.TestCase):
         with mock.patch.object(clockify, "time_entries", side_effect=_te_then_edit):
             res = self._run(api, ["stop", "--expected-id", "srv-A"])
         self.assertTrue(res["ok"])
-        self.assertEqual([c[0] for c in api.writes()], ["PATCH"])
-        self.assertEqual(api.writes()[0][2], {"end": "2026-12-04T12:00:00Z"})
+        self.assertEqual([(c[0], c[1]) for c in api.writes()], [("PUT", "/workspaces/w1/time-entries/srv-A")])
         self.assertEqual(api.entries["srv-A"]["description"], "Edited on web")
         self.assertEqual(api.entries["srv-A"]["tagIds"], ["g2"])
+        self.assertEqual(api.entries["srv-A"]["timeInterval"]["end"], "2026-12-04T12:00:00Z")
 
-    def test_stop_hits_replacement_timer_restores_it_and_reports_conflict(self):
+    def test_stop_when_timer_replaced_touches_nothing_and_reports_conflict(self):
         run_a = {"id": "srv-A", "description": "Mine", "timeInterval": {"start": "2026-12-04T10:00:00Z"}}
         run_b = {"id": "srv-B", "description": "Phone", "projectId": "p2", "timeInterval": {"start": "2026-12-04T11:59:30Z"}}
         self._seed_cache(running=self._view(run_a))
@@ -3128,9 +3165,8 @@ class V135RaceTests(unittest.TestCase):
             with self.assertRaises(clockify.ApiError) as ctx:
                 self._run(api, ["stop", "--expected-id", "srv-A"])
         self.assertEqual(ctx.exception.code, 409)
-        self.assertIn("restored to running", str(ctx.exception))
-        self.assertIsNone(api.entries["srv-B"]["timeInterval"]["end"])
-        self.assertEqual(api.entries["srv-B"]["description"], "Phone")
+        self.assertEqual(api.writes(), [])  # no PATCH, no restore, nothing written anywhere
+        self.assertIsNone(api.entries["srv-B"]["timeInterval"].get("end"))
         self.assertEqual(api.entries["srv-A"]["timeInterval"]["end"], "2026-12-04T11:59:30Z")
 
     def test_online_update_entry_merges_only_changed_fields(self):
@@ -3244,7 +3280,7 @@ class V135RaceTests(unittest.TestCase):
         api = FakeClockify([run])
         orig_call = api.call
 
-        def _crash_after_server_commit(method, path, body=None, params=None):
+        def _crash_after_server_commit(method, path, body=None, params=None, no_resend=False):
             res = orig_call(method, path, body=body, params=params)
             if method == "POST":
                 raise SystemExit("helper killed after Clockify committed the create")
@@ -3270,7 +3306,7 @@ class V135RaceTests(unittest.TestCase):
         api = FakeClockify()
         orig_call = api.call
 
-        def _lost(method, path, body=None, params=None):
+        def _lost(method, path, body=None, params=None, no_resend=False):
             res = orig_call(method, path, body=body, params=params)
             if method == "POST":
                 raise clockify.ApiError("Clockify did not answer after sending request", 0, ambiguous=True)
@@ -3318,7 +3354,7 @@ class V135RaceTests(unittest.TestCase):
         api = FakeClockify()
         orig_call = api.call
 
-        def _crash(method, path, body=None, params=None):
+        def _crash(method, path, body=None, params=None, no_resend=False):
             res = orig_call(method, path, body=body, params=params)
             if method == "POST":
                 raise SystemExit("killed mid-flush")
@@ -3343,7 +3379,7 @@ class V135RaceTests(unittest.TestCase):
         api = FakeClockify([run])
         orig_call = api.call
 
-        def _crash(method, path, body=None, params=None):
+        def _crash(method, path, body=None, params=None, no_resend=False):
             if method == "POST":
                 raise SystemExit("killed before POST was sent")
             return orig_call(method, path, body=body, params=params)
@@ -3358,8 +3394,14 @@ class V135RaceTests(unittest.TestCase):
         self.assertEqual(op["body"]["start"], "2026-12-04T11:00:00Z")
         api.call = orig_call
         api.calls.clear()
-        self.assertEqual(self._flush(api)["remaining"], 0)
-        self.assertEqual([c[0] for c in api.writes()], ["POST"])  # reconcile found nothing -> one POST, no re-stop
+        # v1.3.6: nothing new found -> conflict for the user, never an automatic re-POST.
+        res = self._flush(api)
+        self.assertTrue(res["conflict"])
+        self.assertEqual(api.writes(), [])
+        self.assertTrue(self._pending()[0]["createUnresolved"])
+        res_retry = clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", user_retry=True)
+        self.assertEqual(res_retry["remaining"], 0)
+        self.assertEqual([c[0] for c in api.writes()], ["POST"])  # explicit retry -> one POST, no re-stop
 
     def test_split_crash_after_stop_before_checkpoint_resumes_without_conflict(self):
         run = {"id": "srv-A", "description": "Work", "projectId": "p1", "timeInterval": {"start": "2026-12-04T10:00:00Z"}}
@@ -3420,9 +3462,261 @@ class V135RaceTests(unittest.TestCase):
         self.assertEqual(self._pending()[0]["reconcileExcludeIds"], ["e1"])
         api.hooks.clear()
         api.calls.clear()
-        self.assertEqual(self._flush(api)["remaining"], 0)
+        # The source matches the body but is excluded: "absent" -> conflict, not adoption of the source.
+        res = self._flush(api)
+        self.assertTrue(res["conflict"])
+        self.assertEqual(api.writes(), [])
+        res_retry = clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", user_retry=True)
+        self.assertEqual(res_retry["remaining"], 0)
         self.assertEqual(len(api.writes("POST")), 1)  # source is not mistaken for the copy
         self.assertEqual(len(api.entries), 2)
+
+
+class V136RaceTests(unittest.TestCase):
+    """v1.3.6: entry-addressed stop, snapshot-based create reconciliation, confirmed local IDs."""
+
+    setUp = V135RaceTests.setUp
+    tearDown = V135RaceTests.tearDown
+    _seed_cache = V135RaceTests._seed_cache
+    _view = V135RaceTests._view
+    _run = V135RaceTests._run
+    _pending = V135RaceTests._pending
+    _flush = V135RaceTests._flush
+
+    def _enqueue(self, op):
+        return clockify.enqueue_pending_op(clockify.load_config(), self.ident, self.fp, op)
+
+    @staticmethod
+    def _oid(dt, suffix="0000000000000001"):
+        return "%08x%s" % (int(dt.timestamp()), suffix)
+
+    # ---- Finding 2: never adopt a pre-existing identical entry ------------------------------------
+
+    def test_preexisting_identical_entry_is_never_adopted_or_rebound(self):
+        body = {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T09:00:00Z", "description": "Standup", "billable": False, "tagIds": []}
+        twin = {"id": "srv-twin", "description": "Standup", "billable": False, "tagIds": [],
+                "timeInterval": {"start": body["start"], "end": body["end"]}}
+        self._enqueue({"opId": "m1", "kind": "add-manual", "localId": "local:m1", "body": dict(body), "queuedAt": "2026-12-04T09:00:00Z"})
+        api = FakeClockify([twin])
+        orig_call = api.call
+
+        def _lost_before_server(method, path, body=None, params=None, no_resend=False):
+            if method == "POST":
+                raise clockify.ApiError("connection reset after send", 0, ambiguous=True)  # never reached Clockify
+            return orig_call(method, path, body=body, params=params)
+
+        api.call = _lost_before_server
+        self._flush(api)
+        # A later edit of the (unconfirmed) local entry is queued behind it, bound to local:m1.
+        self._enqueue({"opId": "u1", "kind": "update-entry", "entryId": "local:m1", "body": dict(body, description="Standup notes"),
+                       "changes": {"description": "Standup notes"}, "base": {"description": "Standup"}, "queuedAt": "2026-12-04T09:01:00Z"})
+        ops = self._pending()
+        self.assertEqual(ops[0]["preexistingIds"], ["srv-twin"])
+        self.assertTrue(ops[0]["createAmbiguous"])
+        api.call = orig_call
+        api.calls.clear()
+        res = self._flush(api)
+        self.assertTrue(res["conflict"])
+        self.assertEqual(api.writes(), [])  # no PUT to the twin, no re-POST
+        ops = self._pending()
+        self.assertEqual(ops[1]["entryId"], "local:m1")  # not rebound to the pre-existing twin
+        self.assertEqual(api.entries["srv-twin"]["description"], "Standup")
+        self.assertEqual(clockify.load_confirmed_ids("w1", "u1", self.fp), {})
+
+    def test_new_unique_match_is_adopted_next_to_preexisting_twin(self):
+        body = {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T09:00:00Z", "description": "Standup", "billable": False, "tagIds": []}
+        twin = {"id": "srv-twin", "description": "Standup", "billable": False, "tagIds": [],
+                "timeInterval": {"start": body["start"], "end": body["end"]}}
+        self._enqueue({"opId": "m1", "kind": "add-manual", "localId": "local:m1", "body": dict(body), "queuedAt": "2026-12-04T09:00:00Z"})
+        api = FakeClockify([twin])
+        orig_call = api.call
+
+        def _lost_after_server(method, path, body=None, params=None, no_resend=False):
+            res = orig_call(method, path, body=body, params=params)
+            if method == "POST":
+                raise clockify.ApiError("response lost", 0, ambiguous=True)
+            return res
+
+        api.call = _lost_after_server
+        self._flush(api)
+        self._enqueue({"opId": "u1", "kind": "update-entry", "entryId": "local:m1", "body": dict(body, description="Standup notes"),
+                       "changes": {"description": "Standup notes"}, "base": {"description": "Standup"}, "queuedAt": "2026-12-04T09:01:00Z"})
+        self.assertEqual([o["kind"] for o in self._pending()], ["add-manual", "update-entry"])
+        api.call = orig_call
+        api.calls.clear()
+        res = self._flush(api)
+        self.assertEqual(res["remaining"], 0, msg=res)
+        self.assertEqual(api.writes("POST"), [])
+        ours = [k for k in api.entries if k != "srv-twin"][0]
+        self.assertEqual(api.entries[ours]["description"], "Standup notes")  # edit went to OUR entry
+        self.assertEqual(api.entries["srv-twin"]["description"], "Standup")
+        self.assertEqual(clockify.load_confirmed_ids("w1", "u1", self.fp), {"local:m1": ours})
+
+    def test_several_new_matches_are_a_conflict(self):
+        body = {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T09:00:00Z", "description": "Dup", "billable": False, "tagIds": []}
+        self._enqueue({"opId": "m1", "kind": "add-manual", "localId": "local:m1", "body": dict(body), "createAmbiguous": True,
+                       "preexistingIds": [], "checkpointAt": "2026-12-04T09:00:00Z", "queuedAt": "2026-12-04T09:00:00Z"})
+        mk = lambda i: {"id": "srv-%d" % i, "description": "Dup", "billable": False, "tagIds": [],
+                        "timeInterval": {"start": body["start"], "end": body["end"]}}
+        api = FakeClockify([mk(1), mk(2)])
+        res = self._flush(api)
+        self.assertTrue(res["conflict"])
+        self.assertIn("several", res["error"])
+        self.assertEqual(api.writes(), [])
+        res_retry = clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", user_retry=True)
+        self.assertTrue(res_retry["conflict"])  # user retry never re-POSTs or guesses among copies
+        self.assertEqual(api.writes(), [])
+
+    def test_legacy_checkpoint_without_snapshot_uses_id_creation_time(self):
+        body = {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T09:00:00Z", "description": "Old twin", "billable": False, "tagIds": []}
+        old_id = self._oid(datetime(2026, 11, 1, tzinfo=timezone.utc))
+        new_id = self._oid(self.now - timedelta(seconds=30), "0000000000000002")
+        legacy = {"opId": "m1", "kind": "add-manual", "localId": "local:m1", "body": dict(body), "createAmbiguous": True,
+                  "queuedAt": "2026-12-04T11:59:00Z"}
+        mk = lambda eid: {"id": eid, "description": "Old twin", "billable": False, "tagIds": [],
+                          "timeInterval": {"start": body["start"], "end": body["end"]}}
+        self._enqueue(dict(legacy))
+        api_old = FakeClockify([mk(old_id)])
+        self.assertTrue(self._flush(api_old)["conflict"])  # created weeks before the checkpoint: not ours
+        clockify.clear_pending()
+        self._enqueue(dict(legacy))
+        api_both = FakeClockify([mk(old_id), mk(new_id)])
+        res = self._flush(api_both)
+        self.assertEqual(res["remaining"], 0)
+        self.assertEqual(clockify.load_confirmed_ids("w1", "u1", self.fp), {"local:m1": new_id})
+
+    def test_online_create_snapshots_preexisting_twin(self):
+        twin = {"id": "srv-twin", "description": "Block", "billable": False, "tagIds": [],
+                "timeInterval": {"start": clockify.utc_stamp(clockify.parse_user_datetime("08:00", date_hint="2026-12-04")),
+                                 "end": clockify.utc_stamp(clockify.parse_user_datetime("09:00", date_hint="2026-12-04"))}}
+        self._seed_cache()
+        api = FakeClockify([twin])
+        orig_call = api.call
+
+        def _lost(method, path, body=None, params=None, no_resend=False):
+            if method == "POST":
+                raise clockify.ApiError("lost before reaching Clockify", 0, ambiguous=True)
+            return orig_call(method, path, body=body, params=params)
+
+        api.call = _lost
+        res = self._run(api, ["add-manual", "--description", "Block", "--date", "2026-12-04", "--start", "08:00", "--end", "09:00"])
+        self.assertTrue(res["createUnconfirmed"])
+        self.assertEqual(self._pending()[0]["preexistingIds"], ["srv-twin"])
+        api.call = orig_call
+        self.assertTrue(self._flush(api)["conflict"])
+        self.assertEqual(api.writes(), [])
+
+    # ---- Finding 3: confirmed local IDs survive; replacements are never folded away -----------------
+
+    def test_discard_bound_to_replaced_local_timer_never_drops_replacement(self):
+        # Panel showed local:L; before our enqueue another action queued local:M replacing it.
+        self._enqueue({"opId": "sL", "kind": "start", "localId": "local:L", "stopBeforeStart": False,
+                       "body": {"start": "2026-12-04T11:00:00Z", "description": "L"}, "queuedAt": "2026-12-04T11:00:00Z"})
+        self._enqueue({"opId": "sM", "kind": "start", "localId": "local:M", "stopBeforeStart": True, "stopTargetLocalId": "local:L",
+                       "body": {"start": "2026-12-04T11:30:00Z", "description": "M"}, "queuedAt": "2026-12-04T11:30:00Z"})
+        before = self._pending()
+        self.assertEqual([o["kind"] for o in before], ["add-manual", "start"])
+        with self.assertRaises(clockify.ApiError) as ctx:
+            self._enqueue({"opId": "d", "kind": "discard", "targetLocalId": "local:L", "queuedAt": "2026-12-04T11:31:00Z"})
+        self.assertEqual(ctx.exception.code, 409)
+        self.assertEqual(self._pending(), before)
+        for kind in ("stop", "split-running", "update-running"):
+            with self.assertRaises(clockify.ApiError, msg=kind):
+                self._enqueue({"opId": "x-" + kind, "kind": kind, "targetLocalId": "local:L", "end": "2026-12-04T11:31:00Z",
+                               "splitAt": "2026-12-04T11:31:00Z", "body": {"description": "x"}, "queuedAt": "2026-12-04T11:31:00Z"})
+            self.assertEqual(self._pending(), before, msg=kind)
+        # Bound to the replacement itself: folds as before.
+        self._enqueue({"opId": "d2", "kind": "discard", "targetLocalId": "local:M", "queuedAt": "2026-12-04T11:32:00Z"})
+        self.assertEqual([o["kind"] for o in self._pending()], ["add-manual"])
+
+    def test_confirmed_local_id_survives_and_binds_late_actions_to_server_id(self):
+        self._seed_cache()
+        self._enqueue({"opId": "sL", "kind": "start", "localId": "local:L", "stopBeforeStart": False,
+                       "body": {"start": "2026-12-04T11:00:00Z", "description": "L", "billable": False, "tagIds": []},
+                       "queuedAt": "2026-12-04T11:00:00Z"})
+        api = FakeClockify()
+        self.assertEqual(self._flush(api)["remaining"], 0)
+        server_id = [k for k in api.entries][0]
+        self.assertEqual(clockify.load_confirmed_ids("w1", "u1", self.fp), {"local:L": server_id})
+        self.assertFalse(clockify.pending_path().exists())  # map outlives the emptied queue
+        # A replacement local timer is queued, then a late discard still bound to local:L arrives.
+        self._enqueue({"opId": "sM", "kind": "start", "localId": "local:M", "stopBeforeStart": False,
+                       "body": {"start": "2026-12-04T11:40:00Z", "description": "M"}, "queuedAt": "2026-12-04T11:40:00Z"})
+        self._enqueue({"opId": "d", "kind": "discard", "targetLocalId": "local:L", "queuedAt": "2026-12-04T11:41:00Z"})
+        ops = self._pending()
+        self.assertEqual([o["kind"] for o in ops], ["start", "discard"])  # replacement kept
+        self.assertEqual(ops[1]["targetEntryId"], server_id)
+        self.assertNotIn("targetLocalId", ops[1])
+        # Late edit of the confirmed local entry is redirected to its server ID too.
+        clockify.clear_pending()
+        self._enqueue({"opId": "u", "kind": "update-entry", "entryId": "local:L", "body": {"description": "x"},
+                       "changes": {"description": "x"}, "base": {"description": "L"}, "queuedAt": "2026-12-04T11:42:00Z"})
+        self.assertEqual(self._pending()[0]["entryId"], server_id)
+        # Unknown local entry -> refused, nothing queued.
+        with self.assertRaises(clockify.ApiError):
+            self._enqueue({"opId": "u2", "kind": "delete-entry", "entryId": "local:nope", "queuedAt": "2026-12-04T11:43:00Z"})
+
+    def test_panel_expected_local_id_resolves_to_confirmed_server_id(self):
+        api = FakeClockify()
+        self._enqueue({"opId": "sL", "kind": "start", "localId": "local:L", "stopBeforeStart": False,
+                       "body": {"start": "2026-12-04T11:00:00Z", "description": "L", "billable": False, "tagIds": []},
+                       "queuedAt": "2026-12-04T11:00:00Z"})
+        self._flush(api)
+        server_id = list(api.entries)[0]
+        self._seed_cache(running=self._view(api.entries[server_id]))
+        res = self._run(api, ["discard", "--expected-id", "local:L"])
+        self.assertTrue(res["ok"])
+        self.assertEqual([(c[0], c[1]) for c in api.writes()][-1], ("DELETE", "/workspaces/w1/time-entries/%s" % server_id))
+
+    def test_server_bound_ops_never_fold_into_a_queued_replacement(self):
+        self._enqueue({"opId": "sM", "kind": "start", "localId": "local:M", "stopBeforeStart": True, "stopTargetEntryId": "srv-X",
+                       "body": {"start": "2026-12-04T11:30:00Z", "description": "M"}, "queuedAt": "2026-12-04T11:30:00Z"})
+        for op in (
+            {"opId": "a", "kind": "discard", "targetEntryId": "srv-X", "queuedAt": "2026-12-04T11:31:00Z"},
+            {"opId": "b", "kind": "stop", "targetEntryId": "srv-X", "end": "2026-12-04T11:31:00Z", "queuedAt": "2026-12-04T11:31:00Z"},
+            {"opId": "c", "kind": "update-running", "targetEntryId": "srv-X", "body": {"description": "z"}, "queuedAt": "2026-12-04T11:31:00Z"},
+        ):
+            before = self._pending()
+            self._enqueue(op)
+            after = self._pending()
+            self.assertEqual(after[: len(before)], before, msg=op["kind"])  # replacement start untouched
+            self.assertEqual(after[-1]["opId"], op["opId"], msg=op["kind"])
+
+    def test_only_explicit_retry_sync_resends_unconfirmed_creates(self):
+        panel = (PLUGIN_DIR / "Panel.qml").read_text(encoding="utf-8")
+        service = (PLUGIN_DIR / "Service.qml").read_text(encoding="utf-8")
+        self.assertIn('onClicked: clockify.syncPending(clockify.pendingConflict !== "")', panel)
+        self.assertIn('if (userRetry === true) cmd.push("--user-retry")', service)
+        self.assertIn("root.syncPending()", service)  # background retry timer never passes userRetry
+        body = {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T09:00:00Z", "description": "Lost", "billable": False, "tagIds": []}
+        self._enqueue({"opId": "m1", "kind": "add-manual", "localId": "local:m1", "body": dict(body), "createAmbiguous": True,
+                       "preexistingIds": [], "checkpointAt": "2026-12-04T09:00:00Z", "queuedAt": "2026-12-04T09:00:00Z"})
+        api = FakeClockify()
+        with mock.patch.object(clockify, "open_client", return_value=(api, self.ident, "api-key")), \
+             mock.patch.object(clockify, "snapshot", return_value={"ok": True, "configured": True}):
+            res = clockify.cmd_sync_pending(clockify.build_parser().parse_args(["sync-pending"]))
+            self.assertEqual(res["httpStatus"], 409)
+            self.assertEqual(api.writes(), [])
+            res2 = clockify.cmd_sync_pending(clockify.build_parser().parse_args(["sync-pending", "--user-retry"]))
+            self.assertTrue(res2["ok"])
+            self.assertEqual(len(api.writes("POST")), 1)
+
+    def test_cmd_local_paths_bind_ops_to_displayed_local_id(self):
+        self._enqueue({"opId": "sL", "kind": "start", "localId": "local:L", "stopBeforeStart": False,
+                       "body": {"start": "2026-12-04T11:00:00Z", "description": "L"}, "queuedAt": "2026-12-04T11:00:00Z"})
+        self._seed_cache()
+        api = FakeClockify()
+        real_enqueue = clockify.enqueue_pending_op
+        captured = []
+
+        def _spy(config, ident, auth_fp, new_op):
+            captured.append(dict(new_op))
+            return real_enqueue(config, ident, auth_fp, new_op)
+
+        with mock.patch.object(clockify, "enqueue_pending_op", side_effect=_spy):
+            self._run(api, ["update-running", "--description", "L2", "--expected-id", "local:L"])
+        self.assertEqual(captured[-1]["targetLocalId"], "local:L")
+        self.assertEqual(captured[-1]["changes"], {"description": "L2"})
 
 
 if __name__ == "__main__":
