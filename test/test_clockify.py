@@ -4484,8 +4484,17 @@ class V1310QueueStoreTests(unittest.TestCase):
         self.assertEqual(len(self._pending()[0]["createCandidates"]), 1)
 
     def test_account_change_is_not_saved_when_the_old_queue_cannot_be_removed(self):
+        # v1.3.14: the old queue is set aside by rename (kept recoverable until the new config is
+        # committed); if it cannot be set aside, the account change is not saved.
         self._enqueue()
-        with self._deny_unlink_of(clockify.pending_path()):
+        real_replace = os.replace
+
+        def _replace(src, dst, *a, **kw):
+            if Path(src) == clockify.pending_path():
+                raise PermissionError(13, "Permission denied", str(src))
+            return real_replace(src, dst, *a, **kw)
+
+        with mock.patch.object(clockify.os, "replace", side_effect=_replace):
             with self.assertRaises(clockify.PendingStoreError):
                 clockify.cmd_clear_key(clockify.build_parser().parse_args(["clear-key"]))
         self.assertEqual(clockify.load_config().get("apiKey"), "k1")  # still connected
@@ -5080,7 +5089,10 @@ class V1313TransitionTests(unittest.TestCase):
         self.assertEqual((res["synced"], res["remaining"]), (1, 1))
         self.assertEqual(res["error"], clockify.ACCOUNT_CHANGED_REPLAY_MSG)
         self.assertEqual([c[0] for c in api.writes()], ["PUT"])  # op A's POST never sent
-        self.assertEqual([o["opId"] for o in self._pending()], ["A"])
+        # A is still in the file, stamped with the old generation (so hidden from the new one, v1.3.14).
+        raw = json.loads(clockify._read_pending_bytes())
+        self.assertEqual([o["opId"] for o in raw["ops"]], ["A"])
+        self.assertEqual(self._pending(), [])
 
     def _hold_sync_lock(self):
         import threading
@@ -5382,6 +5394,257 @@ class V1313UserWriteTests(unittest.TestCase):
                              "recentEntries": [], "loadedStartDate": "2026-12-01"},
                             expected_auth_sig=stale_sig, auth_fingerprint=self.fp)
         self.assertEqual(clockify.load_cache("w1", user_id="u1", auth_fingerprint=self.fp), {})
+
+
+
+class _Crash(BaseException):
+    """Simulated process death at a precise point (not caught by any except OSError/ApiError)."""
+
+
+class V1314TransitionArchiveTests(unittest.TestCase):
+    """v1.3.14: an account transition keeps the old queue recoverable (renamed to an archive stamped
+    with the old scope) until the new config is durably committed; failures restore it exactly and
+    crashes are settled by scope on the next command."""
+
+    setUp = V135RaceTests.setUp
+    tearDown = V135RaceTests.tearDown
+    _seed_cache = V135RaceTests._seed_cache
+    _pending = V135RaceTests._pending
+    _enqueue = V1312ApprovedSetTests._enqueue
+    _clear = V1310QueueStoreTests._clear
+    _deny_unlink_of = staticmethod(V1310QueueStoreTests._deny_unlink_of)
+    _queue_a_b_and_fail_clear = V1312ApprovedSetTests._queue_a_b_and_fail_clear
+
+    def _files(self):
+        paths = [clockify.config_path(), clockify.pending_path(), clockify.cache_path()] + clockify.clear_block_paths()
+        return {str(p): (p.read_bytes() if p.exists() else None) for p in paths}
+
+    def _leftovers(self):
+        found = [clockify._archive_path(p) for p in clockify._queue_state_paths() if clockify._archive_path(p).exists()]
+        if clockify.transition_manifest_path().exists():
+            found.append(clockify.transition_manifest_path())
+        return found
+
+    def _held_queue(self):
+        self._queue_a_b_and_fail_clear()  # queue A, B + clearHeld flags + both marker copies
+        self.assertTrue(all(p.exists() for p in clockify.clear_block_paths()))
+        self.assertTrue(clockify.cache_path().exists())
+
+    def _transitions(self):
+        parse = clockify.build_parser().parse_args
+        ident = clockify.Identity("u2", "w9", "Other")
+
+        def _set_key():
+            with mock.patch.object(sys, "stdin", io.StringIO("k2\n")):
+                return clockify.cmd_set_key(parse(["set-key"]))
+
+        return {
+            "switch": lambda: clockify.cmd_switch_workspace(parse(["switch-workspace", "--workspace", "w2"])),
+            "set-key": _set_key,
+            "connect": lambda: clockify.cmd_connect_desktop(parse(["connect-desktop"])),
+            "clear-key": lambda: clockify.cmd_clear_key(parse(["clear-key"])),
+        }, ident
+
+    @contextlib.contextmanager
+    def _offline(self, ident):
+        with mock.patch.object(clockify, "identity", return_value=ident), \
+             mock.patch.object(clockify, "Api", return_value=FakeClockify()), \
+             mock.patch.object(clockify, "_discover_desktop_access_token", return_value="tok"), \
+             mock.patch.object(clockify, "open_client", return_value=(FakeClockify(), ident, "api-key")), \
+             mock.patch.object(clockify, "snapshot", return_value={"ok": True, "configured": True}):
+            yield
+
+    def _recover_via_next_command(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            clockify.main(["set-config"])  # any command settles an interrupted transition first
+        return json.loads(out.getvalue())
+
+    # ---- config save fails -> old config active, queue fully intact ------------------------------
+
+    def test_config_save_failure_in_every_transition_keeps_old_config_and_full_queue(self):
+        transitions, ident = self._transitions()
+        for name, run in transitions.items():
+            with self.subTest(name):
+                clockify.clear_pending()
+                clockify.remove_clear_block()
+                self._held_queue()
+                before = self._files()
+                with self._offline(ident), \
+                     mock.patch.object(clockify, "save_config", side_effect=OSError(28, "No space left on device")):
+                    with self.assertRaises(clockify.PendingStoreError) as ctx:
+                        run()
+                self.assertIn("your queued changes are kept", str(ctx.exception))
+                self.assertEqual(self._files(), before)  # config, queue, both markers and cache unchanged
+                self.assertEqual(self._leftovers(), [])
+                self.assertEqual([(o["opId"], o.get("clearHeld")) for o in self._pending()], [("A", True), ("B", True)])
+
+    def test_write_that_fails_after_the_rename_took_effect_counts_as_committed(self):
+        self._held_queue()
+        real_chmod = os.chmod
+        failed = []
+
+        def _chmod(path, mode, *a, **kw):
+            if Path(path) == clockify.config_path() and not failed:  # the transition's own config write
+                failed.append(path)
+                raise PermissionError(1, "Operation not permitted", str(path))
+            return real_chmod(path, mode, *a, **kw)
+
+        transitions, ident = self._transitions()
+        with self._offline(ident), mock.patch.object(clockify.os, "chmod", side_effect=_chmod):
+            transitions["switch"]()
+        self.assertEqual(clockify.load_config()["workspaceId"], "w2")
+        self.assertFalse(clockify.pending_path().exists())  # discarded with the old workspace, as before
+        self.assertFalse(any(p.exists() for p in clockify.clear_block_paths()))
+        self.assertFalse(clockify.cache_path().exists())  # invalidated after the commit
+        self.assertEqual(self._leftovers(), [])
+
+    def test_successful_transition_discards_old_queue_only_after_commit(self):
+        self._held_queue()
+        order = []
+        real_save, real_discard = clockify.save_config, clockify._discard_archived_queue
+
+        def _save(cfg, durable=False):
+            order.append(("save", durable, clockify.pending_path().exists(), clockify._archive_path(clockify.pending_path()).exists()))
+            return real_save(cfg, durable=durable)
+
+        def _discard():
+            order.append(("discard",))
+            return real_discard()
+
+        transitions, ident = self._transitions()
+        with self._offline(ident), mock.patch.object(clockify, "save_config", side_effect=_save), \
+             mock.patch.object(clockify, "_discard_archived_queue", side_effect=_discard):
+            transitions["clear-key"]()
+        # queue set aside (archived, not deleted) when the config is durably saved; deleted afterwards
+        self.assertIn(("save", True, False, True), order)
+        self.assertLess(order.index(("save", True, False, True)), len(order) - 1)
+        self.assertEqual(order[-1], ("discard",))
+        self.assertNotIn("apiKey", clockify.load_config())
+        self.assertEqual(self._leftovers(), [])
+        self.assertFalse(clockify.pending_path().exists())
+
+    # ---- crash at each point -> settled by scope on the next command -----------------------------
+
+    def _crash_during(self, name, **patches):
+        transitions, ident = self._transitions()
+        with self._offline(ident), contextlib.ExitStack() as stack:
+            for attr, side_effect in patches.items():
+                target = clockify.os if attr == "replace" else clockify
+                stack.enter_context(mock.patch.object(target, attr, side_effect=side_effect))
+            with self.assertRaises(_Crash):
+                transitions[name]()
+
+    def _assert_restored(self, before):
+        after = self._files()
+        for key, value in before.items():
+            if key != str(clockify.config_path()):
+                self.assertEqual(after[key], value, msg=key)
+        self.assertEqual(clockify.load_config(), json.loads(before[str(clockify.config_path())]))
+        self.assertEqual(self._leftovers(), [])
+
+    def test_crash_before_the_config_commit_restores_the_old_queue(self):
+        self._held_queue()
+        before = self._files()
+        self._crash_during("switch", save_config=_Crash())
+        self.assertFalse(clockify.pending_path().exists())  # set aside (archive + manifest)
+        self.assertTrue(clockify.transition_manifest_path().exists())
+        self.assertTrue(self._recover_via_next_command()["ok"])
+        self._assert_restored(before)
+        self.assertEqual([(o["opId"], o.get("clearHeld")) for o in self._pending()], [("A", True), ("B", True)])
+
+    def test_crash_part_way_through_setting_aside_restores_everything(self):
+        self._held_queue()
+        before = self._files()
+        real_replace = os.replace
+        marker = clockify.clear_block_paths()[0]
+
+        def _replace(src, dst, *a, **kw):
+            if Path(src) == marker:  # pending.json already archived, marker copies not yet
+                raise _Crash()
+            return real_replace(src, dst, *a, **kw)
+
+        self._crash_during("set-key", replace=_replace)
+        self.assertFalse(clockify.pending_path().exists())
+        self._recover_via_next_command()
+        self._assert_restored(before)
+
+    def test_crash_after_manifest_before_any_rename_leaves_the_queue_untouched(self):
+        self._held_queue()
+        before = self._files()
+        real_replace = os.replace
+
+        def _replace(src, dst, *a, **kw):
+            if Path(src) == clockify.pending_path():
+                raise _Crash()
+            return real_replace(src, dst, *a, **kw)
+
+        self._crash_during("connect", replace=_replace)
+        self.assertTrue(clockify.transition_manifest_path().exists())
+        self._recover_via_next_command()
+        self._assert_restored(before)
+
+    def test_crash_after_the_commit_discards_the_archive_and_never_replays_it(self):
+        self._held_queue()
+        real_save = clockify.save_config
+
+        def _save_then_die(cfg, durable=False):
+            real_save(cfg, durable=durable)
+            raise _Crash()
+
+        self._crash_during("set-key", save_config=_save_then_die)
+        self.assertEqual(clockify.load_config()["apiKey"], "k2")
+        self.assertTrue(clockify._archive_path(clockify.pending_path()).exists())
+        self._recover_via_next_command()
+        self.assertEqual(self._leftovers(), [])
+        self.assertFalse(clockify.pending_path().exists())
+        self.assertFalse(any(p.exists() for p in clockify.clear_block_paths()))
+        # Nothing of the old account is replayed under the new one.
+        new_fp = clockify._credential_fingerprint("k2", "api-key")
+        api = FakeClockify()
+        api.credential = "k2"
+        res = clockify.flush_pending(clockify.load_config(), api, clockify.Identity("u2", "w9", "Other"), "api-key")
+        self.assertEqual((res["synced"], res["remaining"]), (0, 0))
+        self.assertEqual(api.calls, [])
+        self.assertEqual(clockify.load_pending("w9", user_id="u2", auth_fingerprint=new_fp), [])
+
+    def test_next_transition_settles_an_interrupted_one_before_archiving(self):
+        self._held_queue()
+        before = self._files()
+        self._crash_during("clear-key", save_config=_Crash())
+        transitions, ident = self._transitions()
+        with self._offline(ident), mock.patch.object(clockify, "save_config", side_effect=OSError(5, "I/O error")):
+            with self.assertRaises(clockify.PendingStoreError):
+                transitions["switch"]()  # restores the first archive, then archives + restores again
+        self._assert_restored(before)
+
+    def test_orphan_archive_from_a_committed_transition_is_never_restored(self):
+        self._seed_cache()
+        orphan = clockify._archive_path(clockify.pending_path())
+        orphan.write_text(json.dumps({"version": 1, "workspaceId": "w1", "userId": "u1", "authFingerprint": self.fp,
+                                      "ops": [{"opId": "OLD", "kind": "add-manual", "localId": "local:OLD", "body": {}}]}))
+        # No current queue: a failed transition must not "restore" the orphan as if it were ours.
+        transitions, ident = self._transitions()
+        with self._offline(ident), mock.patch.object(clockify, "save_config", side_effect=OSError(5, "I/O error")):
+            with self.assertRaises(clockify.PendingStoreError):
+                transitions["clear-key"]()
+        self.assertFalse(clockify.pending_path().exists())
+        self.assertEqual(self._pending(), [])
+        self.assertFalse(orphan.exists())
+
+    def test_queue_stamped_with_another_generation_is_never_shown_or_replayed(self):
+        self._seed_cache()
+        self._enqueue({"opId": "A", "kind": "add-manual", "localId": "local:A", "queuedAt": "2026-12-04T09:00:00Z",
+                       "body": {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T08:30:00Z", "description": "A"}})
+        raw = json.loads(clockify._read_pending_bytes())
+        self.assertEqual(raw["authEpoch"], str(clockify.load_config().get("authEpoch") or ""))  # stamped
+        raw["authEpoch"] = "an-older-generation"
+        clockify.pending_path().write_text(json.dumps(raw))
+        self.assertEqual(self._pending(), [])
+        api = FakeClockify()
+        res = clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key")
+        self.assertEqual(res["synced"], 0)
+        self.assertEqual(api.calls, [])
 
 
 if __name__ == "__main__":

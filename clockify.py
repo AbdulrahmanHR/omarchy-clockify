@@ -119,6 +119,13 @@ def confirmed_ids_path():
     return _xdg_omarchy_dir() / "clockify-confirmed-ids.json"
 
 
+def transition_manifest_path():
+    return _xdg_omarchy_dir() / "clockify-transition.json"
+
+
+TRANSITION_ARCHIVE_SUFFIX = ".transition-archive"
+
+
 CLEAR_BLOCK_NAME = "clockify-clear-blocked.json"
 
 
@@ -177,8 +184,8 @@ def load_config():
     return _read_json_dict(config_path())
 
 
-def save_config(config):
-    _write_private_json(config_path(), config, indent=2)
+def save_config(config, durable=False):
+    _write_private_json(config_path(), config, indent=2, durable=durable)
 
 
 _STATE_LOCK_HELD = threading.local()
@@ -590,6 +597,11 @@ def _scope_pending_data(data, workspace_id="", user_id="", auth_fingerprint=""):
     fp = str(auth_fingerprint or "").strip()
     if fp and str(data.get("authFingerprint") or "") != fp:
         return []
+    # Queues are stamped with the account generation they were written under (v1.3.14+). A stamped
+    # queue from another generation is never shown or replayed. (An unstamped queue predates the
+    # stamp; transitions always removed the old queue before committing then, so it is current.)
+    if "authEpoch" in data and str(data.get("authEpoch") or "") != str(load_config().get("authEpoch") or ""):
+        return []
     ops = data.get("ops")
     return list(ops) if isinstance(ops, list) else []
 
@@ -664,8 +676,9 @@ def _write_pending_file(safe_pending, prev_meta=None):
     carries a failed-Clear hold through the rewrite; marker copies are updated in the same critical
     section (callers hold _state_lock) so the backup never lags behind new held op IDs."""
     held_now, marker = set(), set()
+    # Callers verified the account generation under the state lock: stamp the queue with it.
+    safe_pending = dict(safe_pending, authEpoch=str(load_config().get("authEpoch") or ""))
     if prev_meta is not None:
-        safe_pending = dict(safe_pending)
         safe_pending["ops"], held_now, marker = _carry_clear_hold(prev_meta, list(safe_pending.get("ops") or []))
     try:
         _write_private_json(pending_path(), safe_pending, indent=None, durable=True)
@@ -691,6 +704,165 @@ def clear_pending():
         raise PendingStoreError("Could not remove the local queue file %s (%s)" % (path, error), 0) from error
     if path.exists():
         raise PendingStoreError("Could not remove the local queue file %s (it is still present)" % path, 0)
+
+
+def _queue_state_paths():
+    """Everything that makes up the unsent queue of the current account: pending.json (ops,
+    createAmbiguous checkpoints, clearHeld flags) and both failed-Clear marker copies."""
+    return [pending_path()] + list(clear_block_paths())
+
+
+def _archive_path(path):
+    return path.with_name(path.name + TRANSITION_ARCHIVE_SUFFIX)
+
+
+def _fsync_dirs(paths):
+    for directory in {Path(p).parent for p in paths}:
+        try:
+            dir_fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        except OSError:
+            continue
+        try:
+            os.fsync(dir_fd)
+        except OSError:
+            pass
+        finally:
+            os.close(dir_fd)
+
+
+def _restore_archived_queue():
+    """Rename archived queue files back to their names. Returns "" or a description of what could
+    not be restored (its archive is kept, so nothing is lost)."""
+    failed = []
+    for path in _queue_state_paths():
+        archived = _archive_path(path)
+        if not archived.exists():
+            continue
+        if path.exists():
+            failed.append("%s (a newer %s exists)" % (archived, path.name))
+            continue
+        try:
+            os.replace(archived, path)
+        except OSError as error:
+            failed.append("%s (%s)" % (archived, error))
+    _fsync_dirs(_queue_state_paths())
+    return "; ".join(failed)
+
+
+def _discard_archived_queue():
+    failed = []
+    for path in _queue_state_paths():
+        try:
+            _archive_path(path).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            failed.append("%s (%s)" % (_archive_path(path), error))
+    return "; ".join(failed)
+
+
+def _scope_of(config):
+    return {"authEpoch": str(config.get("authEpoch") or ""), "workspaceId": str(config.get("workspaceId") or "")}
+
+
+def resolve_transition_archive():
+    """Settle an account transition that did not finish (caller holds the transition lock), by the
+    scope stamped on its archive: if the committed config still has that scope, the new config was
+    never committed, so the old queue is restored exactly; otherwise the commit happened and the
+    archive (the queue the transition discards) is deleted; it is never replayed against the new
+    account. Returns "" once settled (or nothing to do), else why it could not be settled yet."""
+    manifest_path = transition_manifest_path()
+    if not manifest_path.exists():
+        return ""
+    manifest = _read_json_dict(manifest_path)
+    # The config is replaced atomically, so it is either the old or the new one (missing or
+    # unreadable reads as empty, as everywhere else: then no account can send anything anyway).
+    current = load_config()
+    if manifest.get("version") != 1 or not isinstance(manifest.get("scope"), dict):
+        return "Could not read %s to settle an interrupted account change" % manifest_path
+    if _scope_of(current) == {k: str(manifest["scope"].get(k) or "") for k in ("authEpoch", "workspaceId")}:
+        failed = _restore_archived_queue()
+        if failed:
+            return failed  # manifest kept: the old queue must come back before anything else runs
+    else:
+        # Committed: the archive is the discarded old queue. Its files are never read under these
+        # names; one that cannot be deleted now is deleted before the next transition archives.
+        _discard_archived_queue()
+    try:
+        manifest_path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        return "%s (%s)" % (manifest_path, error)
+    _fsync_dirs([manifest_path])
+    return ""
+
+
+def recover_interrupted_transition():
+    """Run before every command: settle an archive left by a transition that crashed mid-way."""
+    if not transition_manifest_path().exists():
+        return
+    with _account_transition_lock():
+        failed = resolve_transition_archive()
+    if failed:
+        raise PendingStoreError("An interrupted account change could not be settled: %s" % failed, 0)
+
+
+def commit_account_transition(new_config):
+    """Commit a workspace switch / key change / Clear Key (caller holds _account_transition_lock) so
+    the old account's unsent queue stays recoverable until the new config is durably committed:
+    1. stamp the old scope in a manifest, then rename (never delete) the queue and marker copies to
+       archives; 2. durably write the new config; 3. only then delete the archives and invalidate the
+    cache. If the config write fails, the archives are renamed back: the old config and its queue
+    are exactly as before, and the failure is raised. A crash at any point is settled by scope on
+    the next command (resolve_transition_archive)."""
+    pending_left = resolve_transition_archive()  # never stack a second archive on an unsettled one
+    if pending_left:
+        raise PendingStoreError("An interrupted account change could not be settled: %s — nothing was changed" % pending_left, 0)
+    # No manifest: any archive left is from a committed transition (deleting it failed then). It must
+    # not be mistaken for this transition's archive if this one has to restore.
+    orphan = _discard_archived_queue()
+    if orphan:
+        raise PendingStoreError("Could not remove an old discarded queue archive %s — nothing was changed" % orphan, 0)
+    old_scope = _scope_of(load_config())
+    manifest_path = transition_manifest_path()
+    try:
+        _write_private_json(manifest_path, {"version": 1, "scope": old_scope, "at": utc_stamp(now_utc())},
+                            indent=None, durable=True)
+    except OSError as error:
+        raise PendingStoreError("Could not set aside the local queue (%s) — nothing was changed" % (error,), 0) from error
+    for path in _queue_state_paths():
+        try:
+            os.replace(path, _archive_path(path))
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            failed = _restore_archived_queue()
+            if not failed:
+                try:
+                    manifest_path.unlink()
+                except OSError:
+                    pass
+            raise PendingStoreError(
+                "Could not set aside the local queue file %s (%s) — nothing was changed" % (path, error), 0
+            ) from error
+    _fsync_dirs(_queue_state_paths())
+    save_error = None
+    try:
+        save_config(new_config, durable=True)
+    except OSError as error:
+        save_error = error
+    # Settle by what is actually committed (a write can fail after the rename took effect): restore
+    # the archive if the old config is still in force, delete it if the new one is.
+    failed = resolve_transition_archive()
+    committed = _scope_of(load_config()) == _scope_of(new_config)
+    if not committed:
+        raise PendingStoreError(
+            "Could not save the new Clockify settings (%s) — nothing was changed; your queued changes are kept%s"
+            % (save_error or "not written", (" (restore pending: %s)" % failed) if failed else ""),
+            0,
+        )
+    clear_cache()
 
 
 CLEAR_BLOCKED_MSG = (
@@ -5600,9 +5772,7 @@ def cmd_switch_workspace(args):
         config["defaultTaskId"] = ""
         config["defaultTagIds"] = []
         config["authEpoch"] = uuid.uuid4().hex
-        clear_pending()  # raises before the switch is saved if the old queue cannot be removed
-        save_config(config)
-        clear_cache()
+        commit_account_transition(config)  # old queue stays recoverable until the new config is committed
 
     api, ident, source = open_client(config, force_identity=True)
     if not api:
@@ -5634,9 +5804,7 @@ def cmd_set_key(args):
         config["workspaceId"] = ident.workspace_id
         if ident.week_start and "weekStart" not in config:
             config["weekStart"] = ident.week_start
-        clear_pending()  # raises before the switch is saved if the old queue cannot be removed
-        save_config(config)
-        clear_cache()
+        commit_account_transition(config)  # old queue stays recoverable until the new config is committed
 
     payload = snapshot(config, api, ident, full=True, auth_source="api-key")
     payload["note"] = "Connected via API key as %s" % (ident.user_name or "Clockify user")
@@ -5662,9 +5830,7 @@ def cmd_connect_desktop(args):
         config["workspaceId"] = ident.workspace_id
         if ident.week_start and "weekStart" not in config:
             config["weekStart"] = ident.week_start
-        clear_pending()  # raises before the switch is saved if the old queue cannot be removed
-        save_config(config)
-        clear_cache()
+        commit_account_transition(config)  # old queue stays recoverable until the new config is committed
 
     payload = snapshot(config, api, ident, full=True, auth_source="desktop-app")
     payload["note"] = "Connected to Clockify Desktop session"
@@ -5680,9 +5846,7 @@ def cmd_clear_key(args):
         config.pop("desktopAccessToken", None)
         config.pop("desktopRefreshToken", None)
         config["authEpoch"] = uuid.uuid4().hex
-        clear_pending()  # raises before the switch is saved if the old queue cannot be removed
-        save_config(config)
-        clear_cache()
+        commit_account_transition(config)  # old queue stays recoverable until the new config is committed
     payload = unconfigured(config, note="Disconnected")
     _attach_quota_and_pending(payload, config)
     return payload
@@ -6126,6 +6290,7 @@ def build_parser():
 def main(argv):
     args = build_parser().parse_args(argv)
     try:
+        recover_interrupted_transition()
         payload = args.handler(args)
     except ApiError as error:
         config = load_config()
