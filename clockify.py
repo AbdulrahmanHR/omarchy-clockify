@@ -196,15 +196,30 @@ def _state_lock():
             os.close(fd)
 
 
+_SYNC_LOCK_HELD = threading.local()
+
+
 @contextmanager
 def _sync_lock():
-    """Serialize FIFO pending-queue replay across concurrent helper processes."""
+    """Serialize FIFO pending-queue replay and every queue change (enqueue, Clear) across helper
+    processes, so a replay holds it from validation to the last op it sends. Re-entrant per thread."""
+    if getattr(_SYNC_LOCK_HELD, "depth", 0):
+        _SYNC_LOCK_HELD.depth += 1
+        try:
+            yield
+        finally:
+            _SYNC_LOCK_HELD.depth -= 1
+        return
     lock_path = config_path().with_name("clockify-sync.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        _SYNC_LOCK_HELD.depth = 1
+        try:
+            yield
+        finally:
+            _SYNC_LOCK_HELD.depth = 0
     finally:
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)
@@ -522,15 +537,17 @@ def held_op_ids(ops):
 
 
 def _carry_clear_hold(prev_meta, new_ops):
-    """Make it impossible for a rewrite to drop the hold: an op keeps it if it was held; and when a
-    write removes held ops while introducing new op IDs (fold of a stop/split into a queued start,
-    coalescing, conversions), every new op may derive from a held one and inherits the hold. A pure
+    """Make it impossible for a rewrite to drop the hold: an op keeps it if it was held, and every op
+    with a new ID written while the queue holds any held op inherits it (folds of a stop/split into
+    a queued start, coalescing, conversions, and new changes queued behind held ones). A pure
     removal (e.g. the user discarded that local timer) introduces nothing and inherits nothing."""
     marker = clear_block_op_ids()
     prev_ids = {oid for oid, _ in prev_meta}
     held_prev = {oid for oid, flag in prev_meta if flag or oid in marker}
     new_ids = {str(o.get("opId") or "") for o in new_ops if isinstance(o, dict)}
-    inherit = bool(held_prev - new_ids)
+    # Any op that appears in a queue that is held (a fold/coalesce/conversion of a held op, or a new
+    # change queued behind held ops) is held too: it is only sent after the user approves it.
+    inherit = bool(held_prev)
     out = []
     for op in new_ops:
         oid = str(op.get("opId") or "") if isinstance(op, dict) else ""
@@ -625,21 +642,6 @@ def clear_block_op_ids():
         if data.get("version") == 2 and str(data.get("pendingPath") or "") == str(pending_path()):
             blocked.update(str(x) for x in (data.get("opIds") or []) if x)
     return blocked
-
-
-def _strip_clear_hold_locked(workspace_id, user_id, auth_fingerprint):
-    """Remove clearHeld flags from pending.json (caller holds _state_lock). Raises PendingStoreError."""
-    ops = load_pending(workspace_id, user_id=user_id, auth_fingerprint=auth_fingerprint)
-    if not any(isinstance(o, dict) and o.get("clearHeld") for o in ops):
-        return
-    stripped = [{k: v for k, v in o.items() if k != "clearHeld"} if isinstance(o, dict) else o for o in ops]
-    _write_pending_file({
-        "version": CACHE_VERSION,
-        "authFingerprint": str(auth_fingerprint),
-        "userId": str(user_id),
-        "workspaceId": str(workspace_id),
-        "ops": stripped,
-    })
 
 
 def hold_queue_after_failed_clear():
@@ -2089,6 +2091,11 @@ def _compact_and_append_op(ops, new_op, confirmed=None):
 
 
 def enqueue_pending_op(config, ident, auth_fp, new_op):
+    with _sync_lock():  # never interleaves with a replay (which holds it from validation to the end)
+        return _enqueue_pending_op_locked(config, ident, auth_fp, new_op)
+
+
+def _enqueue_pending_op_locked(config, ident, auth_fp, new_op):
     expected_auth_sig = _auth_signature(config)
     with _state_lock():
         latest_config = load_config()
@@ -3436,6 +3443,7 @@ def flush_pending(
         # 2. A failed Clear holds the queue on every path (sync-pending, status refresh,
         #    flush-before-mutation). Only an explicit Sync Now / Retry Sync for the exact queue shown
         #    lifts it, in the same locked step that goes on to send.
+        approved = None  # exact ops (copies) the user approved for a held queue, in order
         if ops:
             hold, held = clear_block_state(ops)
             if held:
@@ -3443,12 +3451,10 @@ def flush_pending(
                     return _held(hold)
                 if not str(queue_token_arg or "") or str(queue_token_arg) != queue_token:
                     return _held("The held queue changed since it was shown — nothing was sent; review it again")
-                failed = remove_clear_block()
-                if failed:
-                    return _held("Could not lift the failed-Clear hold: %s — nothing was sent" % failed)
-                with _state_lock():
-                    _strip_clear_hold_locked(ident.workspace_id, ident.user_id, auth_fp)
-                ops, queue_token = pending_snapshot(ident.workspace_id, ident.user_id, auth_fp)
+                # Consent covers exactly these ops as they are now. The hold is not stripped: each
+                # approved op is released only as it is replayed below, so any op added or rewritten
+                # later (new ID or different content) stays queued and keeps its hold.
+                approved = [json.loads(json.dumps(op)) for op in ops if isinstance(op, dict)]
         elif clear_block_op_ids():
             remove_clear_block()  # queue empty: nothing left to hold
         if not ops:
@@ -3460,6 +3466,29 @@ def flush_pending(
         synced = 0
         while ops:
             current = dict(ops[0])
+            if approved is not None:
+                expected = approved[synced] if synced < len(approved) else None
+                if (
+                    expected is None
+                    or str(current.get("opId") or "") != str(expected.get("opId") or "")
+                    or conflict_token(current) != conflict_token(expected)
+                ):
+                    # Not part of what the user approved (queued or rewritten after approval).
+                    return dict(
+                        _held(
+                            "Sent %d approved change%s; %d later change%s %s not part of what you approved and stay%s "
+                            "queued%s" % (
+                                synced, "" if synced == 1 else "s", len(ops), "" if len(ops) == 1 else "s",
+                                "was" if len(ops) == 1 else "were", "s" if len(ops) == 1 else "",
+                                " (held: press Sync Now to review and send)" if held_op_ids(ops) else "",
+                            )
+                        ),
+                        synced=synced,
+                        remaining=len(ops),
+                        clearBlocked=bool(held_op_ids(ops)),
+                    )
+            elif held_op_ids(ops):
+                return dict(_held(CLEAR_BLOCKED_MSG), synced=synced, remaining=len(ops))
             answering = answering_requested and synced == 0  # head op verified above
             try:
                 result = _replay_single_op(
@@ -3510,6 +3539,10 @@ def flush_pending(
                     0,
                 ) from error
             synced += 1
+            if approved is not None and rebind:
+                _rebind_local_refs(approved, rebind[0], rebind[1])  # same rewrite the queue just got
+        if approved is not None and clear_block_op_ids():
+            remove_clear_block()  # every approved (held) op was sent; leftover markers are stale
         return {"synced": synced, "remaining": 0, "rateLimited": False, "conflict": False, "retryAfter": 0, "error": ""}
 
 

@@ -2,6 +2,7 @@
 """Unit tests for io.github.abdulrahmanhr.clockify backend and Model.js."""
 
 import base64
+import contextlib
 import csv
 import http.client
 import io
@@ -4600,13 +4601,19 @@ class V1310QueueStoreTests(unittest.TestCase):
         api = FakeClockify()
         state_copy = clockify.clear_block_paths()[0]
         with self._deny_unlink_of(state_copy):
+            # v1.3.12: the approved op itself is sent (the user explicitly approved exactly it) ...
             res = clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", user_sync=True,
                                          queue_token_arg=clockify.pending_queue_token())
+            self.assertEqual(res["remaining"], 0, msg=res)
+            self.assertEqual(len(api.writes("POST")), 1)
+            self.assertTrue(state_copy.exists())
+            # ... but the marker copy that could not be removed keeps holding anything queued later.
+            self._enqueue("m2")
+            api.calls.clear()
+            res = self._flush(api)
         self.assertTrue(res["clearBlocked"])
-        self.assertIn("Could not lift the failed-Clear hold", res["error"])
+        self.assertIn("Could not remove the failed-Clear marker", res["error"])
         self.assertEqual(api.writes(), [])
-        self.assertTrue(state_copy.exists())
-        self.assertEqual(self._flush(api)["clearBlocked"], True)  # still held
 
     def test_marker_only_one_copy_written_still_blocks_and_neither_fails_closed(self):
         self._seed_cache()
@@ -4791,6 +4798,155 @@ class V1311HoldCarryTests(unittest.TestCase):
         payload = self._clear(clockify.pending_queue_token())
         self.assertEqual(payload["note"], "Cleared local pending queue")
         self.assertEqual(clockify.clear_block_op_ids(), set())
+
+
+class V1312ApprovedSetTests(unittest.TestCase):
+    """v1.3.12: an explicit sync of a held queue releases and replays exactly the ops the user
+    approved; anything queued or rewritten after approval stays queued and held."""
+
+    setUp = V135RaceTests.setUp
+    tearDown = V135RaceTests.tearDown
+    _seed_cache = V135RaceTests._seed_cache
+    _pending = V135RaceTests._pending
+    _flush = V135RaceTests._flush
+    _clear = V1310QueueStoreTests._clear
+    _deny_unlink_of = staticmethod(V1310QueueStoreTests._deny_unlink_of)
+
+    def _enqueue(self, op):
+        return clockify.enqueue_pending_op(clockify.load_config(), self.ident, self.fp, op)
+
+    def _queue_a_b_and_fail_clear(self):
+        self._seed_cache()
+        self._enqueue({"opId": "A", "kind": "add-manual", "localId": "local:A", "queuedAt": "2026-12-04T09:00:00Z",
+                       "body": {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T08:30:00Z", "description": "A"}})
+        self._enqueue({"opId": "B", "kind": "start", "localId": "local:B", "stopBeforeStart": False, "queuedAt": "2026-12-04T11:00:00Z",
+                       "body": {"start": "2026-12-04T11:00:00Z", "description": "B", "billable": False, "tagIds": []}})
+        with self._deny_unlink_of(clockify.pending_path()):
+            self.assertTrue(self._clear(clockify.pending_queue_token())["clearFailed"])
+        self.assertEqual([(o["opId"], o.get("clearHeld")) for o in self._pending()], [("A", True), ("B", True)])
+
+    def _approve(self, api):
+        return clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", user_sync=True,
+                                      queue_token_arg=clockify.pending_queue_token())
+
+    def _during_first_replay(self, action):
+        real = clockify._replay_single_op
+        calls = []
+
+        def _replay(*a, **kw):
+            calls.append(1)
+            if len(calls) == 1:
+                action()  # a concurrent local change lands after validation
+            return real(*a, **kw)
+
+        return mock.patch.object(clockify, "_replay_single_op", side_effect=_replay)
+
+    def test_change_queued_after_approval_is_not_sent_and_stays_held(self):
+        self._queue_a_b_and_fail_clear()
+        api = FakeClockify()
+        later = {"opId": "C", "kind": "add-manual", "localId": "local:C", "queuedAt": "2026-12-04T11:05:00Z",
+                 "body": {"start": "2026-12-04T10:00:00Z", "end": "2026-12-04T10:30:00Z", "description": "C"}}
+        with self._during_first_replay(lambda: self._enqueue(dict(later))):
+            res = self._approve(api)
+        self.assertEqual(res["synced"], 2, msg=res)
+        self.assertEqual(sorted(c[2]["description"] for c in api.writes("POST")), ["A", "B"])
+        self.assertTrue(res["clearBlocked"])
+        self.assertIn("not part of what you approved", res["error"])
+        ops = self._pending()
+        self.assertEqual([(o["opId"], o.get("clearHeld")) for o in ops], [("C", True)])  # queued, hold intact
+        api.calls.clear()
+        self.assertTrue(self._flush(api)["clearBlocked"])  # background sync still does not send it
+        self.assertEqual(api.writes(), [])
+
+    def test_op_rewritten_after_approval_is_not_sent_and_stays_held(self):
+        self._queue_a_b_and_fail_clear()
+        api = FakeClockify()
+        stop_b = {"opId": "x", "kind": "stop", "targetLocalId": "local:B", "end": "2026-12-04T11:30:00Z", "queuedAt": "2026-12-04T11:30:00Z"}
+        with self._during_first_replay(lambda: self._enqueue(dict(stop_b))):  # folds into B -> new op ID
+            res = self._approve(api)
+        self.assertEqual(res["synced"], 1, msg=res)
+        self.assertEqual([c[2]["description"] for c in api.writes("POST")], ["A"])  # B (rewritten) not sent
+        ops = self._pending()
+        self.assertEqual(len(ops), 1)
+        self.assertNotEqual(ops[0]["opId"], "B")
+        self.assertTrue(ops[0].get("clearHeld"))
+        self.assertTrue(res["clearBlocked"])
+        # Same with an in-place rewrite that keeps B's ID (coalesced edit): content differs -> not sent.
+        clockify.clear_pending()
+        clockify.remove_clear_block()
+        self._queue_a_b_and_fail_clear()
+        api = FakeClockify()
+        edit_b = {"opId": "y", "kind": "update-running", "targetLocalId": "local:B", "queuedAt": "2026-12-04T11:31:00Z",
+                  "body": {"description": "B renamed"}, "changes": {"description": "B renamed"}, "base": {"description": "B"}}
+        with self._during_first_replay(lambda: self._enqueue(dict(edit_b))):
+            res = self._approve(api)
+        self.assertEqual([c[2]["description"] for c in api.writes("POST")], ["A"])
+        self.assertTrue(all(o.get("clearHeld") for o in self._pending()))
+        self.assertTrue(res["clearBlocked"])
+
+    def test_happy_path_sends_the_approved_ops_and_lifts_the_hold(self):
+        self._queue_a_b_and_fail_clear()
+        api = FakeClockify()
+        res = self._approve(api)
+        self.assertEqual(res["remaining"], 0, msg=res)
+        self.assertEqual([c[2]["description"] for c in api.writes("POST")], ["A", "B"])
+        self.assertEqual(self._pending(), [])
+        self.assertEqual(clockify.clear_block_op_ids(), set())
+        self.assertFalse(any(p.exists() for p in clockify.clear_block_paths()))
+
+    def test_retry_sync_on_a_held_conflict_is_bound_the_same_way(self):
+        self._seed_cache()
+        body = {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T09:00:00Z", "description": "Lost", "billable": False, "tagIds": []}
+        self._enqueue({"opId": "A", "kind": "add-manual", "localId": "local:A", "body": body, "createAmbiguous": True,
+                       "preexistingIds": [], "checkpointAt": "2026-12-04T09:00:00Z", "queuedAt": "2026-12-04T09:00:00Z"})
+        api = FakeClockify()
+        self.assertTrue(self._flush(api)["conflict"])
+        with self._deny_unlink_of(clockify.pending_path()):
+            self.assertTrue(self._clear(clockify.pending_queue_token())["clearFailed"])
+        head = self._pending()[0]
+        later = {"opId": "C", "kind": "add-manual", "localId": "local:C", "queuedAt": "2026-12-04T11:05:00Z",
+                 "body": {"start": "2026-12-04T10:00:00Z", "end": "2026-12-04T10:30:00Z", "description": "C"}}
+        with self._during_first_replay(lambda: self._enqueue(dict(later))):
+            res = clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", user_sync=True, user_retry=True,
+                                         expected_op="A", conflict_token_arg=clockify.conflict_token(head),
+                                         queue_token_arg=clockify.pending_queue_token())
+        self.assertEqual([c[2]["description"] for c in api.writes("POST")], ["Lost"])
+        self.assertEqual([(o["opId"], o.get("clearHeld")) for o in self._pending()], [("C", True)])
+        self.assertTrue(res["clearBlocked"])
+
+    def test_approved_op_rebound_by_an_earlier_approved_create_is_still_sent(self):
+        self._seed_cache()
+        body = {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T09:00:00Z", "description": "Lost", "billable": False, "tagIds": []}
+        self._enqueue({"opId": "A", "kind": "add-manual", "localId": "local:A", "body": body, "createAmbiguous": True,
+                       "preexistingIds": [], "checkpointAt": "2026-12-04T09:00:00Z", "queuedAt": "2026-12-04T09:00:00Z"})
+        self._enqueue({"opId": "B", "kind": "update-entry", "entryId": "local:A", "queuedAt": "2026-12-04T09:05:00Z",
+                       "body": dict(body, description="Edited"), "changes": {"description": "Edited"}, "base": {"description": "Lost"}})
+        api = FakeClockify()
+        self.assertTrue(self._flush(api)["conflict"])
+        with self._deny_unlink_of(clockify.pending_path()):
+            self.assertTrue(self._clear(clockify.pending_queue_token())["clearFailed"])
+        head = self._pending()[0]
+        res = clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", user_sync=True, user_retry=True,
+                                     expected_op="A", conflict_token_arg=clockify.conflict_token(head),
+                                     queue_token_arg=clockify.pending_queue_token())
+        self.assertEqual(res["remaining"], 0, msg=res)  # B's entryId was rebound by A's commit, still approved
+        self.assertEqual([c[0] for c in api.writes()], ["POST", "PUT"])
+        self.assertEqual(list(api.entries.values())[0]["description"], "Edited")
+
+    def test_enqueue_and_replay_share_the_sync_lock(self):
+        entered = []
+        real = clockify._sync_lock
+
+        @contextlib.contextmanager
+        def _spy():
+            entered.append(1)
+            with real():
+                yield
+
+        with mock.patch.object(clockify, "_sync_lock", _spy):
+            self._enqueue({"opId": "A", "kind": "add-manual", "localId": "local:A", "queuedAt": "2026-12-04T09:00:00Z",
+                           "body": {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T08:30:00Z", "description": "A"}})
+        self.assertEqual(entered, [1])
 
 
 if __name__ == "__main__":
