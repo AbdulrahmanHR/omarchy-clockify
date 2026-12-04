@@ -52,10 +52,11 @@ DEFAULT_HOURLY_LIMIT = 30
 class ApiError(Exception):
     """A Clockify call that failed in a way worth showing the user."""
 
-    def __init__(self, message, code=None, retry_after=0):
+    def __init__(self, message, code=0, retry_after=0, ambiguous=False):
         super().__init__(message)
         self.code = code
         self.retry_after = int(retry_after or 0)
+        self.ambiguous = bool(ambiguous)
 
 
 class Identity:
@@ -685,25 +686,34 @@ class Api:
         candidates.extend(a for a in self.addresses if a != self.address and a[1][0] == self.preferred)
         candidates.extend(a for a in self.addresses if a != self.address and a[1][0] != self.preferred)
 
+        is_idempotent = http_method in ("GET", "HEAD", "PUT", "DELETE", "OPTIONS")
         failure = None
         expiry = monotonic() + DEADLINE
         while candidates and monotonic() < expiry:
             candidate = candidates.pop(0)
             reused = self.connection is not None and self.address == candidate
+            request_attempted = False
             try:
                 if not reused:
                     self._close()
                     self.connection = self._open(*candidate)
                     self.address = candidate
+                request_attempted = True
                 self.connection.request(method, target, payload, headers)
                 response = self.connection.getresponse()
                 raw_bytes = response.read(MAX_RESPONSE_BYTES + 1)
                 if len(raw_bytes) > MAX_RESPONSE_BYTES:
                     self._close()
-                    raise ApiError("Clockify response exceeded size limit")
+                    raise ApiError("Clockify response exceeded size limit", ambiguous=(not is_idempotent))
                 raw = raw_bytes.decode("utf-8", "replace")
             except (OSError, http.client.HTTPException) as error:
                 self._close()
+                if request_attempted and not is_idempotent:
+                    raise ApiError(
+                        "Clockify did not answer after sending request (%s)" % (describe(error),),
+                        0,
+                        ambiguous=True,
+                    ) from error
                 failure = error
                 if reused and not is_timeout(error):
                     candidates.insert(0, candidate)
@@ -713,20 +723,25 @@ class Api:
             ws_id = _workspace_id_from_path(path)
             if ws_id:
                 record_workspace_request(ws_id, response.status, retry_after=retry_after)
-            return self._decode(response.status, raw, retry_after=retry_after)
+            return self._decode(
+                response.status,
+                raw,
+                retry_after=retry_after,
+                ambiguous=(not is_idempotent and response.status in (502, 503, 504)),
+            )
 
         raise ApiError("Clockify did not answer (%s)" % (describe(failure),))
 
     @staticmethod
-    def _decode(status, raw, retry_after=0):
+    def _decode(status, raw, retry_after=0, ambiguous=False):
         if status >= 400:
-            raise ApiError(status_message(status, raw), status, retry_after=retry_after)
+            raise ApiError(status_message(status, raw), status, retry_after=retry_after, ambiguous=ambiguous)
         if not raw.strip():
             return None
         try:
             return json.loads(raw)
         except ValueError as error:
-            raise ApiError("Could not parse the Clockify response") from error
+            raise ApiError("Could not parse the Clockify response", ambiguous=ambiguous) from error
 
 
 def is_timeout(error):
@@ -1969,12 +1984,115 @@ def _require_matching_running_entry(
     return server_running
 
 
+def _entry_matches_create_body(server_entry, body):
+    if not isinstance(server_entry, dict) or not isinstance(body, dict):
+        return False
+    if not str(server_entry.get("id") or "").strip():
+        return False
+    interval = server_entry.get("timeInterval") if isinstance(server_entry.get("timeInterval"), dict) else {}
+    body_start_dt = parse_stamp(body.get("start"))
+    srv_start_dt = parse_stamp(interval.get("start") or server_entry.get("start"))
+    if body_start_dt is None or srv_start_dt is None or utc_stamp(srv_start_dt) != utc_stamp(body_start_dt):
+        return False
+    if body.get("end"):
+        body_end_dt = parse_stamp(body.get("end"))
+        srv_end_dt = parse_stamp(interval.get("end") or server_entry.get("end"))
+        if body_end_dt is None or srv_end_dt is None or utc_stamp(srv_end_dt) != utc_stamp(body_end_dt):
+            return False
+    if str(server_entry.get("description") or "").strip() != str(body.get("description") or "").strip():
+        return False
+    srv_project = server_entry.get("project") if isinstance(server_entry.get("project"), dict) else {}
+    srv_pid = str(server_entry.get("projectId") or srv_project.get("id") or "").strip()
+    if srv_pid != str(body.get("projectId") or "").strip():
+        return False
+    srv_task = server_entry.get("task") if isinstance(server_entry.get("task"), dict) else {}
+    srv_tid = str(server_entry.get("taskId") or srv_task.get("id") or "").strip()
+    if srv_tid != str(body.get("taskId") or "").strip():
+        return False
+    if "billable" in body and bool(server_entry.get("billable")) != bool(body.get("billable")):
+        return False
+    srv_tags = sorted(str(t) for t in (server_entry.get("tagIds") or []) if t)
+    if not srv_tags and isinstance(server_entry.get("tags"), list):
+        srv_tags = sorted(str(t.get("id") or "") for t in server_entry["tags"] if isinstance(t, dict) and t.get("id"))
+    body_tags = sorted(str(t) for t in (body.get("tagIds") or []) if t)
+    return srv_tags == body_tags
+
+
+def _reconcile_created_time_entry(ident, api, body):
+    if not isinstance(body, dict):
+        return None
+    start_dt = parse_stamp(body.get("start"))
+    if start_dt is None:
+        return None
+    end_dt = parse_stamp(body.get("end")) if body.get("end") else None
+    candidates = []
+    if not body.get("end"):
+        candidates.extend(time_entries(ident, api, {"in-progress": "true"}))
+    params = {
+        "start": utc_stamp(start_dt - timedelta(seconds=5)),
+        "end": utc_stamp((end_dt or start_dt) + timedelta(seconds=5)),
+        "page-size": "50",
+    }
+    candidates.extend(time_entries(ident, api, params))
+    for candidate in candidates:
+        if _entry_matches_create_body(candidate, body):
+            return candidate
+    return None
+
+
+def _replay_create_time_entry(ident, api, op, body):
+    if op.get("createAmbiguous"):
+        matched = _reconcile_created_time_entry(ident, api, body)
+        if matched is not None:
+            op.pop("createAmbiguous", None)
+            return matched
+        op.pop("createAmbiguous", None)
+    try:
+        return api.call("POST", "/workspaces/%s/time-entries" % ident.workspace_id, body=body)
+    except ApiError as err:
+        if getattr(err, "ambiguous", False):
+            op["createAmbiguous"] = True
+        raise
+
+
+def _build_split_successor_body(entry, split_at):
+    body = {
+        "start": str(split_at),
+        "description": str(entry.get("description") or "").strip(),
+        "billable": bool(entry.get("billable")),
+    }
+    project_obj = entry.get("project") if isinstance(entry.get("project"), dict) else {}
+    project_id = str(entry.get("projectId") or project_obj.get("id") or "")
+    if project_id:
+        body["projectId"] = project_id
+        task_obj = entry.get("task") if isinstance(entry.get("task"), dict) else {}
+        task_id = str(entry.get("taskId") or task_obj.get("id") or "")
+        if task_id:
+            body["taskId"] = task_id
+    tag_ids = [str(t) for t in (entry.get("tagIds") or []) if t]
+    if not tag_ids and isinstance(entry.get("tags"), list):
+        tag_ids = [str(t.get("id") or "") for t in entry["tags"] if isinstance(t, dict) and t.get("id")]
+    if tag_ids:
+        body["tagIds"] = tag_ids
+    if entry.get("type"):
+        body["type"] = entry["type"]
+    if isinstance(entry.get("customFieldValues"), list):
+        body["customFieldValues"] = list(entry["customFieldValues"])
+    return body
+
+
 def _replay_single_op(ident, api, op):
     kind = str(op.get("kind") or "")
     if kind == "stop":
         existing = _require_matching_running_entry(ident, api, op, "stop timer")
         end_dt = parse_stamp(op.get("end")) or now_utc()
-        stop_running(ident, api, end_dt=end_dt, entry=existing)
+        stopped = stop_running(ident, api, end_dt=end_dt, entry=existing, require_running=True, clamp_end=True)
+        if stopped is None:
+            raise ApiError(
+                "Queued stop timer paused: timer %s disappeared on Clockify before it could be stopped"
+                % _entry_label(str(existing.get("id") or ""), existing.get("description")),
+                409,
+            )
         return
     if kind == "discard":
         existing = _require_matching_running_entry(ident, api, op, "discard timer")
@@ -2000,11 +2118,11 @@ def _replay_single_op(ident, api, op):
             )
             if matched is not None:
                 stop_dt = parse_stamp(body.get("start")) or now_utc()
-                stop_running(ident, api, end_dt=stop_dt, entry=matched)
+                stop_running(ident, api, end_dt=stop_dt, entry=matched, require_running=False, clamp_end=True)
             op["stopBeforeStart"] = False
             op.pop("stopTargetEntryId", None)
             op.pop("stopTargetDescription", None)
-        api.call("POST", "/workspaces/%s/time-entries" % ident.workspace_id, body=body)
+        _replay_create_time_entry(ident, api, op, body)
         return
     if kind == "update-running":
         existing = _require_matching_running_entry(ident, api, op, "update running timer")
@@ -2016,19 +2134,14 @@ def _replay_single_op(ident, api, op):
         existing = _require_matching_running_entry(ident, api, op, "split timer")
         split_at = str(op.get("splitAt") or utc_stamp(now_utc()))
         split_dt = parse_stamp(split_at) or now_utc()
-        stop_running(ident, api, end_dt=split_dt, entry=existing)
-        new_body = {
-            "start": split_at,
-            "description": str(existing.get("description") or "").strip(),
-            "billable": bool(existing.get("billable")),
-        }
-        if existing.get("projectId"):
-            new_body["projectId"] = existing["projectId"]
-            if existing.get("taskId"):
-                new_body["taskId"] = existing["taskId"]
-        tag_ids = [str(t) for t in (existing.get("tagIds") or []) if t]
-        if tag_ids:
-            new_body["tagIds"] = tag_ids
+        stopped = stop_running(ident, api, end_dt=split_dt, entry=existing, require_running=True, clamp_end=False)
+        if not isinstance(stopped, dict) or not str(stopped.get("id") or "").strip():
+            raise ApiError(
+                "Queued split timer paused: timer %s was not found or could not be stopped on Clockify"
+                % _entry_label(str(existing.get("id") or ""), existing.get("description")),
+                409,
+            )
+        new_body = _build_split_successor_body(stopped, split_at)
         # Stop succeeded on server; convert op to start so a 429 on POST won't lose the continuation timer.
         op["kind"] = "start"
         op["stopBeforeStart"] = False
@@ -2036,10 +2149,10 @@ def _replay_single_op(ident, api, op):
         op.pop("splitAt", None)
         op.pop("targetEntryId", None)
         op.pop("targetDescription", None)
-        api.call("POST", "/workspaces/%s/time-entries" % ident.workspace_id, body=new_body)
+        _replay_create_time_entry(ident, api, op, new_body)
         return
     if kind == "add-manual":
-        api.call("POST", "/workspaces/%s/time-entries" % ident.workspace_id, body=dict(op.get("body") or {}))
+        _replay_create_time_entry(ident, api, op, dict(op.get("body") or {}))
         return
     if kind == "update-entry":
         eid = str(op.get("entryId") or "")
@@ -2235,10 +2348,16 @@ def _build_stop_put_body(entry, end_dt=None, clamp_end=True):
     orig_start_str = (entry.get("timeInterval") or {}).get("start") or entry.get("start")
     orig_start = parse_stamp(orig_start_str)
     effective_end = end_dt or now_utc()
-    if clamp_end and orig_start is not None and (
+    if orig_start is not None and (
         effective_end <= orig_start or utc_stamp(effective_end) <= utc_stamp(orig_start)
     ):
-        effective_end = orig_start + timedelta(seconds=1)
+        if clamp_end:
+            effective_end = orig_start + timedelta(seconds=1)
+        else:
+            raise ApiError(
+                "Stop time must be after timer start time (start time was concurrently updated on Clockify)",
+                409,
+            )
     body = {
         "start": str(orig_start_str or (utc_stamp(orig_start) if orig_start is not None else "")),
         "end": utc_stamp(effective_end),
@@ -2256,10 +2375,16 @@ def _build_stop_put_body(entry, end_dt=None, clamp_end=True):
         task_id = str(entry.get("taskId") or task_obj.get("id") or "")
         if task_id:
             body["taskId"] = task_id
+    if entry.get("type"):
+        body["type"] = entry["type"]
+    if isinstance(entry.get("customFieldValues"), list):
+        body["customFieldValues"] = list(entry["customFieldValues"])
     return body
 
 
-def stop_running(ident, api, end_dt=None, entry=None):
+def stop_running(ident, api, end_dt=None, entry=None, require_running=False, clamp_end=None):
+    if clamp_end is None:
+        clamp_end = end_dt is None
     if entry is None:
         running_entries = time_entries(ident, api, {"in-progress": "true"})
         if not running_entries:
@@ -2269,12 +2394,30 @@ def stop_running(ident, api, end_dt=None, entry=None):
     if not entry_id:
         return None
     try:
+        fresh = api.call("GET", "/workspaces/%s/time-entries/%s" % (ident.workspace_id, entry_id))
+    except ApiError as error:
+        if error.code == 404:
+            return None
+        raise
+    if not isinstance(fresh, dict) or not str(fresh.get("id") or "").strip():
+        return None
+    if str(fresh.get("id") or "").strip() != entry_id:
+        _raise_running_mismatch("stop timer", entry_id, fresh)
+    if bool((fresh.get("timeInterval") or {}).get("end")):
+        if require_running:
+            raise ApiError(
+                "Cannot stop timer: entry %s was already stopped on Clockify"
+                % _entry_label(entry_id, fresh.get("description")),
+                409,
+            )
+        return None
+    try:
         res = api.call(
             "PUT",
             "/workspaces/%s/time-entries/%s" % (ident.workspace_id, entry_id),
-            body=_build_stop_put_body(entry, end_dt=end_dt, clamp_end=True),
+            body=_build_stop_put_body(fresh, end_dt=end_dt, clamp_end=clamp_end),
         )
-        return res if isinstance(res, dict) else {}
+        return res if isinstance(res, dict) and str(res.get("id") or "").strip() else None
     except ApiError as error:
         if error.code == 404:
             return None
@@ -2754,7 +2897,22 @@ def cmd_stop(args):
         if at_val or mins_ago > 0:
             orig_start = parse_stamp((fetched_running.get("timeInterval") or {}).get("start"))
             end_dt = _compute_stop_dt(orig_start)
-        stopped_raw = stop_running(ident, api, end_dt=end_dt, entry=fetched_running)
+        stopped_raw = stop_running(
+            ident,
+            api,
+            end_dt=end_dt,
+            entry=fetched_running,
+            require_running=True,
+            clamp_end=(not (at_val or mins_ago > 0)),
+        )
+        if stopped_raw is None:
+            missing_id = expected_id or str((fetched_running or {}).get("id") or "")
+            if missing_id:
+                raise ApiError(
+                    "Cannot stop timer: expected entry %s disappeared on Clockify before it could be stopped"
+                    % missing_id,
+                    409,
+                )
     except ApiError as err:
         if err.code != 429:
             raise
@@ -2931,20 +3089,15 @@ def cmd_split_running(args):
             _raise_running_mismatch("split timer", expected_id, existing)
         orig_start = parse_stamp((existing.get("timeInterval") or {}).get("start"))
         split_dt = _compute_split_dt(orig_start)
-        stopped_raw = stop_running(ident, api, end_dt=split_dt, entry=existing)
+        stopped_raw = stop_running(ident, api, end_dt=split_dt, entry=existing, require_running=True, clamp_end=False)
+        if not isinstance(stopped_raw, dict) or not str(stopped_raw.get("id") or "").strip():
+            raise ApiError(
+                "Cannot split timer: original entry %s disappeared on Clockify before it could be stopped"
+                % _entry_label(str(existing.get("id") or ""), existing.get("description")),
+                409,
+            )
         stopped_on_server = True
-        new_body = {
-            "start": utc_stamp(split_dt),
-            "description": str(existing.get("description") or "").strip(),
-            "billable": bool(existing.get("billable")),
-        }
-        if existing.get("projectId"):
-            new_body["projectId"] = existing["projectId"]
-            if existing.get("taskId"):
-                new_body["taskId"] = existing["taskId"]
-        tag_ids = [str(t) for t in (existing.get("tagIds") or []) if t]
-        if tag_ids:
-            new_body["tagIds"] = tag_ids
+        new_body = _build_split_successor_body(stopped_raw, utc_stamp(split_dt))
         created_raw = api.call("POST", "/workspaces/%s/time-entries" % ident.workspace_id, body=new_body)
     except ApiError as err:
         if err.code != 429:
