@@ -987,7 +987,8 @@ Panel {
                 textFormat: Text.PlainText
                 text: clockify.pendingConflict !== ""
                   ? ("󰀦  " + clockify.pendingConflict)
-                  : ("󰅠  " + clockify.pendingCount + (clockify.pendingCount === 1 ? " change saved locally" : " changes saved locally") + " — will auto-sync when quota resets")
+                  : ("󰅠  " + clockify.pendingCount + (clockify.pendingCount === 1 ? " change saved locally" : " changes saved locally")
+                     + (clockify.pendingClearBlocked ? " — held because Clear failed; nothing is sent until you press Sync Now or Clear succeeds" : " — will auto-sync when quota resets"))
                 color: root.foreground
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption

@@ -4,6 +4,7 @@
 import base64
 import csv
 import http.client
+import io
 import json
 import os
 import re
@@ -3074,7 +3075,10 @@ class V135RaceTests(unittest.TestCase):
         cfg_file = xdg / "omarchy" / "clockify.json"
         cfg_file.parent.mkdir(parents=True)
         cfg_file.write_text(json.dumps({"apiKey": "k1", "workspaceId": "w1"}), encoding="utf-8")
-        self._env = mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg), "CLOCKIFY_API_KEY": ""}, clear=False)
+        (xdg / "run").mkdir()
+        self._env = mock.patch.dict(
+            os.environ, {"XDG_CONFIG_HOME": str(xdg), "XDG_RUNTIME_DIR": str(xdg / "run"), "CLOCKIFY_API_KEY": ""}, clear=False
+        )
         self._env.start()
         self.ident = clockify.Identity("u1", "w1", "Tester")
         self.fp = clockify._credential_fingerprint("k1", "api-key")
@@ -4352,7 +4356,8 @@ class V139SnapshotTests(unittest.TestCase):
             calls.append(1)
             if len(calls) == 1:  # the conflict changes right after the panel's read
                 api.entries["srv-2"] = dict(api.entries["srv-1"], id="srv-2")
-                self._flush(api)
+                with mock.patch.object(clockify, "_read_pending_bytes", real):  # the other process's own reads
+                    self._flush(api)
             return raw
 
         with mock.patch.object(clockify, "_read_pending_bytes", side_effect=_read):
@@ -4375,6 +4380,270 @@ class V139SnapshotTests(unittest.TestCase):
         # Another identity's queue is not displayed for this scope, so no token is issued for it.
         ops, token = clockify.pending_snapshot("w1", "someone-else", self.fp)
         self.assertEqual((ops, token), ([], ""))
+
+
+class V1310QueueStoreTests(unittest.TestCase):
+    """v1.3.10: failures to remove or rewrite pending.json are surfaced, never reported as success."""
+
+    setUp = V135RaceTests.setUp
+    tearDown = V135RaceTests.tearDown
+    _seed_cache = V135RaceTests._seed_cache
+    _pending = V135RaceTests._pending
+    _flush = V135RaceTests._flush
+    BODY = V137RaceTests.BODY
+
+    def _enqueue(self, op_id="m1"):
+        clockify.enqueue_pending_op(clockify.load_config(), self.ident, self.fp, {
+            "opId": op_id, "kind": "add-manual", "localId": "local:" + op_id, "body": dict(self.BODY, description=op_id),
+            "queuedAt": "2026-12-04T09:00:00Z"})
+
+    def _clear(self, token):
+        with mock.patch.object(clockify, "resolve_auth", return_value=("k1", None, "api-key")):
+            return clockify.cmd_clear_pending(clockify.build_parser().parse_args(["clear-pending", "--queue-token", token]))
+
+    @staticmethod
+    def _deny_unlink_of(target):
+        real_unlink = Path.unlink
+
+        def _unlink(self_path, *a, **kw):
+            if Path(self_path) == target:
+                raise PermissionError(13, "Permission denied", str(self_path))
+            return real_unlink(self_path, *a, **kw)
+
+        return mock.patch.object(Path, "unlink", autospec=True, side_effect=_unlink)
+
+    def test_clear_failure_is_reported_and_the_queue_stays_displayed(self):
+        self._seed_cache()
+        self._enqueue()
+        token = clockify.pending_queue_token()
+        with self._deny_unlink_of(clockify.pending_path()):
+            payload = self._clear(token)
+        self.assertIs(payload["ok"], False)
+        self.assertTrue(payload["clearFailed"])
+        self.assertIn("Could not clear queued changes", payload["error"])
+        self.assertIn("Permission denied", payload["error"])
+        self.assertNotIn("note", payload)
+        self.assertEqual([o["opId"] for o in self._pending()], ["m1"])  # still queued
+        self.assertEqual(payload["pendingCount"], 1)  # and still displayed, with a fresh token
+        self.assertEqual(payload["pendingQueueToken"], clockify.pending_queue_token())
+        # The same through the CLI entry point: ok:false JSON, not an exception or a success note.
+        out = io.StringIO()
+        with self._deny_unlink_of(clockify.pending_path()), mock.patch.object(sys, "stdout", out), \
+             mock.patch.object(clockify, "resolve_auth", return_value=("k1", None, "api-key")):
+            clockify.main(["clear-pending", "--queue-token", token])
+        res = json.loads(out.getvalue())
+        self.assertIs(res["ok"], False)
+        self.assertEqual(res["pendingCount"], 1)
+
+    def test_successful_clear_removes_the_queue_and_acknowledges(self):
+        self._seed_cache()
+        self._enqueue()
+        payload = self._clear(clockify.pending_queue_token())
+        self.assertIsNot(payload.get("ok"), False)
+        self.assertEqual(payload["note"], "Cleared local pending queue")
+        self.assertFalse(clockify.pending_path().exists())
+        self.assertEqual(self._pending(), [])
+        self.assertEqual(payload["pendingCount"], 0)
+        self.assertEqual(payload["pendingQueueToken"], "")
+
+    def test_queue_write_failures_are_raised_not_swallowed(self):
+        real_write = clockify._write_private_json
+
+        def _fail_pending(path, data, indent=2, durable=False):
+            if path == clockify.pending_path():
+                raise OSError(28, "No space left on device")
+            return real_write(path, data, indent=indent, durable=durable)
+
+        # Enqueue: the change is reported as NOT saved instead of silently lost.
+        with mock.patch.object(clockify, "_write_private_json", side_effect=_fail_pending):
+            with self.assertRaises(clockify.PendingStoreError) as ctx:
+                self._enqueue("lost")
+        self.assertIn("NOT saved", str(ctx.exception))
+        self.assertEqual(self._pending(), [])
+        # Flush: the op reached Clockify, but removing it from the queue failed -> surfaced, and the
+        # create stays checkpointed, so the next sync lists it instead of POSTing a duplicate.
+        self._enqueue("m1")
+        api = FakeClockify()
+        real_commit = clockify._commit_pending_update
+
+        def _commit(*a, **kw):
+            if kw.get("completed_op_id"):
+                raise clockify.PendingStoreError("Could not save the local queue file (disk full)", 0)
+            return real_commit(*a, **kw)
+
+        with mock.patch.object(clockify, "_commit_pending_update", side_effect=_commit):
+            with self.assertRaises(clockify.PendingStoreError) as ctx:
+                self._flush(api)
+        self.assertIn("reached Clockify but is still in the local queue", str(ctx.exception))
+        self.assertEqual(len(api.writes("POST")), 1)
+        self.assertTrue(self._pending()[0]["createAmbiguous"])
+        res = self._flush(api)
+        self.assertTrue(res["conflict"])
+        self.assertEqual(len(api.writes("POST")), 1)  # no duplicate
+        self.assertEqual(len(self._pending()[0]["createCandidates"]), 1)
+
+    def test_account_change_is_not_saved_when_the_old_queue_cannot_be_removed(self):
+        self._enqueue()
+        with self._deny_unlink_of(clockify.pending_path()):
+            with self.assertRaises(clockify.PendingStoreError):
+                clockify.cmd_clear_key(clockify.build_parser().parse_args(["clear-key"]))
+        self.assertEqual(clockify.load_config().get("apiKey"), "k1")  # still connected
+        self.assertEqual(len(self._pending()), 1)
+
+    def test_panel_never_drops_the_queue_optimistically_and_pauses_auto_sync_after_failed_clear(self):
+        service = (PLUGIN_DIR / "Service.qml").read_text(encoding="utf-8")
+        panel = (PLUGIN_DIR / "Panel.qml").read_text(encoding="utf-8")
+        clear_fn = service[service.index("function clearPending()"):]
+        clear_fn = clear_fn[: clear_fn.index("\n  }\n")]
+        self.assertNotIn("pendingCount", clear_fn)  # no optimistic removal before the helper confirms
+        # Block state is derived from every helper payload (durable marker), not kept in panel memory.
+        self.assertIn("pendingClearBlocked = payload.pendingClearBlocked === true", service)
+        self.assertIn("&& !root.pendingClearBlocked", service)
+        self.assertIn('if (userRetry !== undefined) cmd.push("--user-sync")', service)
+        self.assertIn("clockify.pendingClearBlocked", panel)
+
+    # ---- Durable "Clear failed" marker honoured by every replay path ----------------------------
+
+    def _failed_clear(self):
+        self._seed_cache()
+        self._enqueue("m1")
+        token = clockify.pending_queue_token()
+        with self._deny_unlink_of(clockify.pending_path()):
+            payload = self._clear(token)
+        self.assertTrue(payload["clearFailed"])
+        self.assertTrue(payload["pendingClearBlocked"])
+        self.assertIn("will not be sent until you press Sync Now", payload["error"])
+        self.assertEqual(clockify.clear_block_op_ids(), {"m1"})
+        paths = clockify.clear_block_paths()
+        self.assertEqual(len(paths), 2)  # persistent state dir + runtime dir, both written
+        self.assertTrue(all(p.exists() for p in paths))
+        self.assertTrue(any(str(p).startswith(os.environ["XDG_RUNTIME_DIR"]) for p in paths))
+        return token
+
+    def test_failed_clear_blocks_flush_before_mutation_and_the_action_is_refused(self):
+        self._failed_clear()
+        before = self._pending()
+        api = FakeClockify()
+        with self.assertRaises(clockify.ApiError) as ctx:
+            V135RaceTests._run(self, api, ["start", "--description", "New"])
+        self.assertEqual(ctx.exception.code, 409)
+        self.assertIn(clockify.CLEAR_BLOCKED_MSG, str(ctx.exception))
+        self.assertIn("this action was not run", str(ctx.exception))
+        self.assertEqual(api.writes(), [])  # queue not replayed, start not sent
+        self.assertEqual(self._pending(), before)
+        # Background sync-pending and a status refresh do not send it either.
+        res = self._flush(api)
+        self.assertTrue(res["clearBlocked"])
+        self.assertEqual(api.writes(), [])
+        with mock.patch.object(clockify, "open_client", return_value=(api, self.ident, "api-key")):
+            payload = clockify.cmd_sync_pending(clockify.build_parser().parse_args(["sync-pending"]))
+        self.assertEqual(payload["httpStatus"], 409)
+        self.assertTrue(payload["pendingClearBlocked"])
+        self.assertEqual(api.writes(), [])
+
+    def test_explicit_sync_now_lifts_the_block_and_replays(self):
+        self._failed_clear()
+        api = FakeClockify()
+        with mock.patch.object(clockify, "open_client", return_value=(api, self.ident, "api-key")), \
+             mock.patch.object(clockify, "snapshot", return_value={"ok": True, "configured": True}):
+            payload = clockify.cmd_sync_pending(clockify.build_parser().parse_args(["sync-pending", "--user-sync"]))
+        self.assertIsNot(payload.get("ok"), False)
+        self.assertEqual([c[0] for c in api.writes()], ["POST"])
+        self.assertEqual(self._pending(), [])
+        self.assertEqual(clockify.clear_block_op_ids(), set())
+        self.assertFalse(any(p.exists() for p in clockify.clear_block_paths()))
+
+    def test_new_enqueue_after_failed_clear_stays_held_behind_the_blocked_ops(self):
+        self._failed_clear()
+        self._enqueue("m2")  # succeeds and is queued behind the blocked op
+        self.assertEqual([o["opId"] for o in self._pending()], ["m1", "m2"])
+        api = FakeClockify()
+        res = self._flush(api)
+        self.assertTrue(res["clearBlocked"], msg=res)
+        self.assertEqual(api.writes(), [])  # nothing sent: m1 would go out at the FIFO head
+        self.assertEqual([o["opId"] for o in self._pending()], ["m1", "m2"])
+        payload = clockify.apply_pending_overlay({"workspaceId": "w1", "userId": "u1"}, clockify.load_config(), self.fp)
+        self.assertTrue(payload["pendingClearBlocked"])
+        self.assertEqual(payload["pendingCount"], 2)
+        # Only the user's explicit Sync Now sends them, all of them, and lifts the hold.
+        res = clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", user_sync=True)
+        self.assertEqual(res["remaining"], 0, msg=res)
+        self.assertEqual(len(api.writes("POST")), 2)
+        self.assertEqual(clockify.clear_block_op_ids(), set())
+
+    def test_state_dir_copy_alone_still_blocks_after_reboot(self):
+        self._failed_clear()
+        runtime_copy = [p for p in clockify.clear_block_paths() if str(p).startswith(os.environ["XDG_RUNTIME_DIR"])][0]
+        runtime_copy.unlink()  # tmpfs wiped by a reboot
+        api = FakeClockify()
+        self.assertTrue(self._flush(api)["clearBlocked"])
+        self.assertEqual(api.writes(), [])
+        # And with only the runtime copy (state dir copy lost), it still blocks too.
+        state_copy = clockify.clear_block_paths()[0]
+        clockify.write_clear_block(["m1"])
+        state_copy.unlink()
+        self.assertTrue(self._flush(api)["clearBlocked"])
+        self.assertEqual(api.writes(), [])
+
+    def test_hold_stays_if_a_marker_copy_cannot_be_removed(self):
+        self._failed_clear()
+        api = FakeClockify()
+        state_copy = clockify.clear_block_paths()[0]
+        with self._deny_unlink_of(state_copy):
+            res = clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", user_sync=True)
+        self.assertTrue(res["clearBlocked"])
+        self.assertIn("Could not lift the failed-Clear hold", res["error"])
+        self.assertEqual(api.writes(), [])
+        self.assertTrue(state_copy.exists())
+        self.assertEqual(self._flush(api)["clearBlocked"], True)  # still held
+
+    def test_marker_only_one_copy_written_still_blocks_and_neither_fails_closed(self):
+        self._seed_cache()
+        self._enqueue("m1")
+        real_write = clockify._write_private_json
+        state_copy = clockify.clear_block_paths()[0]
+
+        def _no_state_copy(path, data, indent=2, durable=False):
+            if path == state_copy:
+                raise OSError(30, "Read-only file system")
+            return real_write(path, data, indent=indent, durable=durable)
+
+        with self._deny_unlink_of(clockify.pending_path()), \
+             mock.patch.object(clockify, "_write_private_json", side_effect=_no_state_copy):
+            payload = self._clear(clockify.pending_queue_token())
+        self.assertNotIn("could not be blocked", payload["error"])
+        self.assertTrue(payload["pendingClearBlocked"])
+        self.assertTrue(self._flush(FakeClockify())["clearBlocked"])
+
+    def test_successful_clear_removes_the_marker(self):
+        token = self._failed_clear()
+        self.assertEqual(self._clear(token)["note"], "Cleared local pending queue")
+        self.assertEqual(clockify.clear_block_op_ids(), set())
+        self.assertFalse(any(p.exists() for p in clockify.clear_block_paths()))
+
+    def test_marker_survives_a_fresh_process(self):
+        self._failed_clear()
+        env = dict(os.environ)
+        out = subprocess.run([sys.executable, str(PLUGIN_DIR / "clockify.py"), "status", "--from-cache"],
+                             capture_output=True, text=True, env=env, timeout=60)
+        payload = json.loads(out.stdout)
+        self.assertEqual(payload["pendingCount"], 1, msg=out.stderr)
+        self.assertTrue(payload["pendingClearBlocked"])
+        probe = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, %r); import clockify; "
+                                "print(clockify.clear_block_state(clockify.load_pending())[1])" % str(PLUGIN_DIR)],
+                               capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(probe.stdout.strip(), "True", msg=probe.stderr)
+
+    def test_clear_fails_closed_when_the_marker_cannot_be_written_either(self):
+        self._seed_cache()
+        self._enqueue("m1")
+        with self._deny_unlink_of(clockify.pending_path()), \
+             mock.patch.object(clockify, "write_clear_block", side_effect=PermissionError(13, "Permission denied")):
+            payload = self._clear(clockify.pending_queue_token())
+        self.assertIs(payload["ok"], False)
+        self.assertIn("Automatic sync could not be blocked either", payload["error"])
+        self.assertIn("may be sent on the next sync or action", payload["error"])
+        self.assertFalse(payload["pendingClearBlocked"])
 
 
 if __name__ == "__main__":

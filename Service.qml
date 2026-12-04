@@ -80,6 +80,10 @@ Item {
   property string pendingConflictToken: ""
   property string pendingQueueToken: ""
   property bool pendingActionArmed: true
+  // From the helper (durable marker listing the ops Clear failed to drop): while any of them is
+  // queued, nothing is sent until an explicit Sync Now / Retry Sync or a successful Clear. Survives
+  // a shell restart because it is re-derived from every payload.
+  property bool pendingClearBlocked: false
   onPendingConflictTokenChanged: _disarmPendingActions()
   onPendingQueueTokenChanged: _disarmPendingActions()
   onPendingCandidatesChanged: _disarmPendingActions()
@@ -209,9 +213,12 @@ Item {
   // helper re-send a create it could not confirm (if no new candidate appeared), or apply an
   // untracked pre-1.3.6 edit.
   // The conflict answer is bound to the op and conflict state shown (--expected-op/--conflict-token).
+  // Called with an argument only from the panel buttons (explicit: --user-sync lifts a failed-Clear
+  // block); the background timer passes none.
   function syncPending(userRetry) {
     if (!ready) return
     var cmd = [helperPath, "sync-pending"]
+    if (userRetry !== undefined) cmd.push("--user-sync")
     if (userRetry === true) {
       if (!pendingActionArmed || pendingConflictToken === "") return
       cmd.push("--user-retry", "--expected-op", pendingConflictOpId, "--conflict-token", pendingConflictToken)
@@ -757,6 +764,7 @@ Item {
     if (payload.pendingConflictOpId !== undefined) pendingConflictOpId = String(payload.pendingConflictOpId || "")
     if (payload.pendingConflictToken !== undefined) pendingConflictToken = String(payload.pendingConflictToken || "")
     if (payload.pendingQueueToken !== undefined) pendingQueueToken = String(payload.pendingQueueToken || "")
+    if (payload.pendingClearBlocked !== undefined) pendingClearBlocked = payload.pendingClearBlocked === true
   }
 
   function _engageRateLimitBackoff(payload, msgText) {
@@ -805,6 +813,7 @@ Item {
     pendingConflictOpId = ""
     pendingConflictToken = ""
     pendingQueueToken = ""
+    pendingClearBlocked = false
     quotaUsed = 0
     quotaRemaining = hourlyRequestLimit
     quotaResetSec = 0
@@ -832,6 +841,8 @@ Item {
     var payload = Model.parsePayload(raw)
 
     _applyQuotaAndPending(payload)
+    // Clear is acknowledged only by the helper: a failed Clear keeps the queue (as re-read by the
+    // helper) on screen, with pendingClearBlocked from the helper's durable marker.
 
     if (payload.ok === false) {
       var prevAuthSource = authSource
@@ -1021,7 +1032,7 @@ Item {
     id: pendingRetryTimer
     interval: 300000
     repeat: true
-    running: root.ready && root.isPrimaryMonitor && root.configured && root.pendingCount > 0 && root.pendingConflict === ""
+    running: root.ready && root.isPrimaryMonitor && root.configured && root.pendingCount > 0 && root.pendingConflict === "" && !root.pendingClearBlocked
     onTriggered: {
       if (!root.isRateLimited() && !root.refreshing && !root.actionBusy) {
         root.syncPending()
