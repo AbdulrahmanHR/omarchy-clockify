@@ -4949,5 +4949,440 @@ class V1312ApprovedSetTests(unittest.TestCase):
         self.assertEqual(entered, [1])
 
 
+
+class V1313TransitionTests(unittest.TestCase):
+    """v1.3.13: a workspace switch / key change / Clear Key never reports completion while a replay
+    could still send a request with the old credential or workspace."""
+
+    setUp = V135RaceTests.setUp
+    tearDown = V135RaceTests.tearDown
+    _seed_cache = V135RaceTests._seed_cache
+    _pending = V135RaceTests._pending
+
+    ENTRY = {"id": "srv-1", "description": "Old", "billable": False, "tagIds": [],
+             "timeInterval": {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T09:00:00Z"}}
+
+    def _enqueue(self, op, config=None):
+        return clockify.enqueue_pending_op(config or clockify.load_config(), self.ident, self.fp, op)
+
+    def _queue_edit_then_create(self):
+        self._seed_cache()
+        self._enqueue({"opId": "E", "kind": "update-entry", "entryId": "srv-1", "queuedAt": "2026-12-04T09:10:00Z",
+                       "changes": {"description": "Edited"}, "base": {"description": "Old"}})
+        self._enqueue({"opId": "A", "kind": "add-manual", "localId": "local:A", "queuedAt": "2026-12-04T09:20:00Z",
+                       "body": {"start": "2026-12-04T10:00:00Z", "end": "2026-12-04T10:30:00Z", "description": "A"}})
+        self.assertEqual([o["opId"] for o in self._pending()], ["E", "A"])
+
+    def _switch(self, workspace="w2"):
+        new_api = FakeClockify()
+        with mock.patch.object(clockify, "open_client", return_value=(new_api, clockify.Identity("u1", workspace, "Tester"), "api-key")), \
+             mock.patch.object(clockify, "snapshot", return_value={"ok": True, "configured": True}):
+            return clockify.cmd_switch_workspace(clockify.build_parser().parse_args(["switch-workspace", "--workspace", workspace]))
+
+    def _clear_key(self):
+        return clockify.cmd_clear_key(clockify.build_parser().parse_args(["clear-key"]))
+
+    def _transition_during_replay_preparation(self, transition):
+        """Replay blocks inside its first op's preparation GET; the transition runs meanwhile."""
+        import threading
+        self._queue_edit_then_create()
+        api = FakeClockify([self.ENTRY])
+        log = []
+        in_prep, release = threading.Event(), threading.Event()
+        real_call = api.call
+
+        def _call(method, path, body=None, params=None, no_resend=False):
+            log.append(("request", method, path, clockify.load_config().get("apiKey"), clockify.load_config().get("workspaceId")))
+            if method == "GET" and path.endswith("/time-entries/srv-1") and not in_prep.is_set():
+                in_prep.set()
+                release.wait(5)
+            return real_call(method, path, body=body, params=params, no_resend=no_resend)
+
+        api.call = _call
+        results = {}
+
+        def _replay():
+            results["replay"] = clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key")
+
+        def _transition():
+            try:
+                results["transition"] = transition()
+            finally:
+                log.append(("transition-returned",))
+
+        replay_thread = threading.Thread(target=_replay)
+        replay_thread.start()
+        self.assertTrue(in_prep.wait(5))
+        transition_thread = threading.Thread(target=_transition)
+        transition_thread.start()
+        transition_thread.join(0.4)
+        self.assertTrue(transition_thread.is_alive(), msg="transition finished while a replay op was mid-preparation")
+        self.assertNotIn(("transition-returned",), log)
+        release.set()
+        replay_thread.join(5)
+        transition_thread.join(5)
+        self.assertFalse(replay_thread.is_alive() or transition_thread.is_alive())
+        returned_at = log.index(("transition-returned",))
+        # Every request (all made with the old key/workspace) happened before the transition returned.
+        self.assertTrue(all(entry[0] == "request" for entry in log[:returned_at]), msg=log)
+        self.assertEqual(log[returned_at + 1:], [], msg=log)
+        self.assertTrue(all(entry[3] == "k1" and entry[4] == "w1" for entry in log[:returned_at]), msg=log)
+        self.assertEqual(results["replay"]["remaining"], 0, msg=results)
+        self.assertEqual([c[0] for c in api.writes()], ["PUT", "POST"])
+        return results
+
+    def test_switch_during_replay_preparation_waits_and_no_old_workspace_request_follows(self):
+        results = self._transition_during_replay_preparation(self._switch)
+        self.assertEqual(results["transition"]["note"], "Workspace switched")
+        self.assertEqual(clockify.load_config()["workspaceId"], "w2")
+        self.assertFalse(clockify.pending_path().exists())
+
+    def test_clear_key_during_replay_waits_and_no_old_key_request_follows(self):
+        results = self._transition_during_replay_preparation(self._clear_key)
+        self.assertEqual(results["transition"]["note"], "Disconnected")
+        self.assertNotIn("apiKey", clockify.load_config())
+        self.assertFalse(clockify.pending_path().exists())
+
+    def test_replay_captured_before_a_completed_transition_sends_nothing(self):
+        self._seed_cache()
+        stale_config = clockify.load_config()  # captured by a replay process before it took the lock
+        self._switch("w1")  # same workspace re-selected: new generation, old queue dropped
+        self._enqueue({"opId": "A", "kind": "add-manual", "localId": "local:A", "queuedAt": "2026-12-04T09:20:00Z",
+                       "body": {"start": "2026-12-04T10:00:00Z", "end": "2026-12-04T10:30:00Z", "description": "A"}})
+        api = FakeClockify()
+        with self.assertRaises(clockify.ApiError) as ctx:
+            clockify.flush_pending(stale_config, api, self.ident, "api-key")
+        self.assertEqual(str(ctx.exception), clockify.ACCOUNT_CHANGED_REPLAY_MSG)
+        self.assertEqual(api.calls, [])
+        self.assertEqual([o["opId"] for o in self._pending()], ["A"])  # left queued for the new generation
+        # The same stale capture via a flush-before-mutation is refused too (the mutation is not run).
+        with self.assertRaises(clockify.ApiError):
+            clockify._flush_before_mutation(stale_config, api, self.ident, "api-key", self.fp)
+        self.assertEqual(api.calls, [])
+
+    def test_generation_change_between_ops_stops_before_the_next_request(self):
+        self._queue_edit_then_create()
+        api = FakeClockify([self.ENTRY])
+        real_commit = clockify._commit_pending_update
+
+        def _commit_then_bump(*a, **kw):
+            # The generation moves on right after op E is committed (a writer that bypassed the
+            # lock): the per-op re-check must stop before op A's request.
+            out = real_commit(*a, **kw)
+            cfg = clockify.load_config()
+            cfg["authEpoch"] = "bumped"
+            clockify.save_config(cfg)
+            return out
+
+        with mock.patch.object(clockify, "_commit_pending_update", side_effect=_commit_then_bump):
+            res = clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key")
+        self.assertTrue(res.get("accountChanged"), msg=res)
+        self.assertEqual((res["synced"], res["remaining"]), (1, 1))
+        self.assertEqual(res["error"], clockify.ACCOUNT_CHANGED_REPLAY_MSG)
+        self.assertEqual([c[0] for c in api.writes()], ["PUT"])  # op A's POST never sent
+        self.assertEqual([o["opId"] for o in self._pending()], ["A"])
+
+    def _hold_sync_lock(self):
+        import threading
+        held, done = threading.Event(), threading.Event()
+
+        def _holder():
+            with clockify._sync_lock():
+                held.set()
+                done.wait(5)
+
+        thread = threading.Thread(target=_holder)
+        thread.start()
+        self.assertTrue(held.wait(5))
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(done.set)
+        return done
+
+    def _state_bytes(self):
+        return (clockify.config_path().read_bytes(), clockify._read_pending_bytes())
+
+    def test_transition_that_times_out_waiting_fails_and_changes_nothing(self):
+        self._queue_edit_then_create()
+        before = self._state_bytes()
+        self._hold_sync_lock()  # a replay is still sending
+        identity = mock.patch.object(clockify, "identity", return_value=clockify.Identity("u2", "w9", "Other"))
+        api_cls = mock.patch.object(clockify, "Api", return_value=FakeClockify())
+        with mock.patch.object(clockify, "TRANSITION_LOCK_TIMEOUT", 0.2), identity, api_cls, \
+             mock.patch.object(clockify, "_discover_desktop_access_token", return_value="tok"), \
+             mock.patch.object(clockify, "snapshot", side_effect=AssertionError("must not proceed")), \
+             mock.patch.object(clockify, "open_client", side_effect=AssertionError("must not proceed")):
+            for argv in (["clear-key"], ["switch-workspace", "--workspace", "w2"], ["connect-desktop"]):
+                with self.assertRaises(clockify.SyncBusyError, msg=argv):
+                    clockify.build_parser().parse_args(argv).handler(clockify.build_parser().parse_args(argv))
+                self.assertEqual(self._state_bytes(), before, msg=argv)
+            with mock.patch.object(sys, "stdin", io.StringIO("k2\n")), self.assertRaises(clockify.SyncBusyError):
+                clockify.cmd_set_key(clockify.build_parser().parse_args(["set-key"]))
+            self.assertEqual(self._state_bytes(), before)
+            # Reported visibly through the helper's normal error payload; still connected.
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                clockify.main(["clear-key"])
+            payload = json.loads(out.getvalue())
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"], clockify.SYNC_BUSY_MSG)
+        self.assertEqual(payload["httpStatus"], 409)
+        self.assertTrue(payload["configured"])
+        self.assertEqual(payload["pendingCount"], 2)
+        self.assertEqual(self._state_bytes(), before)
+
+    def test_every_transition_takes_the_sync_lock_with_a_timeout(self):
+        seen = []
+        real = clockify._sync_lock
+
+        @contextlib.contextmanager
+        def _spy(timeout=None):
+            seen.append(timeout)
+            with real(timeout=timeout):
+                yield
+
+        with mock.patch.object(clockify, "_sync_lock", _spy), \
+             mock.patch.object(clockify, "identity", return_value=clockify.Identity("u1", "w1", "Tester")), \
+             mock.patch.object(clockify, "Api", return_value=FakeClockify()), \
+             mock.patch.object(clockify, "_discover_desktop_access_token", return_value="tok"), \
+             mock.patch.object(clockify, "snapshot", return_value={"ok": True, "configured": True}):
+            self._switch("w2")
+            with mock.patch.object(sys, "stdin", io.StringIO("k1\n")):
+                clockify.cmd_set_key(clockify.build_parser().parse_args(["set-key"]))
+            clockify.cmd_connect_desktop(clockify.build_parser().parse_args(["connect-desktop"]))
+            self._clear_key()
+        self.assertEqual(seen, [clockify.TRANSITION_LOCK_TIMEOUT] * 4)
+
+
+
+class ScopedFakeClockify(FakeClockify):
+    """FakeClockify that, like Api.call, re-checks the bound account scope before every request."""
+
+    def call(self, method, path, body=None, params=None, no_resend=False):
+        clockify._check_request_scope()
+        return super().call(method, path, body=body, params=params, no_resend=no_resend)
+
+
+class V1313UserWriteTests(unittest.TestCase):
+    """v1.3.13: user-started writes run under the sync lock too, bound to the account generation and
+    workspace they read; a transition never completes while one could still send."""
+
+    setUp = V135RaceTests.setUp
+    tearDown = V135RaceTests.tearDown
+    _seed_cache = V135RaceTests._seed_cache
+    _view = V135RaceTests._view
+    _pending = V135RaceTests._pending
+    _switch = V1313TransitionTests._switch
+    _clear_key = V1313TransitionTests._clear_key
+    _hold_sync_lock = V1313TransitionTests._hold_sync_lock
+
+    RUN = {"id": "srv-A", "description": "Mine", "projectId": "p1", "billable": False, "tagIds": [],
+           "timeInterval": {"start": "2026-12-04T10:00:00Z"}}
+    ENTRY = {"id": "e1", "description": "Old", "projectId": "p1", "billable": False, "tagIds": [],
+             "timeInterval": {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T09:00:00Z"}}
+
+    def _client_from_config(self, api):
+        """open_client stand-in that, like the real one, uses whatever config the command read."""
+
+        def _open(config, force_identity=False):
+            if not config.get("apiKey"):
+                return None, None, ""
+            return api, clockify.Identity("u1", str(config.get("workspaceId") or ""), "Tester"), "api-key"
+
+        return mock.patch.object(clockify, "open_client", side_effect=_open)
+
+    def _cmd(self, api, argv):
+        with self._client_from_config(api), \
+             mock.patch.object(clockify, "fast_mutation_snapshot", return_value={"ok": True, "configured": True}):
+            return clockify.build_parser().parse_args(argv).handler(clockify.build_parser().parse_args(argv))
+
+    def _edit_argv(self, description="Renamed"):
+        view = self._view(self.ENTRY)
+        return ["update-entry", "--id", "e1", "--description", description, "--project", "p1", "--task", "",
+                "--tags", "", "--no-billable", "--date", view["dateIso"], "--start", view["startLocal"], "--end", view["endLocal"]]
+
+    def _transition_during_write(self, api, argv, block_path, transition):
+        import threading
+        log = []
+        in_prep, release = threading.Event(), threading.Event()
+        real_call = api.call
+
+        def _call(method, path, body=None, params=None, no_resend=False):
+            cfg = clockify.load_config()
+            log.append(("request", method, path, cfg.get("apiKey"), cfg.get("workspaceId")))
+            if method == "GET" and path.endswith(block_path) and not in_prep.is_set():
+                in_prep.set()
+                release.wait(5)
+            return real_call(method, path, body=body, params=params, no_resend=no_resend)
+
+        api.call = _call
+        results = {}
+        with self._client_from_config(api), \
+             mock.patch.object(clockify, "fast_mutation_snapshot", return_value={"ok": True, "configured": True}), \
+             mock.patch.object(clockify, "snapshot", return_value={"ok": True, "configured": True}):
+
+            def _write():
+                results["write"] = clockify.build_parser().parse_args(argv).handler(clockify.build_parser().parse_args(argv))
+
+            def _transition():
+                try:
+                    results["transition"] = transition()
+                finally:
+                    log.append(("transition-returned",))
+
+            writer = threading.Thread(target=_write)
+            writer.start()
+            self.assertTrue(in_prep.wait(5))
+            other = threading.Thread(target=_transition)
+            other.start()
+            other.join(0.4)
+            self.assertTrue(other.is_alive(), msg="transition finished while a user write was mid-sequence")
+            release.set()
+            writer.join(5)
+            other.join(5)
+            self.assertFalse(writer.is_alive() or other.is_alive())
+        returned_at = log.index(("transition-returned",))
+        self.assertEqual(log[returned_at + 1:], [], msg=log)
+        self.assertTrue(all(e[0] == "request" and e[3] == "k1" and e[4] == "w1" for e in log[:returned_at]), msg=log)
+        return results
+
+    def test_direct_stop_racing_a_switch_sends_nothing_after_the_switch_returns(self):
+        self._seed_cache(running=self._view(self.RUN))
+        api = ScopedFakeClockify([self.RUN])
+        res = self._transition_during_write(api, ["stop", "--expected-id", "srv-A"], "/user/u1/time-entries", self._switch)
+        self.assertTrue(res["write"]["ok"])
+        self.assertEqual([(c[0], c[1]) for c in api.writes()], [("PUT", "/workspaces/w1/time-entries/srv-A")])
+        self.assertEqual(res["transition"]["note"], "Workspace switched")
+        self.assertEqual(clockify.load_config()["workspaceId"], "w2")
+
+    def test_direct_edit_racing_clear_key_sends_nothing_after_it_returns(self):
+        self._seed_cache(recent=[self._view(self.ENTRY)])
+        api = ScopedFakeClockify([self.ENTRY])
+        res = self._transition_during_write(api, self._edit_argv(), "/time-entries/e1", self._clear_key)
+        self.assertEqual([(c[0], c[1]) for c in api.writes()], [("PUT", "/workspaces/w1/time-entries/e1")])
+        self.assertEqual(res["transition"]["note"], "Disconnected")
+        self.assertNotIn("apiKey", clockify.load_config())
+
+    def test_write_started_after_a_transition_uses_the_new_scope_only(self):
+        self._seed_cache(recent=[self._view(self.ENTRY)])
+        self._clear_key()
+        api = ScopedFakeClockify([self.ENTRY])
+        res = self._cmd(api, self._edit_argv())
+        self.assertFalse(res.get("configured"))
+        self.assertEqual(api.calls, [])
+
+    def test_generation_change_inside_a_write_sequence_refuses_the_next_request(self):
+        self._seed_cache(running=self._view(self.RUN))
+        api = ScopedFakeClockify([self.RUN])
+        orig_te = clockify.time_entries
+
+        def _te_then_bump(ident, a, params, hydrated=True):
+            res = orig_te(ident, a, params, hydrated)
+            cfg = clockify.load_config()  # a writer that bypassed the lock replaces the generation
+            cfg["authEpoch"] = "bumped"
+            clockify.save_config(cfg)
+            return res
+
+        with mock.patch.object(clockify, "time_entries", side_effect=_te_then_bump):
+            with self.assertRaises(clockify.ApiError) as ctx:
+                self._cmd(api, ["stop", "--expected-id", "srv-A"])
+        self.assertEqual(str(ctx.exception), clockify.ACCOUNT_CHANGED_WRITE_MSG)
+        self.assertEqual(api.writes(), [])
+        self.assertEqual(self._pending(), [])  # reported, not queued
+
+    def test_real_api_call_checks_the_bound_scope_before_any_transport(self):
+        api = clockify.Api("k1", "X-Api-Key", "", auth_source="api-key", config={}, addresses=[], ssl_context=object())
+        stale = dict(clockify.load_config(), authEpoch="old")
+        with clockify._requests_bound_to(stale):
+            for method in ("PUT", "GET"):
+                with self.assertRaises(clockify.ApiError) as ctx:
+                    api.call(method, "/workspaces/w1/time-entries/x", body={})
+                self.assertEqual(str(ctx.exception), clockify.ACCOUNT_CHANGED_WRITE_MSG)
+        with clockify._requests_bound_to(clockify.load_config()):
+            with self.assertRaises(clockify.ApiError) as ctx:
+                api.call("PUT", "/workspaces/w1/time-entries/x", body={})
+            self.assertNotEqual(str(ctx.exception), clockify.ACCOUNT_CHANGED_WRITE_MSG)  # passed the check
+
+    def test_every_user_write_command_is_locked_and_bound(self):
+        writers = ["start", "stop", "discard", "split-running", "update-running", "add-manual", "continue-entry",
+                   "duplicate-entry", "update-entry", "delete-entry", "create-project", "archive-project",
+                   "delete-project", "create-task", "update-task-status", "delete-task", "create-tag", "delete-tag",
+                   "create-client", "delete-client"]
+        parser = clockify.build_parser()
+        sub = next(a for a in parser._actions if a.__class__.__name__ == "_SubParsersAction")
+        for name in writers:
+            handler = sub.choices[name].get_default("handler")
+            self.assertTrue(hasattr(handler, "__wrapped__"), msg=name)  # wrapped by _user_write
+        for name in ("status", "export-csv", "set-config", "sync-pending", "clear-pending"):
+            self.assertFalse(hasattr(sub.choices[name].get_default("handler"), "__wrapped__"), msg=name)
+
+    def test_write_that_times_out_waiting_reports_and_sends_nothing(self):
+        self._seed_cache(running=self._view(self.RUN))
+        api = ScopedFakeClockify([self.RUN])
+        before = (clockify.config_path().read_bytes(), clockify._read_pending_bytes())
+        self._hold_sync_lock()
+        with mock.patch.object(clockify, "MUTATION_LOCK_TIMEOUT", 0.2), \
+             mock.patch.object(clockify, "open_client", side_effect=AssertionError("must not read the credential")):
+            with self.assertRaises(clockify.SyncBusyError):
+                clockify.cmd_stop(clockify.build_parser().parse_args(["stop", "--expected-id", "srv-A"]))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                clockify.main(["update-entry", "--id", "e1", "--description", "x"])
+            payload = json.loads(out.getvalue())
+        self.assertEqual(api.calls, [])
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"], clockify.SYNC_BUSY_MSG)
+        self.assertEqual(payload["httpStatus"], 409)
+        self.assertTrue(payload["configured"])
+        self.assertEqual((clockify.config_path().read_bytes(), clockify._read_pending_bytes()), before)
+
+    def _in_thread(self, fn):
+        import threading
+        box = {}
+
+        def _run():
+            try:
+                box["result"] = fn()
+            except BaseException as error:  # surfaced below
+                box["error"] = error
+
+        thread = threading.Thread(target=_run)
+        thread.start()
+        thread.join(10)
+        self.assertFalse(thread.is_alive(), msg="deadlock: the write did not finish")
+        if "error" in box:
+            raise box["error"]
+        return box.get("result")
+
+    def test_write_with_a_queued_flush_and_checkpoints_does_not_deadlock(self):
+        self._seed_cache(running=self._view(self.RUN))
+        clockify.enqueue_pending_op(clockify.load_config(), clockify.Identity("u1", "w1", "Tester"), self.fp, {
+            "opId": "A", "kind": "add-manual", "localId": "local:A", "queuedAt": "2026-12-04T09:00:00Z",
+            "body": {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T08:30:00Z", "description": "A"}})
+        api = ScopedFakeClockify([self.RUN])
+        # stop: flush-before-mutation (re-enters the lock, replays A with its create checkpoint) then the stop.
+        res = self._in_thread(lambda: self._cmd(api, ["stop", "--expected-id", "srv-A"]))
+        self.assertTrue(res["ok"])
+        self.assertEqual([c[0] for c in api.writes()], ["POST", "PUT"])
+        self.assertEqual(self._pending(), [])
+        # start: checkpointed create (sync lock + strict checkpoint write) inside the locked command.
+        api.calls.clear()
+        self._in_thread(lambda: self._cmd(api, ["start", "--description", "Next"]))
+        self.assertEqual([c[0] for c in api.writes()], ["POST"])
+        # 429 on a stop queues it (enqueue re-enters the lock) without deadlocking.
+        api.calls.clear()
+        api.hooks["PUT"] = lambda *a: (_ for _ in ()).throw(clockify.ApiError("Rate limited", 429))
+        self._in_thread(lambda: self._cmd(api, ["stop"]))
+        self.assertEqual([o["kind"] for o in self._pending()], ["stop"])
+
+    def test_stale_read_after_a_switch_is_not_written_back(self):
+        self._seed_cache()
+        stale_sig = clockify._auth_signature(clockify.load_config())
+        self._switch("w2")
+        clockify.save_cache({"configured": True, "userId": "u1", "workspaceId": "w1", "workspaceName": "Main",
+                             "recentEntries": [], "loadedStartDate": "2026-12-01"},
+                            expected_auth_sig=stale_sig, auth_fingerprint=self.fp)
+        self.assertEqual(clockify.load_cache("w1", user_id="u1", auth_fingerprint=self.fp), {})
+
+
 if __name__ == "__main__":
     unittest.main()

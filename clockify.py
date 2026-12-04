@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import csv
 import fcntl
+import functools
 import glob
 import hashlib
 import http.client
@@ -48,6 +49,21 @@ MAX_TASK_PROJECTS = 40
 CACHE_VERSION = 1
 QUOTA_WINDOW_SEC = 3600
 DEFAULT_HOURLY_LIMIT = 30
+# How long a workspace switch / key change / Clear Key waits for an in-flight replay (which holds the
+# sync lock across each request it sends) before failing visibly with nothing changed.
+TRANSITION_LOCK_TIMEOUT = 20
+# How long a user-started write (start/stop/edit/delete/...) waits for the same lock. No watchdog
+# kills helper processes (Service.qml has none), so both waits end in a visible error, not a hang.
+MUTATION_LOCK_TIMEOUT = 20
+SYNC_BUSY_MSG = (
+    "Queued changes are still being sent to Clockify — nothing was changed; try again in a moment"
+)
+ACCOUNT_CHANGED_REPLAY_MSG = (
+    "The Clockify account or workspace changed before these queued changes were sent — nothing more was sent"
+)
+ACCOUNT_CHANGED_WRITE_MSG = (
+    "The Clockify account or workspace changed before this request was sent — nothing was sent"
+)
 
 
 class ApiError(Exception):
@@ -199,10 +215,17 @@ def _state_lock():
 _SYNC_LOCK_HELD = threading.local()
 
 
+class SyncBusyError(ApiError):
+    """The sync lock could not be taken in time: a replay is still sending. Raised before anything
+    was changed, so the caller reports failure instead of proceeding."""
+
+
 @contextmanager
-def _sync_lock():
-    """Serialize FIFO pending-queue replay and every queue change (enqueue, Clear) across helper
-    processes, so a replay holds it from validation to the last op it sends. Re-entrant per thread."""
+def _sync_lock(timeout=None):
+    """Serialize FIFO pending-queue replay, every queue change (enqueue, Clear), every user-started
+    write command and every account / workspace transition across helper processes (flock on one shared file), so a replay holds it
+    from validation to the last op it sends. Re-entrant per thread. timeout=None waits; otherwise
+    SyncBusyError is raised if the lock is not free within timeout seconds (nothing runs)."""
     if getattr(_SYNC_LOCK_HELD, "depth", 0):
         _SYNC_LOCK_HELD.depth += 1
         try:
@@ -214,7 +237,18 @@ def _sync_lock():
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        if timeout is None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        else:
+            deadline = time.monotonic() + max(0.0, float(timeout))
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise SyncBusyError(SYNC_BUSY_MSG, 409) from None
+                    time.sleep(0.05)
         _SYNC_LOCK_HELD.depth = 1
         try:
             yield
@@ -225,6 +259,73 @@ def _sync_lock():
             fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
+
+
+@contextmanager
+def _account_transition_lock():
+    """Held for the whole of a workspace switch, key change or Clear Key: first the sync lock (so the
+    transition waits for an in-flight replay, which holds it across every request it sends, and no
+    replay can start mid-transition), then the state lock. If the sync lock is not free within
+    TRANSITION_LOCK_TIMEOUT, SyncBusyError is raised before anything is changed."""
+    with _sync_lock(timeout=TRANSITION_LOCK_TIMEOUT):
+        with _state_lock():
+            yield
+
+
+def _replay_scope_current(expected_auth_sig, expected_workspace_id):
+    """True while the on-disk account generation (key, desktop mode, authEpoch — which every
+    transition bumps) and configured workspace still match what a replay captured. Called under the
+    sync lock, which every transition also holds, so the answer cannot change before the send."""
+    latest = load_config()
+    if _auth_signature(latest) != expected_auth_sig:
+        return False
+    return str(latest.get("workspaceId") or "").strip() == str(expected_workspace_id or "").strip()
+
+
+_REQUEST_SCOPE = threading.local()
+
+
+@contextmanager
+def _requests_bound_to(config):
+    """While active (in this thread), every Api.call re-checks, immediately before sending, that the
+    account generation and workspace are still those of config, and refuses with
+    ACCOUNT_CHANGED_WRITE_MSG (nothing sent) otherwise. Callers hold the sync lock, which every
+    transition takes, so the check and the send cannot be interleaved by a transition. Nested use
+    keeps the outer (same-lock) scope."""
+    if getattr(_REQUEST_SCOPE, "scope", None) is not None:
+        yield
+        return
+    _REQUEST_SCOPE.scope = (
+        _auth_signature(config),
+        str(config.get("workspaceId") or "") if isinstance(config, dict) else "",
+    )
+    try:
+        yield
+    finally:
+        _REQUEST_SCOPE.scope = None
+
+
+def _check_request_scope():
+    scope = getattr(_REQUEST_SCOPE, "scope", None)
+    if scope is not None and not _replay_scope_current(*scope):
+        raise ApiError(ACCOUNT_CHANGED_WRITE_MSG, 409)
+
+
+def _user_write(handler):
+    """Wrap a user-started command that sends HTTP writes: it runs entirely under the sync lock
+    (taken with MUTATION_LOCK_TIMEOUT before the config/credential is even read, so SyncBusyError
+    means nothing was read or sent), and each request it makes is re-checked against the account
+    generation and workspace it read. A transition therefore either finishes before the command
+    reads its credential, or waits until the command's whole GET + write sequence has ended. The
+    pre-mutation flush re-enters the same lock (re-entrant per thread, one flock per process)."""
+
+    @functools.wraps(handler)
+    def wrapper(args):
+        with _sync_lock(timeout=MUTATION_LOCK_TIMEOUT):
+            with _requests_bound_to(load_config()):
+                return handler(args)
+
+    return wrapper
 
 
 def _auth_signature(config):
@@ -997,6 +1098,7 @@ class Api:
         ApiError(ambiguous=True) so the caller re-reads instead of replaying a stale body.
         no_resend=True applies the write rule to any method."""
         http_method = str(method or "").strip().upper()
+        _check_request_scope()  # bound to the account/workspace the locked caller read; refuse if replaced
         if self.auth_source == "desktop-app" and http_method not in ("GET", "HEAD", "OPTIONS"):
             raise ApiError(
                 "Clockify Desktop session is read-only. Add a personal API key in Settings to start, stop, or edit entries."
@@ -3404,9 +3506,15 @@ def flush_pending(
     (expected_op) and its conflict state still has the token the panel showed. Otherwise nothing is
     replayed or changed and the stale answer is refused (409)."""
     expected_auth_sig = _auth_signature(config)
+    expected_workspace = str(config.get("workspaceId") or "") if isinstance(config, dict) else ""
     auth_fp = _credential_fingerprint(api.credential, auth_source or api.auth_source)
     answering_requested = bool(user_retry or adopt_entry_id)
-    with _sync_lock():
+    with _sync_lock(), _requests_bound_to(config):  # every replay request re-checks the generation
+        # 0. The credential / workspace this process captured before taking the lock must still be
+        #    the configured one: a transition that completed in between (it holds this lock, so it
+        #    cannot be mid-way now) bumped the generation. Nothing is sent or changed.
+        if not _replay_scope_current(expected_auth_sig, expected_workspace):
+            raise ApiError(ACCOUNT_CHANGED_REPLAY_MSG, 409)
         ops, queue_token = pending_snapshot(ident.workspace_id, ident.user_id, auth_fp)
 
         def _held(message):
@@ -3489,6 +3597,19 @@ def flush_pending(
                     )
             elif held_op_ids(ops):
                 return dict(_held(CLEAR_BLOCKED_MSG), synced=synced, remaining=len(ops))
+            # Re-check the generation immediately before this op's requests, still under the sync
+            # lock that every transition must take: a switch / key change / Clear Key either
+            # finished before (refused here, nothing sent) or waits until this op's requests end.
+            if not _replay_scope_current(expected_auth_sig, expected_workspace):
+                return {
+                    "synced": synced,
+                    "remaining": len(ops),
+                    "rateLimited": False,
+                    "conflict": False,
+                    "accountChanged": True,
+                    "retryAfter": 0,
+                    "error": ACCOUNT_CHANGED_REPLAY_MSG,
+                }
             answering = answering_requested and synced == 0  # head op verified above
             try:
                 result = _replay_single_op(
@@ -4138,6 +4259,7 @@ def _save_start_defaults(config, args, project_id):
         update_config_guarded(_auth_signature(config), updates)
 
 
+@_user_write
 def cmd_start(args):
     config = load_config()
     api, ident, source = open_client(config)
@@ -4260,6 +4382,7 @@ def cmd_start(args):
     return payload
 
 
+@_user_write
 def cmd_stop(args):
     config = load_config()
     api, ident, source = open_client(config)
@@ -4390,6 +4513,7 @@ def cmd_stop(args):
     return payload
 
 
+@_user_write
 def cmd_discard(args):
     config = load_config()
     api, ident, source = open_client(config)
@@ -4458,6 +4582,7 @@ def cmd_discard(args):
     return payload
 
 
+@_user_write
 def cmd_split_running(args):
     config = load_config()
     api, ident, source = open_client(config)
@@ -4687,6 +4812,7 @@ def _build_entry_put_body(existing, args, keep_running=False):
     return body
 
 
+@_user_write
 def cmd_update_running(args):
     config = load_config()
     api, ident, source = open_client(config)
@@ -4791,6 +4917,7 @@ def cmd_update_running(args):
     return payload
 
 
+@_user_write
 def cmd_add_manual(args):
     config = load_config()
     api, ident, source = open_client(config)
@@ -4857,6 +4984,7 @@ def cmd_add_manual(args):
     return payload
 
 
+@_user_write
 def cmd_continue_entry(args):
     config = load_config()
     api, ident, source = open_client(config)
@@ -4988,6 +5116,7 @@ def cmd_continue_entry(args):
     return payload
 
 
+@_user_write
 def cmd_duplicate_entry(args):
     config = load_config()
     api, ident, source = open_client(config)
@@ -5086,6 +5215,7 @@ def cmd_duplicate_entry(args):
     return payload
 
 
+@_user_write
 def cmd_update_entry(args):
     config = load_config()
     api, ident, source = open_client(config)
@@ -5174,6 +5304,7 @@ def cmd_update_entry(args):
     return payload
 
 
+@_user_write
 def cmd_delete_entry(args):
     config = load_config()
     api, ident, source = open_client(config)
@@ -5232,6 +5363,7 @@ def cmd_delete_entry(args):
     return payload
 
 
+@_user_write
 def cmd_create_project(args):
     config = load_config()
     api, ident, source = open_client(config)
@@ -5260,6 +5392,7 @@ def cmd_create_project(args):
     return payload
 
 
+@_user_write
 def cmd_archive_project(args):
     config = load_config()
     api, ident, source = open_client(config)
@@ -5290,6 +5423,7 @@ def cmd_archive_project(args):
     return payload
 
 
+@_user_write
 def cmd_delete_project(args):
     config = load_config()
     api, ident, source = open_client(config)
@@ -5326,6 +5460,7 @@ def cmd_delete_project(args):
     return payload
 
 
+@_user_write
 def cmd_create_task(args):
     config = load_config()
     api, ident, source = open_client(config)
@@ -5352,6 +5487,7 @@ def cmd_create_task(args):
     return payload
 
 
+@_user_write
 def cmd_update_task_status(args):
     config = load_config()
     api, ident, source = open_client(config)
@@ -5371,6 +5507,7 @@ def cmd_update_task_status(args):
     return payload
 
 
+@_user_write
 def cmd_delete_task(args):
     config = load_config()
     api, ident, source = open_client(config)
@@ -5388,6 +5525,7 @@ def cmd_delete_task(args):
     return payload
 
 
+@_user_write
 def cmd_create_tag(args):
     config = load_config()
     api, ident, source = open_client(config)
@@ -5403,6 +5541,7 @@ def cmd_create_tag(args):
     return payload
 
 
+@_user_write
 def cmd_delete_tag(args):
     config = load_config()
     api, ident, source = open_client(config)
@@ -5420,6 +5559,7 @@ def cmd_delete_tag(args):
     return payload
 
 
+@_user_write
 def cmd_create_client(args):
     config = load_config()
     api, ident, source = open_client(config)
@@ -5435,6 +5575,7 @@ def cmd_create_client(args):
     return payload
 
 
+@_user_write
 def cmd_delete_client(args):
     config = load_config()
     api, ident, source = open_client(config)
@@ -5452,7 +5593,7 @@ def cmd_switch_workspace(args):
     ws_id = str(args.workspace or "").strip()
     if not ws_id:
         raise ApiError("Workspace id cannot be empty")
-    with _state_lock():
+    with _account_transition_lock():  # waits for (never overlaps) a replay; fails visibly on timeout
         config = load_config()
         config["workspaceId"] = ws_id
         config["defaultProjectId"] = ""
@@ -5483,7 +5624,7 @@ def cmd_set_key(args):
     initial_cfg = load_config()
     api = Api(key, "X-Api-Key", str(initial_cfg.get("apiHost") or ""), auth_source="api-key", config=initial_cfg)
     ident = identity({}, api)
-    with _state_lock():
+    with _account_transition_lock():  # waits for (never overlaps) a replay; fails visibly on timeout
         config = load_config()
         config["apiKey"] = key
         config.pop("useDesktopSession", None)
@@ -5511,7 +5652,7 @@ def cmd_connect_desktop(args):
     initial_cfg = load_config()
     api = Api(tok, "X-Auth-Token", str(initial_cfg.get("apiHost") or ""), auth_source="desktop-app", config=initial_cfg)
     ident = identity({}, api)
-    with _state_lock():
+    with _account_transition_lock():  # waits for (never overlaps) a replay; fails visibly on timeout
         config = load_config()
         config["useDesktopSession"] = True
         config.pop("apiKey", None)
@@ -5532,7 +5673,7 @@ def cmd_connect_desktop(args):
 
 
 def cmd_clear_key(args):
-    with _state_lock():
+    with _account_transition_lock():  # waits for (never overlaps) a replay; fails visibly on timeout
         config = load_config()
         config.pop("apiKey", None)
         config.pop("useDesktopSession", None)
