@@ -114,6 +114,8 @@ Panel {
 
   // Live running entry editor state
   property bool editRunningOpen: false
+  // Entry ID the live editor was opened for; saves are bound to it (--expected-id).
+  property string editRunningId: ""
   property string runEditDesc: ""
   property string runEditProjectId: ""
   property string runEditTaskId: ""
@@ -125,7 +127,9 @@ Panel {
   property bool _updatingRunEditStartFromAdjust: false
   readonly property int livePrimaryStepMin: Math.min(Math.max(1, clockify.timeStepMinutes), Math.max(1, clockify.quickStepMinutes))
   readonly property int liveSecondaryStepMin: Math.max(Math.max(1, clockify.timeStepMinutes), Math.max(1, clockify.quickStepMinutes))
-  property bool confirmDiscard: false
+  // Discard confirmation is bound to the entry ID displayed when the user armed it.
+  property string confirmDiscardId: ""
+  readonly property bool confirmDiscard: confirmDiscardId !== ""
 
   // History filter & inline entry editor state
   property string historyQuery: ""
@@ -319,6 +323,7 @@ Panel {
     _updatingRunEditStartFromAdjust = true
     runEditStartField.text = runEditStart
     _updatingRunEditStartFromAdjust = false
+    editRunningId = String(r.id || "")
     editRunningOpen = true
   }
 
@@ -346,9 +351,11 @@ Panel {
       runEditTagIds,
       runEditBillable,
       runEditAdjustMin,
-      explicitStart
+      explicitStart,
+      editRunningId
     )
     editRunningOpen = false
+    editRunningId = ""
   }
 
   function openEntryEditor(entry) {
@@ -400,7 +407,7 @@ Panel {
 
   onOpenedChanged: {
     if (opened) {
-      confirmDiscard = false
+      confirmDiscardId = ""
       confirmDeleteId = ""
       confirmManageActionKey = ""
       clockify.clearPendingExportOverwrite()
@@ -427,8 +434,9 @@ Panel {
       Qt.callLater(function() { keyCatcher.forceActiveFocus() })
     } else {
       editRunningOpen = false
+      editRunningId = ""
       editingEntryId = ""
-      confirmDiscard = false
+      confirmDiscardId = ""
       confirmDeleteId = ""
       confirmManageActionKey = ""
       clockify.clearPendingExportOverwrite()
@@ -456,9 +464,19 @@ Panel {
     function onDefaultBillableChanged() { root.syncDraftDefaults() }
     function onProjectsChanged() { root.syncDraftDefaults() }
     function onRunningChanged() {
+      var rid = clockify.running ? String(clockify.running.id || "") : ""
+      // A poll that replaces the running timer disarms any confirmation and closes the live
+      // editor, so neither can be applied to a timer the user did not see when acting.
+      if (root.confirmDiscardId !== "" && root.confirmDiscardId !== rid) root.confirmDiscardId = ""
+      if (root.editRunningOpen && root.editRunningId !== "" && root.editRunningId !== rid) {
+        root.editRunningOpen = false
+        root.editRunningId = ""
+        if (clockify.timing) clockify.note = "Running timer changed — live edit closed"
+      }
       if (!clockify.timing) {
         root.editRunningOpen = false
-        root.confirmDiscard = false
+        root.editRunningId = ""
+        root.confirmDiscardId = ""
       } else if (!root.editRunningOpen && clockify.running) {
         var rTags = Model.toArray(clockify.running.tagIds)
         if (rTags.length > 0 && Model.toArray(root.draftTagIds).length === 0) {
@@ -676,11 +694,13 @@ Panel {
                 foreground: root.confirmDiscard ? root.urgent : root.dim
                 fontFamily: root.fontFamily
                 onClicked: {
-                  if (!root.confirmDiscard) {
-                    root.confirmDiscard = true
+                  var shownId = clockify.running ? String(clockify.running.id || "") : ""
+                  var armedId = root.confirmDiscardId
+                  if (armedId === "") {
+                    root.confirmDiscardId = shownId
                   } else {
-                    root.confirmDiscard = false
-                    clockify.discard()
+                    root.confirmDiscardId = ""
+                    clockify.discard(armedId)
                   }
                 }
               }
@@ -894,8 +914,10 @@ Panel {
                     fontFamily: root.fontFamily
                     fontSize: Style.font.caption
                     onClicked: {
+                      var boundId = root.editRunningId
                       root.editRunningOpen = false
-                      clockify.stopAt(clockify.timeStepMinutes, "")
+                      root.editRunningId = ""
+                      clockify.stopAt(clockify.timeStepMinutes, "", boundId)
                     }
                   }
 

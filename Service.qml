@@ -267,10 +267,25 @@ Item {
     stopAt(0, "")
   }
 
-  function stopAt(minutesAgo, atTime) {
+  // boundId: entry ID the user acted on (armed confirm / open editor). The running entry must
+  // still be that ID or the action is refused here and (via --expected-id) in the helper.
+  function _boundRunningId(boundId) {
+    var currentId = (running && running.id) ? String(running.id) : ""
+    if (boundId === undefined || boundId === null || String(boundId) === "") return { ok: true, id: currentId }
+    var wanted = String(boundId)
+    if (wanted !== currentId) {
+      lastError = "Running timer changed since you confirmed — action cancelled, nothing was changed"
+      return { ok: false, id: wanted }
+    }
+    return { ok: true, id: wanted }
+  }
+
+  function stopAt(minutesAgo, atTime, boundId) {
     if (!ready || actionProcess.running) return
+    var bound = _boundRunningId(boundId)
+    if (!bound.ok) return
     var prev = running
-    var expectedId = (prev && prev.id) ? String(prev.id) : ""
+    var expectedId = bound.id
     if (!minutesAgo && !atTime) {
       running = null
       note = "Stopping timer…"
@@ -282,10 +297,12 @@ Item {
     runAction(cmd, true, false, prev)
   }
 
-  function discard() {
+  function discard(boundId) {
     if (!ready || actionProcess.running) return
+    var bound = _boundRunningId(boundId)
+    if (!bound.ok) return
     var prev = running
-    var expectedId = (prev && prev.id) ? String(prev.id) : ""
+    var expectedId = bound.id
     running = null
     note = "Discarding timer…"
     var cmd = [helperPath, "discard"]
@@ -302,9 +319,11 @@ Item {
     runAction(cmd, true)
   }
 
-  function updateRunning(description, projectId, taskId, tagIds, billable, adjustMinutes, startTime) {
+  function updateRunning(description, projectId, taskId, tagIds, billable, adjustMinutes, startTime, boundId) {
+    var bound = _boundRunningId(boundId)
+    if (!bound.ok) return
     var prev = running
-    var expectedId = (prev && prev.id) ? String(prev.id) : ""
+    var expectedId = bound.id
     var cleanTags = Model.toArray(tagIds)
     if (running && typeof running === "object") {
       var tagMap = {}
