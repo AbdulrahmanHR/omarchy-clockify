@@ -73,6 +73,28 @@ Item {
   property string pendingConflict: ""
   // Entries that may be an unconfirmed create (shown with the conflict); the user decides.
   property var pendingCandidates: []
+  property int pendingCandidatesMore: 0
+  // Identity of the conflict / queue on screen. User answers carry it; the helper refuses them if
+  // the queue changed meanwhile, and the banner buttons re-arm only after it has been on screen.
+  property string pendingConflictOpId: ""
+  property string pendingConflictToken: ""
+  property string pendingQueueToken: ""
+  property bool pendingActionArmed: true
+  onPendingConflictTokenChanged: _disarmPendingActions()
+  onPendingQueueTokenChanged: _disarmPendingActions()
+  onPendingCandidatesChanged: _disarmPendingActions()
+
+  function _disarmPendingActions() {
+    pendingActionArmed = false
+    pendingArmTimer.restart()
+  }
+
+  Timer {
+    id: pendingArmTimer
+    interval: 1200
+    repeat: false
+    onTriggered: root.pendingActionArmed = true
+  }
 
   // Local Pomodoro session state
   property bool pomodoroRunning: false
@@ -186,24 +208,30 @@ Item {
   // userRetry: the user explicitly pressed Retry Sync on the conflict shown. Only then may the
   // helper re-send a create it could not confirm (if no new candidate appeared), or apply an
   // untracked pre-1.3.6 edit.
+  // The conflict answer is bound to the op and conflict state shown (--expected-op/--conflict-token).
   function syncPending(userRetry) {
     if (!ready) return
     var cmd = [helperPath, "sync-pending"]
-    if (userRetry === true) cmd.push("--user-retry")
+    if (userRetry === true) {
+      if (!pendingActionArmed || pendingConflictToken === "") return
+      cmd.push("--user-retry", "--expected-op", pendingConflictOpId, "--conflict-token", pendingConflictToken)
+    }
     runAction(cmd, true)
   }
 
   // The user confirmed that this listed Clockify entry is the one their unconfirmed create made.
   function adoptPendingEntry(entryId) {
-    if (!ready) return
+    if (!ready || !pendingActionArmed || pendingConflictToken === "") return
     var id = String(entryId || "")
     if (id === "") return
-    runAction([helperPath, "sync-pending", "--adopt-entry", id], true)
+    runAction([helperPath, "sync-pending", "--adopt-entry", id,
+               "--expected-op", pendingConflictOpId, "--conflict-token", pendingConflictToken], true)
   }
 
+  // Clear drops only the queue that was shown (--queue-token).
   function clearPending() {
-    if (!ready) return
-    runAction([helperPath, "clear-pending"], true)
+    if (!ready || !pendingActionArmed) return
+    runAction([helperPath, "clear-pending", "--queue-token", pendingQueueToken], true)
   }
 
   function fetchRange(startDateIso, endDateIso) {
@@ -725,6 +753,10 @@ Item {
     if (payload.pendingSummary !== undefined) pendingSummary = String(payload.pendingSummary || "")
     if (payload.pendingConflict !== undefined) pendingConflict = String(payload.pendingConflict || "")
     if (payload.pendingCandidates !== undefined) pendingCandidates = Array.isArray(payload.pendingCandidates) ? payload.pendingCandidates : []
+    if (payload.pendingCandidatesMore !== undefined) pendingCandidatesMore = Number(payload.pendingCandidatesMore || 0)
+    if (payload.pendingConflictOpId !== undefined) pendingConflictOpId = String(payload.pendingConflictOpId || "")
+    if (payload.pendingConflictToken !== undefined) pendingConflictToken = String(payload.pendingConflictToken || "")
+    if (payload.pendingQueueToken !== undefined) pendingQueueToken = String(payload.pendingQueueToken || "")
   }
 
   function _engageRateLimitBackoff(payload, msgText) {
@@ -769,6 +801,10 @@ Item {
     pendingSummary = ""
     pendingConflict = ""
     pendingCandidates = []
+    pendingCandidatesMore = 0
+    pendingConflictOpId = ""
+    pendingConflictToken = ""
+    pendingQueueToken = ""
     quotaUsed = 0
     quotaRemaining = hourlyRequestLimit
     quotaResetSec = 0

@@ -1255,6 +1255,10 @@ def base_payload():
         "pendingSummary": "",
         "pendingConflict": "",
         "pendingCandidates": [],
+        "pendingCandidatesMore": 0,
+        "pendingConflictOpId": "",
+        "pendingConflictToken": "",
+        "pendingQueueToken": "",
         "queued": False,
         "running": None,
         "recentEntries": [],
@@ -1912,16 +1916,56 @@ def _pending_conflict_text(ops):
     return ""
 
 
-def _pending_candidates(ops):
-    """Candidate entries listed for the conflict currently shown (head conflict op), for the panel."""
+def _conflict_op(ops):
+    """The op whose conflict the panel shows (the first op carrying one; replay stops at it)."""
     for op in (ops or []):
         if isinstance(op, dict) and str(op.get("conflict") or "").strip():
-            out = []
-            for c in (op.get("createCandidates") or [])[:MAX_CREATE_CANDIDATES]:
-                if isinstance(c, dict) and str(c.get("id") or "").strip():
-                    out.append({"id": str(c["id"]), "label": str(c.get("label") or c["id"])})
-            return out
-    return []
+            return op
+    return None
+
+
+def conflict_token(op):
+    """Identity of a shown conflict: a digest of the whole op (kind, body, target, conflict text,
+    every candidate and its fingerprint). Any change to the op or its conflict state changes it, so a
+    user's answer can be bound to exactly what they reviewed."""
+    if not isinstance(op, dict):
+        return ""
+    raw = json.dumps(op, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def pending_queue_token():
+    """Digest of the whole pending file, i.e. of everything Clear would drop ("" when empty)."""
+    try:
+        data = pending_path().read_bytes()
+    except OSError:
+        return ""
+    return hashlib.sha256(data).hexdigest()[:32] if data.strip() else ""
+
+
+def _pending_candidates(ops):
+    """Candidate entries listed for the conflict currently shown (head conflict op), for the panel."""
+    op = _conflict_op(ops)
+    out = []
+    for c in ((op or {}).get("createCandidates") or [])[:MAX_CREATE_CANDIDATES]:
+        if isinstance(c, dict) and str(c.get("id") or "").strip():
+            out.append({"id": str(c["id"]), "label": str(c.get("label") or c["id"])})
+    return out
+
+
+def _pending_conflict_fields(ops):
+    op = _conflict_op(ops)
+    cands = [c for c in ((op or {}).get("createCandidates") or []) if isinstance(c, dict)]
+    more = max(0, len(cands) - MAX_CREATE_CANDIDATES)
+    if (op or {}).get("createCandidatesTruncated") and more == 0:
+        more = 1
+    return {
+        "pendingConflictOpId": str((op or {}).get("opId") or ""),
+        "pendingConflictToken": conflict_token(op) if op else "",
+        "pendingCandidates": _pending_candidates(ops),
+        "pendingCandidatesMore": more,
+        "pendingQueueToken": pending_queue_token(),
+    }
 
 
 def apply_pending_overlay(payload, config, auth_fingerprint=""):
@@ -1932,7 +1976,7 @@ def apply_pending_overlay(payload, config, auth_fingerprint=""):
     payload["pendingCount"] = len(ops)
     payload["pendingSummary"] = _pending_summary_text(len(ops))
     payload["pendingConflict"] = _pending_conflict_text(ops)
-    payload["pendingCandidates"] = _pending_candidates(ops)
+    payload.update(_pending_conflict_fields(ops))
     if not ops or payload.get("rangeOnly"):
         return payload
 
@@ -2029,12 +2073,16 @@ def _attach_quota_and_pending(payload, config, workspace_id="", user_id="", auth
         payload["pendingCount"] = len(ops)
         payload["pendingSummary"] = _pending_summary_text(len(ops))
         payload["pendingConflict"] = _pending_conflict_text(ops)
-        payload["pendingCandidates"] = _pending_candidates(ops)
+        payload.update(_pending_conflict_fields(ops))
     else:
         payload["pendingCount"] = int(payload.get("pendingCount") or 0)
         payload["pendingSummary"] = str(payload.get("pendingSummary") or "")
         payload["pendingConflict"] = str(payload.get("pendingConflict") or "")
         payload["pendingCandidates"] = list(payload.get("pendingCandidates") or [])
+        payload.setdefault("pendingConflictOpId", "")
+        payload.setdefault("pendingConflictToken", "")
+        payload.setdefault("pendingCandidatesMore", 0)
+        payload.setdefault("pendingQueueToken", "")
     return payload
 
 
@@ -2457,8 +2505,12 @@ def _objectid_time(entry_id):
         return None
 
 
-def _matching_create_candidates(ident, api, body, include_running=True):
-    """Server entries matching a create body (same queries before the POST and at reconciliation)."""
+CANDIDATE_PAGE_SIZE = 50
+
+
+def _matching_create_candidates(ident, api, body, include_running=True, report=None):
+    """Server entries matching a create body (same queries before the POST and at reconciliation).
+    report (dict): set report["truncated"] when a full page came back, i.e. matches may be missing."""
     if not isinstance(body, dict):
         return []
     start_dt = parse_stamp(body.get("start"))
@@ -2471,9 +2523,12 @@ def _matching_create_candidates(ident, api, body, include_running=True):
     params = {
         "start": utc_stamp(start_dt - timedelta(seconds=5)),
         "end": utc_stamp((end_dt or start_dt) + timedelta(seconds=5)),
-        "page-size": "50",
+        "page-size": str(CANDIDATE_PAGE_SIZE),
     }
-    candidates.extend(time_entries(ident, api, params))
+    window = time_entries(ident, api, params)
+    if report is not None and len(window) >= CANDIDATE_PAGE_SIZE:
+        report["truncated"] = True
+    candidates.extend(window)
     seen = set()
     out = []
     for candidate in candidates:
@@ -2494,15 +2549,15 @@ def _snapshot_preexisting_matches(ident, api, body, known_running_ids=None):
     return sorted(ids)
 
 
-def _new_create_candidates(ident, api, body, exclude_ids=None, not_before=None):
-    """Matching entries that appeared after an unconfirmed create was sent: not in the pre-POST
-    snapshot / exclusions and, when the ID carries a creation time, not created well before the
-    checkpoint. These are only candidates: without a client marker readable back from Clockify,
+def _new_create_candidates(ident, api, body, exclude_ids=None, not_before=None, report=None):
+    """All matching entries that appeared after an unconfirmed create was sent (uncapped): not in the
+    pre-POST snapshot / exclusions and, when the ID carries a creation time, not created well before
+    the checkpoint. These are only candidates: without a client marker readable back from Clockify,
     nothing proves one of them is ours, so they are never adopted without the user's confirmation."""
     excluded = {str(x) for x in (exclude_ids or []) if x}
     floor = (not_before - timedelta(seconds=CREATE_ID_SKEW_SEC)) if not_before is not None else None
     fresh = []
-    for candidate in _matching_create_candidates(ident, api, body, include_running=True):
+    for candidate in _matching_create_candidates(ident, api, body, include_running=True, report=report):
         cid = str(candidate.get("id") or "")
         if cid in excluded:
             continue
@@ -2518,7 +2573,8 @@ def _create_label(body):
     return '"%s" starting %s' % (desc[:60], str((body or {}).get("start") or "?"))
 
 
-MAX_CREATE_CANDIDATES = 5
+MAX_CREATE_CANDIDATES = 5  # listed with a "Use" action; more than this cannot be confirmed
+_CANDIDATE_FP_FIELDS = ("description", "start", "end", "projectId", "taskId", "tagIds", "billable")
 
 
 def _candidate_label(entry):
@@ -2532,52 +2588,47 @@ def _candidate_label(entry):
     return '"%s" %s-%s (id ...%s)' % (desc[:40], when, until, str((entry or {}).get("id") or "")[-6:])
 
 
+def _candidate_fingerprint(entry):
+    """Every field shown for a candidate or used to match it, normalized, so a later re-read can
+    prove the entry is still exactly what the user was shown."""
+    fields = _entry_fields(entry)
+    fp = {k: fields.get(k) for k in _CANDIDATE_FP_FIELDS}
+    fp["tagIds"] = sorted(str(t) for t in (fp.get("tagIds") or []))
+    fp["billable"] = bool((entry or {}).get("billable"))
+    fp["description"] = str((entry or {}).get("description") or "").strip()
+    return fp
+
+
+def _candidate_record(entry):
+    return {"id": str(entry.get("id") or ""), "label": _candidate_label(entry), "fingerprint": _candidate_fingerprint(entry)}
+
+
+def _same_candidates(current, shown):
+    """True when the re-queried candidates are exactly those shown: same IDs, none changed."""
+    def _key(records):
+        return sorted((str(r.get("id") or ""), json.dumps(r.get("fingerprint") or {}, sort_keys=True)) for r in records if isinstance(r, dict))
+    return _key(current) == _key(shown)
+
+
 def _clear_create_flags(op):
-    for key in ("createAmbiguous", "createUnresolved", "createCandidates", "preexistingIds", "checkpointAt"):
+    for key in ("createAmbiguous", "createUnresolved", "createCandidates", "createCandidatesTruncated", "preexistingIds", "checkpointAt"):
         op.pop(key, None)
-
-
-def _adopt_create_candidate(ident, api, op, body, adopt_entry_id):
-    """The user confirmed that `adopt_entry_id` is the entry this unconfirmed create made. Accept
-    only an ID that was shown to them as a candidate for this op, and only if it still exists."""
-    shown = [str(c.get("id") or "") for c in (op.get("createCandidates") or []) if isinstance(c, dict)]
-    if not op.get("createUnresolved") or adopt_entry_id not in shown:
-        raise ApiError(
-            "Cannot use that entry: it is not one of the entries shown for new entry %s — refresh and choose again"
-            % _create_label(body),
-            409,
-        )
-    try:
-        entry = api.call("GET", "/workspaces/%s/time-entries/%s" % (ident.workspace_id, adopt_entry_id))
-    except ApiError as err:
-        if err.code != 404:
-            raise
-        entry = None
-    if not isinstance(entry, dict) or str(entry.get("id") or "") != adopt_entry_id:
-        op["createCandidates"] = [c for c in op.get("createCandidates") or [] if str(c.get("id") or "") != adopt_entry_id]
-        raise ApiError(
-            "Cannot use that entry: it no longer exists on Clockify — press Retry Sync to check again, or Clear",
-            409,
-        )
-    if str(entry.get("userId") or ident.user_id) != str(ident.user_id):
-        raise ApiError("Cannot use that entry: it belongs to another user", 409)
-    _clear_create_flags(op)
-    return entry
 
 
 def _replay_create_time_entry(
     ident, api, op, body, checkpoint=None, user_retry=False, known_running_ids=None, adopt_entry_id="", taken_ids=None
 ):
     """Replay a create. If an earlier attempt may have reached Clockify the outcome is never
-    inferred: matching entries that appeared since are listed as candidates and the op stays
-    unresolved (409) until the user picks "this is my entry" (adopt_entry_id), re-sends it (Retry
-    Sync, honoured only while the candidates are exactly those shown) or clears it. Queued edits
-    bound to its local ID stay paused behind it. Before any POST: snapshot pre-existing matches and
-    durably checkpoint "create in flight"."""
+    inferred: every matching entry that appeared since is recorded (with a fingerprint of the
+    fields shown/matched) and the op stays unresolved (409) until the user picks "this is my entry"
+    (adopt_entry_id), re-sends it (Retry Sync) or clears it. Before consuming either answer the full
+    candidate set is re-queried and must equal what was shown (same IDs, none changed, none beyond
+    the display limit); otherwise the conflict is updated and nothing is written. Queued edits bound
+    to its local ID stay paused behind it. Before any POST: snapshot pre-existing matches and durably
+    checkpoint "create in flight"."""
     if op.get("createAmbiguous"):
-        if adopt_entry_id:
-            return _adopt_create_candidate(ident, api, op, body, str(adopt_entry_id))
         taken = {str(x) for x in (taken_ids or []) if x}
+        report = {}
         fresh = [
             c
             for c in _new_create_candidates(
@@ -2586,35 +2637,63 @@ def _replay_create_time_entry(
                 body,
                 exclude_ids=list(op.get("reconcileExcludeIds") or []) + list(op.get("preexistingIds") or []),
                 not_before=parse_stamp(op.get("checkpointAt") or op.get("queuedAt")),
+                report=report,
             )
             if str(c.get("id") or "") not in taken
-        ][:MAX_CREATE_CANDIDATES]
-        fresh_ids = {str(c.get("id") or "") for c in fresh}
-        shown_ids = {str(c.get("id") or "") for c in (op.get("createCandidates") or []) if isinstance(c, dict)}
-        # Consent to re-send covers only the situation the user saw: same op, no new candidate since.
-        resend = bool(user_retry and op.get("createUnresolved") and fresh_ids <= shown_ids)
-        if not resend:
+        ]
+        current = [_candidate_record(c) for c in fresh]
+        too_many = bool(report.get("truncated")) or len(current) > MAX_CREATE_CANDIDATES
+        shown = [c for c in (op.get("createCandidates") or []) if isinstance(c, dict)]
+        unchanged = (
+            bool(op.get("createUnresolved"))
+            and not too_many
+            and not op.get("createCandidatesTruncated")
+            and _same_candidates(current, shown)
+        )
+        if adopt_entry_id and unchanged:
+            chosen = next((c for c in fresh if str(c.get("id") or "") == str(adopt_entry_id)), None)
+            if chosen is not None and str(chosen.get("userId") or ident.user_id) == str(ident.user_id):
+                _clear_create_flags(op)
+                return chosen
+        if user_retry and unchanged and not adopt_entry_id:
+            pass  # the user re-sends with exactly the candidates they reviewed: fall through to POST
+        else:
+            answered = bool(adopt_entry_id or user_retry)
             op["createUnresolved"] = True
-            op["createCandidates"] = [{"id": str(c.get("id") or ""), "label": _candidate_label(c)} for c in fresh]
-            if not fresh:
+            op["createCandidates"] = current[:CANDIDATE_PAGE_SIZE]
+            op["createCandidatesTruncated"] = bool(report.get("truncated")) or len(current) > CANDIDATE_PAGE_SIZE
+            prefix = ""
+            if answered and adopt_entry_id and not any(c["id"] == str(adopt_entry_id) for c in shown):
+                prefix = "That entry was not offered for this change. "
+            elif answered:
+                prefix = "The matching entries on Clockify changed since they were shown (an entry was edited, removed or added) — nothing was sent; review the updated list. "
+            label = _create_label(body)
+            if not current:
                 raise ApiError(
-                    "Cannot confirm whether new entry %s reached Clockify (no matching entry appeared after it "
-                    "was sent). If it is missing on Clockify, press Retry Sync to send it again; Clear drops it"
-                    % _create_label(body),
+                    prefix + "Cannot confirm whether new entry %s reached Clockify (no matching entry appeared after it "
+                    "was sent). If it is missing on Clockify, press Retry Sync to send it again; Clear drops it" % label,
+                    409,
+                )
+            if too_many:
+                extra = "more" if op["createCandidatesTruncated"] else str(len(current) - MAX_CREATE_CANDIDATES)
+                raise ApiError(
+                    prefix + "Cannot confirm whether new entry %s reached Clockify: too many matching entries appeared "
+                    "after it was sent to choose from (+%s more than the %d listed). Remove the extra copies on Clockify, "
+                    "then press Retry Sync to check again; Clear drops it" % (label, extra, MAX_CREATE_CANDIDATES),
                     409,
                 )
             raise ApiError(
-                "Cannot confirm whether new entry %s reached Clockify: %d matching entr%s appeared after it was "
+                prefix + "Cannot confirm whether new entry %s reached Clockify: %d matching entr%s appeared after it was "
                 "sent, but nothing shows which app created %s. If one is yours, choose \"Use\" on it; Retry Sync "
                 "sends yours again as another entry; Clear drops it"
-                % (_create_label(body), len(fresh), "y" if len(fresh) == 1 else "ies", "it" if len(fresh) == 1 else "them"),
+                % (label, len(current), "y" if len(current) == 1 else "ies", "it" if len(current) == 1 else "them"),
                 409,
             )
     op["preexistingIds"] = _snapshot_preexisting_matches(ident, api, body, known_running_ids=known_running_ids)
     op["checkpointAt"] = utc_stamp(now_utc())
     op["createAmbiguous"] = True
-    op.pop("createUnresolved", None)
-    op.pop("createCandidates", None)
+    for key in ("createUnresolved", "createCandidates", "createCandidatesTruncated"):
+        op.pop(key, None)
     if checkpoint is not None:
         checkpoint(op)
     try:
@@ -3029,13 +3108,40 @@ def _replay_single_op(ident, api, op, checkpoint=None, user_retry=False, adopt_e
     return None
 
 
-def flush_pending(config, api, ident, auth_source, user_retry=False, adopt_entry_id=""):
+CONFLICT_CHANGED_MSG = (
+    "The queued change or its conflict changed since it was shown — nothing was sent or changed; "
+    "review it again"
+)
+
+
+def flush_pending(config, api, ident, auth_source, user_retry=False, adopt_entry_id="", expected_op="", conflict_token_arg=""):
     """Replay the queue in order. user_retry / adopt_entry_id are the user's answer to the conflict
-    currently shown, so they apply only to the head op that carries that conflict."""
+    the panel showed; they are honoured only if, under the sync lock, the head op is still that op
+    (expected_op) and its conflict state still has the token the panel showed. Otherwise nothing is
+    replayed or changed and the stale answer is refused (409)."""
     expected_auth_sig = _auth_signature(config)
     auth_fp = _credential_fingerprint(api.credential, auth_source or api.auth_source)
+    answering_requested = bool(user_retry or adopt_entry_id)
     with _sync_lock():
         ops = load_pending(ident.workspace_id, user_id=ident.user_id, auth_fingerprint=auth_fp)
+        if answering_requested:
+            head = ops[0] if ops else None
+            if (
+                not isinstance(head, dict)
+                or _conflict_op(ops) is not head
+                or not str(expected_op or "")
+                or str(head.get("opId") or "") != str(expected_op)
+                or conflict_token(head) != str(conflict_token_arg or "")
+            ):
+                return {
+                    "synced": 0,
+                    "remaining": len(ops),
+                    "rateLimited": False,
+                    "conflict": True,
+                    "staleAnswer": True,
+                    "retryAfter": 0,
+                    "error": CONFLICT_CHANGED_MSG,
+                }
         if not ops:
             return {"synced": 0, "remaining": 0, "rateLimited": False, "conflict": False, "retryAfter": 0, "error": ""}
 
@@ -3045,7 +3151,7 @@ def flush_pending(config, api, ident, auth_source, user_retry=False, adopt_entry
         synced = 0
         while ops:
             current = dict(ops[0])
-            answering = synced == 0 and bool(str(current.get("conflict") or "").strip())
+            answering = answering_requested and synced == 0  # head op verified above
             try:
                 result = _replay_single_op(
                     ident,
@@ -3114,7 +3220,8 @@ def _pending_flush_incomplete_payload(config, api, ident, source, auth_fp, flush
     if flush_res.get("conflict"):
         payload["ok"] = False
         payload["httpStatus"] = 409
-        payload["pendingConflict"] = err_msg or str(payload.get("pendingConflict") or "")
+        if not flush_res.get("staleAnswer"):
+            payload["pendingConflict"] = err_msg or str(payload.get("pendingConflict") or "")
         if synced > 0:
             payload["error"] = "Synced %d queued change%s, then paused: %s" % (
                 synced,
@@ -5105,6 +5212,8 @@ def cmd_sync_pending(args):
         source,
         user_retry=bool(getattr(args, "user_retry", False)),
         adopt_entry_id=str(getattr(args, "adopt_entry", "") or ""),
+        expected_op=str(getattr(args, "expected_op", "") or ""),
+        conflict_token_arg=str(getattr(args, "conflict_token", "") or ""),
     )
     if flush_res["remaining"] > 0:
         default_err = "Clockify quota still reached" if flush_res["rateLimited"] else "Failed to sync queued changes"
@@ -5137,8 +5246,13 @@ def cmd_sync_pending(args):
 
 def cmd_clear_pending(args):
     config = load_config()
-    with _state_lock():
-        clear_pending()
+    expected_queue = getattr(args, "queue_token", None)
+    with _sync_lock():
+        with _state_lock():
+            # --queue-token: the panel's Clear drops only the queue it showed; a changed queue is refused.
+            if expected_queue is not None and str(expected_queue) != pending_queue_token():
+                raise ApiError("Queued changes changed since they were shown — nothing was cleared; review them again", 409)
+            clear_pending()
     cred, _, source = resolve_auth(config)
     if not cred:
         payload = unconfigured(config, note="Cleared local pending queue")
@@ -5422,9 +5536,12 @@ def build_parser():
         default="",
         help="user confirmation that this Clockify entry ID (one of the listed candidates) is the unconfirmed create",
     )
+    sync_pend.add_argument("--expected-op", default="", help="opId of the conflict the user answered (pendingConflictOpId)")
+    sync_pend.add_argument("--conflict-token", default="", help="token of the conflict the user answered (pendingConflictToken)")
     sync_pend.set_defaults(handler=cmd_sync_pending)
 
     clr_pend = commands.add_parser("clear-pending", help="clear locally queued Clockify changes")
+    clr_pend.add_argument("--queue-token", default=None, help="token of the queue the user saw (pendingQueueToken); refuse if it changed")
     clr_pend.set_defaults(handler=cmd_clear_pending)
 
     set_cfg = commands.add_parser("set-config", help="update local preferences")

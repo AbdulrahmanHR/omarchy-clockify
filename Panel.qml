@@ -998,7 +998,7 @@ Panel {
                 text: clockify.pendingConflict !== "" ? "Retry Sync" : "Sync Now"
                 iconText: "󰑐"
                 bordered: true
-                enabled: !clockify.actionBusy && !clockify.refreshing
+                enabled: !clockify.actionBusy && !clockify.refreshing && (clockify.pendingConflict === "" || clockify.pendingActionArmed)
                 foreground: clockify.pendingConflict !== "" ? root.urgent : root.accent
                 fontFamily: root.fontFamily
                 fontSize: Style.font.caption
@@ -1008,7 +1008,7 @@ Panel {
               Button {
                 text: "Clear"
                 bordered: true
-                enabled: !clockify.actionBusy && !clockify.refreshing
+                enabled: !clockify.actionBusy && !clockify.refreshing && clockify.pendingActionArmed
                 foreground: root.dim
                 fontFamily: root.fontFamily
                 fontSize: Style.font.caption
@@ -1018,13 +1018,14 @@ Panel {
 
             // One explicit "this is my entry" action per candidate of an unconfirmed create.
             Repeater {
-              model: clockify.pendingConflict !== "" ? clockify.pendingCandidates : []
+              // Hidden when more candidates exist than can be listed: adopt is refused then anyway.
+              model: clockify.pendingConflict !== "" && clockify.pendingCandidatesMore === 0 ? clockify.pendingCandidates : []
               delegate: Button {
                 required property var modelData
                 width: Math.min(implicitWidth, pendingSyncCol.width)
                 text: "Use " + String(modelData.label || modelData.id)
                 bordered: true
-                enabled: !clockify.actionBusy && !clockify.refreshing
+                enabled: !clockify.actionBusy && !clockify.refreshing && clockify.pendingActionArmed
                 foreground: root.accent
                 fontFamily: root.fontFamily
                 fontSize: Style.font.caption

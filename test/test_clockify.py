@@ -1928,7 +1928,7 @@ class AuthIsolationTests(unittest.TestCase):
                     res_l = clockify.flush_pending(clockify.load_config(), api_l, ident, "api-key")
                     self.assertTrue(res_l["conflict"])
                     api_l.call.assert_not_called()
-                    res_l2 = clockify.flush_pending(clockify.load_config(), api_l, ident, "api-key", user_retry=True)
+                    res_l2 = answer_conflict(api_l, ident, user_retry=True)
                     self.assertEqual(res_l2["remaining"], 0)
                     self.assertEqual(api_l.call.call_args_list[0].args[0], "PUT")
 
@@ -2949,8 +2949,7 @@ class AuthIsolationTests(unittest.TestCase):
                     self.assertEqual(res_found["remaining"], 1, msg=label)
                     listed = clockify.load_pending("w1", user_id="u1", auth_fingerprint=fp)[0]
                     self.assertEqual([c["id"] for c in listed.get("createCandidates") or []], [server_created["id"]], msg=label)
-                    res_adopt = clockify.flush_pending(
-                        clockify.load_config(), api_found, ident, "api-key", adopt_entry_id=server_created["id"]
+                    res_adopt = answer_conflict(api_found, ident, adopt_entry_id=server_created["id"]
                     )
                     self.assertEqual(res_adopt["synced"], 1, msg=label)
                     self.assertEqual(res_adopt["remaining"], 0, msg=label)
@@ -2979,7 +2978,7 @@ class AuthIsolationTests(unittest.TestCase):
                 self.assertIn("Retry Sync", res_absent["error"])
                 self.assertFalse(any(c.args[0] == "POST" for c in api_absent.call.call_args_list))
                 api_absent.call.reset_mock()
-                res_retry = clockify.flush_pending(clockify.load_config(), api_absent, ident, "api-key", user_retry=True)
+                res_retry = answer_conflict(api_absent, ident, user_retry=True)
                 self.assertEqual(res_retry["synced"], 1)
                 self.assertEqual(res_retry["remaining"], 0)
                 self.assertEqual(
@@ -2990,6 +2989,16 @@ class AuthIsolationTests(unittest.TestCase):
                         ("POST", "/workspaces/w1/time-entries"),
                     ],
                 )
+
+
+def answer_conflict(api, ident, **kw):
+    """The user's answer to the conflict currently shown, bound to its op and token (v1.3.8)."""
+    fp = clockify._credential_fingerprint(api.credential, "api-key")
+    op = clockify._conflict_op(clockify.load_pending(ident.workspace_id, user_id=ident.user_id, auth_fingerprint=fp))
+    return clockify.flush_pending(
+        clockify.load_config(), api, ident, "api-key",
+        expected_op=str((op or {}).get("opId") or ""), conflict_token_arg=clockify.conflict_token(op), **kw
+    )
 
 
 class FakeClockify:
@@ -3118,7 +3127,7 @@ class V135RaceTests(unittest.TestCase):
         head = self._pending()[0]
         self.assertTrue(head["createUnresolved"])
         self.assertEqual([c["id"] for c in head["createCandidates"]], [expected_id])
-        return clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", adopt_entry_id=expected_id)
+        return answer_conflict(api, self.ident, adopt_entry_id=expected_id)
 
     # ---- Finding 1: confirmation bound to the displayed entry ID -------------------------------
 
@@ -3465,7 +3474,7 @@ class V135RaceTests(unittest.TestCase):
         self.assertTrue(res["conflict"])
         self.assertEqual(api.writes(), [])
         self.assertTrue(self._pending()[0]["createUnresolved"])
-        res_retry = clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", user_retry=True)
+        res_retry = answer_conflict(api, self.ident, user_retry=True)
         self.assertEqual(res_retry["remaining"], 0)
         self.assertEqual([c[0] for c in api.writes()], ["POST"])  # explicit retry -> one POST, no re-stop
 
@@ -3533,7 +3542,7 @@ class V135RaceTests(unittest.TestCase):
         res = self._flush(api)
         self.assertTrue(res["conflict"])
         self.assertEqual(api.writes(), [])
-        res_retry = clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", user_retry=True)
+        res_retry = answer_conflict(api, self.ident, user_retry=True)
         self.assertEqual(res_retry["remaining"], 0)
         self.assertEqual(len(api.writes("POST")), 1)  # source is not mistaken for the copy
         self.assertEqual(len(api.entries), 2)
@@ -3622,10 +3631,10 @@ class V136RaceTests(unittest.TestCase):
         self.assertEqual(ops[1]["entryId"], "local:m1")
         self.assertEqual(clockify.load_confirmed_ids("w1", "u1", self.fp), {})
         # The twin is not offered, so it cannot be confirmed either.
-        res_bad = clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", adopt_entry_id="srv-twin")
+        res_bad = answer_conflict(api, self.ident, adopt_entry_id="srv-twin")
         self.assertTrue(res_bad["conflict"])
         self.assertEqual(api.writes(), [])
-        res = clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", adopt_entry_id=ours)
+        res = answer_conflict(api, self.ident, adopt_entry_id=ours)
         self.assertEqual(res["remaining"], 0, msg=res)
         self.assertEqual(api.writes("POST"), [])
         self.assertEqual(api.entries[ours]["description"], "Standup notes")  # edit went to OUR entry
@@ -3647,7 +3656,7 @@ class V136RaceTests(unittest.TestCase):
         payload = clockify.apply_pending_overlay({"workspaceId": "w1", "userId": "u1"}, clockify.load_config(), self.fp)
         self.assertEqual(sorted(c["id"] for c in payload["pendingCandidates"]), ["srv-1", "srv-2"])
         # Never guessed: the user picks one; only then is it bound.
-        res_pick = clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", adopt_entry_id="srv-2")
+        res_pick = answer_conflict(api, self.ident, adopt_entry_id="srv-2")
         self.assertEqual(res_pick["remaining"], 0)
         self.assertEqual(api.writes(), [])
         self.assertEqual(clockify.load_confirmed_ids("w1", "u1", self.fp), {"local:m1": "srv-2"})
@@ -3669,7 +3678,7 @@ class V136RaceTests(unittest.TestCase):
         res = self._flush(api_both)
         self.assertTrue(res["conflict"])
         self.assertEqual([c["id"] for c in self._pending()[0]["createCandidates"]], [new_id])  # old one filtered
-        res = clockify.flush_pending(clockify.load_config(), api_both, self.ident, "api-key", adopt_entry_id=new_id)
+        res = answer_conflict(api_both, self.ident, adopt_entry_id=new_id)
         self.assertEqual(res["remaining"], 0)
         self.assertEqual(clockify.load_confirmed_ids("w1", "u1", self.fp), {"local:m1": new_id})
 
@@ -3774,7 +3783,7 @@ class V136RaceTests(unittest.TestCase):
         panel = (PLUGIN_DIR / "Panel.qml").read_text(encoding="utf-8")
         service = (PLUGIN_DIR / "Service.qml").read_text(encoding="utf-8")
         self.assertIn('onClicked: clockify.syncPending(clockify.pendingConflict !== "")', panel)
-        self.assertIn('if (userRetry === true) cmd.push("--user-retry")', service)
+        self.assertIn('cmd.push("--user-retry", "--expected-op", pendingConflictOpId, "--conflict-token", pendingConflictToken)', service)
         self.assertIn("root.syncPending()", service)  # background retry timer never passes userRetry
         body = {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T09:00:00Z", "description": "Lost", "billable": False, "tagIds": []}
         self._enqueue({"opId": "m1", "kind": "add-manual", "localId": "local:m1", "body": dict(body), "createAmbiguous": True,
@@ -3785,7 +3794,12 @@ class V136RaceTests(unittest.TestCase):
             res = clockify.cmd_sync_pending(clockify.build_parser().parse_args(["sync-pending"]))
             self.assertEqual(res["httpStatus"], 409)
             self.assertEqual(api.writes(), [])
-            res2 = clockify.cmd_sync_pending(clockify.build_parser().parse_args(["sync-pending", "--user-retry"]))
+            # v1.3.8: a bare --user-retry (no token of the shown conflict) is refused and changes nothing.
+            res_bare = clockify.cmd_sync_pending(clockify.build_parser().parse_args(["sync-pending", "--user-retry"]))
+            self.assertEqual(res_bare["httpStatus"], 409)
+            self.assertEqual(api.writes(), [])
+            res2 = clockify.cmd_sync_pending(clockify.build_parser().parse_args(
+                ["sync-pending", "--user-retry", "--expected-op", res["pendingConflictOpId"], "--conflict-token", res["pendingConflictToken"]]))
             self.assertTrue(res2["ok"])
             self.assertEqual(len(api.writes("POST")), 1)
 
@@ -3825,7 +3839,7 @@ class V137RaceTests(unittest.TestCase):
         return clockify.enqueue_pending_op(clockify.load_config(), self.ident, self.fp, op)
 
     def _retry(self, api, **kw):
-        return clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", **kw)
+        return answer_conflict(api, self.ident, **kw)
 
     def _other_client_entry(self, eid="srv-other"):
         return {"id": eid, "description": "Standup", "billable": False, "tagIds": [],
@@ -3897,16 +3911,20 @@ class V137RaceTests(unittest.TestCase):
         self._enqueue({"opId": "m1", "kind": "add-manual", "localId": "local:m1", "body": dict(self.BODY), "createAmbiguous": True,
                        "preexistingIds": [], "checkpointAt": "2026-12-04T09:00:00Z", "queuedAt": "2026-12-04T09:00:00Z"})
         api = FakeClockify([self._other_client_entry()])
-        # No conflict shown yet: neither a retry nor an adopt request is honoured; it is listed first.
+        # No conflict shown yet: neither a retry nor an adopt request is honoured, and nothing changes.
+        before = self._pending()
         res = self._retry(api, user_retry=True, adopt_entry_id="srv-other")
         self.assertTrue(res["conflict"])
-        self.assertEqual(api.writes(), [])
+        self.assertTrue(res["staleAnswer"])
+        self.assertEqual(api.calls, [])
+        self.assertEqual(self._pending(), before)
         self.assertEqual(clockify.load_confirmed_ids("w1", "u1", self.fp), {})
+        self.assertTrue(self._flush(api)["conflict"])  # now listed and shown
         # A listed candidate deleted before the user confirms it is refused and dropped from the list.
         del api.entries["srv-other"]
         res = self._retry(api, adopt_entry_id="srv-other")
         self.assertTrue(res["conflict"])
-        self.assertIn("no longer exists", res["error"])
+        self.assertIn("changed since they were shown", res["error"])
         self.assertEqual(self._pending()[0]["createCandidates"], [])
         self.assertEqual(api.writes(), [])
 
@@ -4059,6 +4077,196 @@ class V137RaceTests(unittest.TestCase):
         api_ok = self._uncertain(FakeClockify([run]), "DELETE", applied=True)
         self.assertEqual(self._flush(api_ok)["remaining"], 0)
         self.assertEqual(len(api_ok.writes("DELETE")), 1)
+
+
+class V138RaceTests(unittest.TestCase):
+    """v1.3.8: a user's answer is bound to the conflict it was given for, and candidates are
+    revalidated in full before it is consumed."""
+
+    setUp = V135RaceTests.setUp
+    tearDown = V135RaceTests.tearDown
+    _seed_cache = V135RaceTests._seed_cache
+    _pending = V135RaceTests._pending
+    _flush = V135RaceTests._flush
+    BODY = V137RaceTests.BODY
+
+    def _enqueue_unconfirmed(self, op_id="m1", local="local:m1"):
+        clockify.enqueue_pending_op(clockify.load_config(), self.ident, self.fp, {
+            "opId": op_id, "kind": "add-manual", "localId": local, "body": dict(self.BODY), "createAmbiguous": True,
+            "preexistingIds": [], "checkpointAt": "2026-12-04T09:00:00Z", "queuedAt": "2026-12-04T09:00:00Z"})
+
+    def _match(self, eid):
+        return {"id": eid, "description": "Standup", "billable": False, "tagIds": [],
+                "timeInterval": {"start": self.BODY["start"], "end": self.BODY["end"]}}
+
+    def _shown(self):
+        op = clockify._conflict_op(self._pending())
+        return str(op["opId"]), clockify.conflict_token(op)
+
+    def _answer(self, api, shown, **kw):
+        return clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key",
+                                      expected_op=shown[0], conflict_token_arg=shown[1], **kw)
+
+    def _sync_cli(self, api, argv):
+        with mock.patch.object(clockify, "open_client", return_value=(api, self.ident, "api-key")), \
+             mock.patch.object(clockify, "snapshot", return_value={"ok": True, "configured": True}):
+            return clockify.cmd_sync_pending(clockify.build_parser().parse_args(["sync-pending"] + argv))
+
+    # ---- Finding 1: consent bound to the displayed op and conflict state ------------------------
+
+    def test_stale_conflict_token_is_refused_and_changes_nothing(self):
+        self._enqueue_unconfirmed()
+        api = FakeClockify([self._match("srv-1")])
+        self.assertTrue(self._flush(api)["conflict"])
+        stale = self._shown()
+        # The conflict changes after the panel rendered it (another candidate appears and is listed).
+        api.entries["srv-2"] = self._match("srv-2")
+        self.assertTrue(self._flush(api)["conflict"])
+        self.assertNotEqual(self._shown()[1], stale[1])
+        before = self._pending()
+        api.calls.clear()
+        for kw in ({"user_retry": True}, {"adopt_entry_id": "srv-1"}):
+            res = self._answer(api, stale, **kw)
+            self.assertTrue(res["staleAnswer"], msg=kw)
+            self.assertEqual(res["error"], clockify.CONFLICT_CHANGED_MSG)
+            self.assertEqual(api.calls, [], msg=kw)  # refused before any request
+            self.assertEqual(self._pending(), before, msg=kw)
+        self.assertEqual(clockify.load_confirmed_ids("w1", "u1", self.fp), {})
+        # The panel payload keeps showing the real conflict with the current token.
+        res = self._sync_cli(api, ["--user-retry", "--expected-op", stale[0], "--conflict-token", stale[1]])
+        self.assertEqual(res["httpStatus"], 409)
+        self.assertEqual(res["pendingConflict"], before[0]["conflict"])
+        self.assertEqual(res["pendingConflictToken"], self._shown()[1])
+        self.assertIn("changed since it was shown", res["error"])
+        # Answering with the current token works.
+        self.assertEqual(self._answer(api, self._shown(), adopt_entry_id="srv-2")["remaining"], 0)
+
+    def test_answer_for_a_different_head_op_is_refused(self):
+        self._enqueue_unconfirmed("m1", "local:m1")
+        api = FakeClockify([self._match("srv-1")])
+        self.assertTrue(self._flush(api)["conflict"])
+        shown_m1 = self._shown()
+        # m1 is resolved elsewhere (another panel adopted it) and a new conflict op takes the head.
+        self.assertEqual(self._answer(api, shown_m1, adopt_entry_id="srv-1")["remaining"], 0)
+        self._enqueue_unconfirmed("m2", "local:m2")
+        api.entries["srv-3"] = self._match("srv-3")
+        self.assertTrue(self._flush(api)["conflict"])
+        before = self._pending()
+        api.calls.clear()
+        res = self._answer(api, shown_m1, user_retry=True)
+        self.assertTrue(res["staleAnswer"])
+        self.assertEqual(api.calls, [])
+        self.assertEqual(self._pending(), before)
+
+    def test_clear_is_bound_to_the_queue_shown(self):
+        self._enqueue_unconfirmed()
+        api = FakeClockify([self._match("srv-1")])
+        self.assertTrue(self._flush(api)["conflict"])
+        token = clockify.pending_queue_token()
+        payload = clockify.apply_pending_overlay({"workspaceId": "w1", "userId": "u1"}, clockify.load_config(), self.fp)
+        self.assertEqual(payload["pendingQueueToken"], token)
+        self._enqueue_unconfirmed("m2", "local:m2")  # queue grows after the panel rendered it
+        with mock.patch.object(clockify, "resolve_auth", return_value=("k1", None, "api-key")):
+            with self.assertRaises(clockify.ApiError) as ctx:
+                clockify.cmd_clear_pending(clockify.build_parser().parse_args(["clear-pending", "--queue-token", token]))
+            self.assertEqual(ctx.exception.code, 409)
+            self.assertEqual(len(self._pending()), 2)
+            clockify.cmd_clear_pending(clockify.build_parser().parse_args(["clear-pending", "--queue-token", clockify.pending_queue_token()]))
+        self.assertEqual(self._pending(), [])
+
+    def test_panel_binds_answers_to_the_shown_token_and_rearms(self):
+        service = (PLUGIN_DIR / "Service.qml").read_text(encoding="utf-8")
+        panel = (PLUGIN_DIR / "Panel.qml").read_text(encoding="utf-8")
+        self.assertIn('"--expected-op", pendingConflictOpId, "--conflict-token", pendingConflictToken', service)
+        self.assertIn('"clear-pending", "--queue-token", pendingQueueToken', service)
+        self.assertIn("onPendingConflictTokenChanged: _disarmPendingActions()", service)
+        self.assertIn("onTriggered: root.pendingActionArmed = true", service)
+        self.assertGreaterEqual(panel.count("clockify.pendingActionArmed"), 3)
+        self.assertIn("clockify.pendingCandidatesMore === 0 ? clockify.pendingCandidates : []", panel)
+
+    # ---- Finding 2: revalidate the chosen entry and the full candidate set --------------------------
+
+    def test_adopt_refused_when_the_chosen_entry_changed_since_shown(self):
+        self._enqueue_unconfirmed()
+        api = FakeClockify([self._match("srv-1")])
+        self.assertTrue(self._flush(api)["conflict"])
+        shown = self._shown()
+        stored = self._pending()[0]["createCandidates"][0]
+        self.assertEqual(stored["fingerprint"], {"description": "Standup", "start": self.BODY["start"], "end": self.BODY["end"],
+                                                 "projectId": "", "taskId": "", "tagIds": [], "billable": False})
+        for field, value in (("description", "Standup (edited)"), ("projectId", "p2"), ("tagIds", ["g1"]), ("billable", True)):
+            api.entries["srv-1"] = dict(self._match("srv-1"), **{field: value})
+            api.calls.clear()
+            res = self._answer(api, shown, adopt_entry_id="srv-1")
+            self.assertTrue(res["conflict"], msg=field)
+            self.assertIn("changed since they were shown", res["error"], msg=field)
+            self.assertEqual(api.writes(), [], msg=field)
+            self.assertEqual(clockify.load_confirmed_ids("w1", "u1", self.fp), {}, msg=field)
+            self.assertEqual(self._pending()[0]["createCandidates"], [], msg=field)  # re-listed
+            api.entries["srv-1"] = self._match("srv-1")
+            self.assertTrue(self._flush(api)["conflict"])
+            shown = self._shown()
+        # Even a change the matcher would not see is caught by the stored fingerprint.
+        self.assertFalse(clockify._same_candidates(
+            [dict(stored, fingerprint=dict(stored["fingerprint"], description="x"))], [stored]))
+        self.assertEqual(self._answer(api, shown, adopt_entry_id="srv-1")["remaining"], 0)
+
+    def test_new_candidate_beyond_display_limit_before_retry_means_no_post(self):
+        self._enqueue_unconfirmed()
+        api = FakeClockify([self._match("srv-%d" % i) for i in range(1, clockify.MAX_CREATE_CANDIDATES + 1)])
+        self.assertTrue(self._flush(api)["conflict"])
+        shown = self._shown()
+        payload = clockify.apply_pending_overlay({"workspaceId": "w1", "userId": "u1"}, clockify.load_config(), self.fp)
+        self.assertEqual(len(payload["pendingCandidates"]), clockify.MAX_CREATE_CANDIDATES)
+        self.assertEqual(payload["pendingCandidatesMore"], 0)
+        api.entries["srv-99"] = self._match("srv-99")  # one more appears beyond the display limit
+        api.calls.clear()
+        res = self._answer(api, shown, user_retry=True)
+        self.assertTrue(res["conflict"])
+        self.assertEqual(api.writes(), [])
+        self.assertIn("+1 more", res["error"])
+        op = self._pending()[0]
+        self.assertEqual(len(op["createCandidates"]), clockify.MAX_CREATE_CANDIDATES + 1)  # full list stored
+        payload = clockify.apply_pending_overlay({"workspaceId": "w1", "userId": "u1"}, clockify.load_config(), self.fp)
+        self.assertEqual(len(payload["pendingCandidates"]), clockify.MAX_CREATE_CANDIDATES)
+        self.assertEqual(payload["pendingCandidatesMore"], 1)
+        # While more exist than can be listed, neither retry nor adopt is honoured, even with a fresh token.
+        for kw in ({"user_retry": True}, {"adopt_entry_id": "srv-1"}):
+            res = self._answer(api, self._shown(), **kw)
+            self.assertTrue(res["conflict"], msg=kw)
+            self.assertEqual(api.writes(), [], msg=kw)
+        # The user removes the extra copies on Clockify: re-listed first, then a retry re-sends once.
+        for i in list(range(2, clockify.MAX_CREATE_CANDIDATES + 1)) + [99]:
+            del api.entries["srv-%d" % i]
+        self.assertTrue(self._answer(api, self._shown(), user_retry=True)["conflict"])
+        self.assertEqual(api.writes(), [])
+        res = self._answer(api, self._shown(), user_retry=True)
+        self.assertEqual(res["remaining"], 0, msg=res)
+        self.assertEqual([c[0] for c in api.writes()], ["POST"])
+
+    def test_full_result_page_means_candidates_may_be_missing_and_blocks_answers(self):
+        self._enqueue_unconfirmed()
+        api = FakeClockify([self._match("srv-1")])
+        filler = [{"id": "other-%d" % i, "description": "Other", "timeInterval": {"start": self.BODY["start"], "end": self.BODY["end"]}}
+                  for i in range(clockify.CANDIDATE_PAGE_SIZE)]
+        api.hooks["GET"] = lambda m, path, body, params: (
+            [self._match("srv-1")] + filler if path.endswith("/user/u1/time-entries") and "in-progress" not in (params or {}) else None)
+        self.assertTrue(self._flush(api)["conflict"])
+        self.assertTrue(self._pending()[0]["createCandidatesTruncated"])
+        for kw in ({"user_retry": True}, {"adopt_entry_id": "srv-1"}):
+            res = self._answer(api, self._shown(), **kw)
+            self.assertTrue(res["conflict"], msg=kw)
+            self.assertIn("too many matching entries", res["error"])
+        self.assertEqual(api.writes(), [])
+
+    def test_retry_happy_path_resends_once_when_nothing_changed(self):
+        self._enqueue_unconfirmed()
+        api = FakeClockify([self._match("srv-1")])
+        self.assertTrue(self._flush(api)["conflict"])
+        res = self._answer(api, self._shown(), user_retry=True)
+        self.assertEqual(res["remaining"], 0, msg=res)
+        self.assertEqual([c[0] for c in api.writes()], ["POST"])
+        self.assertIn("srv-1", api.entries)
 
 
 if __name__ == "__main__":
