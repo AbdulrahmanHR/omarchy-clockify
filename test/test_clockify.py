@@ -4269,5 +4269,113 @@ class V138RaceTests(unittest.TestCase):
         self.assertIn("srv-1", api.entries)
 
 
+class V139SnapshotTests(unittest.TestCase):
+    """v1.3.9: every pending field of a payload, including the Clear and conflict tokens, comes from
+    one read of pending.json, so a concurrent enqueue can never pair an old display with a new token."""
+
+    setUp = V135RaceTests.setUp
+    tearDown = V135RaceTests.tearDown
+    _seed_cache = V135RaceTests._seed_cache
+    _pending = V135RaceTests._pending
+    _flush = V135RaceTests._flush
+    BODY = V137RaceTests.BODY
+
+    def _enqueue(self, op_id):
+        clockify.enqueue_pending_op(clockify.load_config(), self.ident, self.fp, {
+            "opId": op_id, "kind": "add-manual", "localId": "local:" + op_id, "body": dict(self.BODY, description=op_id),
+            "queuedAt": "2026-12-04T09:00:00Z"})
+
+    def _racing_reader(self):
+        """The first read of pending.json returns, then another process enqueues op m2 at once."""
+        real = clockify._read_pending_bytes
+        real_load = clockify.load_pending
+        reads = []
+
+        def _read():
+            raw = real()
+            reads.append(raw)
+            if len(reads) == 1:
+                with mock.patch.object(clockify, "load_pending", real_load):  # the other process's own read
+                    self._enqueue("m2")
+            return raw
+
+        return _read, reads
+
+    def _clear(self, token):
+        with mock.patch.object(clockify, "resolve_auth", return_value=("k1", None, "api-key")):
+            return clockify.cmd_clear_pending(clockify.build_parser().parse_args(["clear-pending", "--queue-token", token]))
+
+    def test_payload_and_tokens_come_from_one_read_and_clear_refuses_after_concurrent_enqueue(self):
+        builders = {
+            "cached-state overlay": lambda: clockify._cached_state_with_overlay(clockify.load_config(), self.ident, "api-key", self.fp),
+            "quota/pending attach (error payloads)": lambda: clockify._attach_quota_and_pending(
+                {"configured": True}, clockify.load_config(), "w1", "u1", self.fp),
+        }
+        for name, build in builders.items():
+            clockify.clear_pending()
+            self._seed_cache()
+            self._enqueue("m1")
+            displayed_bytes = clockify._read_pending_bytes()
+            reader, reads = self._racing_reader()
+            with mock.patch.object(clockify, "_read_pending_bytes", side_effect=reader), \
+                 mock.patch.object(clockify, "load_pending", side_effect=AssertionError("second read of pending.json")):
+                payload = build()
+            self.assertEqual(len(reads), 1, msg=name)  # exactly one read for all pending fields
+            self.assertEqual(payload["pendingCount"], 1, msg=name)  # the list as read: m1 only
+            self.assertEqual(payload["pendingQueueToken"], clockify._queue_token_of(displayed_bytes), msg=name)
+            self.assertNotEqual(payload["pendingQueueToken"], clockify.pending_queue_token(), msg=name)
+            self.assertEqual(len(self._pending()), 2, msg=name)  # m2 landed concurrently
+            with self.assertRaises(clockify.ApiError, msg=name) as ctx:
+                self._clear(payload["pendingQueueToken"])
+            self.assertEqual(ctx.exception.code, 409)
+            self.assertEqual([o["opId"] for o in self._pending()], ["m1", "m2"], msg=name)  # unseen m2 kept
+            # A payload built after the enqueue shows both, and its token clears exactly that queue.
+            fresh = build()
+            self.assertEqual(fresh["pendingCount"], 2, msg=name)
+            self._clear(fresh["pendingQueueToken"])
+            self.assertEqual(self._pending(), [], msg=name)
+
+    def test_conflict_token_and_candidates_come_from_the_same_read_as_the_conflict(self):
+        clockify.enqueue_pending_op(clockify.load_config(), self.ident, self.fp, {
+            "opId": "m1", "kind": "add-manual", "localId": "local:m1", "body": dict(self.BODY), "createAmbiguous": True,
+            "preexistingIds": [], "checkpointAt": "2026-12-04T09:00:00Z", "queuedAt": "2026-12-04T09:00:00Z"})
+        api = FakeClockify([{"id": "srv-1", "description": "Standup", "billable": False, "tagIds": [],
+                             "timeInterval": {"start": self.BODY["start"], "end": self.BODY["end"]}}])
+        self.assertTrue(self._flush(api)["conflict"])
+        self._seed_cache()
+        shown_op = clockify._conflict_op(self._pending())
+        real = clockify._read_pending_bytes
+        calls = []
+
+        def _read():
+            raw = real()
+            calls.append(1)
+            if len(calls) == 1:  # the conflict changes right after the panel's read
+                api.entries["srv-2"] = dict(api.entries["srv-1"], id="srv-2")
+                self._flush(api)
+            return raw
+
+        with mock.patch.object(clockify, "_read_pending_bytes", side_effect=_read):
+            payload = clockify._cached_state_with_overlay(clockify.load_config(), self.ident, "api-key", self.fp)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(payload["pendingConflict"], shown_op["conflict"])
+        self.assertEqual(payload["pendingConflictToken"], clockify.conflict_token(shown_op))
+        self.assertEqual([c["id"] for c in payload["pendingCandidates"]], ["srv-1"])
+        # That (now stale) token is refused: the answer cannot apply to the changed conflict.
+        res = clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", adopt_entry_id="srv-1",
+                                     expected_op=payload["pendingConflictOpId"], conflict_token_arg=payload["pendingConflictToken"])
+        self.assertTrue(res["staleAnswer"])
+        self.assertEqual(api.writes(), [])
+
+    def test_clear_with_empty_token_never_drops_a_queue_the_panel_did_not_show(self):
+        self._enqueue("m1")
+        with mock.patch.object(clockify, "resolve_auth", return_value=("k1", None, "api-key")):
+            clockify.cmd_clear_pending(clockify.build_parser().parse_args(["clear-pending", "--queue-token", ""]))
+        self.assertEqual(len(self._pending()), 1)
+        # Another identity's queue is not displayed for this scope, so no token is issued for it.
+        ops, token = clockify.pending_snapshot("w1", "someone-else", self.fp)
+        self.assertEqual((ops, token), ([], ""))
+
+
 if __name__ == "__main__":
     unittest.main()

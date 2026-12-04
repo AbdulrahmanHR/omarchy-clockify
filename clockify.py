@@ -25,6 +25,7 @@ import re
 import socket
 import ssl
 import sys
+import threading
 import time
 import urllib.parse
 import uuid
@@ -145,15 +146,30 @@ def save_config(config):
     _write_private_json(config_path(), config, indent=2)
 
 
+_STATE_LOCK_HELD = threading.local()
+
+
 @contextmanager
 def _state_lock():
-    """Serialize config/cache read-modify-write across concurrent helper processes."""
+    """Serialize config/cache read-modify-write across concurrent helper processes.
+    Re-entrant within one thread (a nested flock on a second descriptor would self-deadlock)."""
+    if getattr(_STATE_LOCK_HELD, "depth", 0):
+        _STATE_LOCK_HELD.depth += 1
+        try:
+            yield
+        finally:
+            _STATE_LOCK_HELD.depth -= 1
+        return
     lock_path = config_path().with_name("clockify.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        _STATE_LOCK_HELD.depth = 1
+        try:
+            yield
+        finally:
+            _STATE_LOCK_HELD.depth = 0
     finally:
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)
@@ -392,8 +408,42 @@ def quota_status(workspace_id, config, now_ts=None):
     }
 
 
+def _read_pending_bytes():
+    try:
+        return pending_path().read_bytes()
+    except OSError:
+        return b""
+
+
+def _queue_token_of(raw):
+    """Digest of one exact version of pending.json ("" when empty)."""
+    return hashlib.sha256(raw).hexdigest()[:32] if raw and raw.strip() else ""
+
+
+def _scoped_pending_ops(raw, workspace_id="", user_id="", auth_fingerprint=""):
+    try:
+        data = json.loads(raw.decode("utf-8")) if raw else {}
+    except (UnicodeDecodeError, ValueError):
+        data = {}
+    return _scope_pending_data(data if isinstance(data, dict) else {}, workspace_id, user_id, auth_fingerprint)
+
+
+def pending_snapshot(workspace_id="", user_id="", auth_fingerprint=""):
+    """One read of pending.json under the state lock -> (scoped ops, queue token). Every pending
+    field of a payload (list, count, conflict, conflict token, candidates, queue token) is derived
+    from this single read, so the Clear token always describes exactly the ops displayed with it.
+    The token is issued only when this scope displays ops ("" otherwise: nothing to clear)."""
+    with _state_lock():
+        raw = _read_pending_bytes()
+    ops = _scoped_pending_ops(raw, workspace_id, user_id, auth_fingerprint)
+    return ops, (_queue_token_of(raw) if ops else "")
+
+
 def load_pending(workspace_id="", user_id="", auth_fingerprint=""):
-    data = _read_json_dict(pending_path())
+    return _scope_pending_data(_read_json_dict(pending_path()), workspace_id, user_id, auth_fingerprint)
+
+
+def _scope_pending_data(data, workspace_id="", user_id="", auth_fingerprint=""):
     if not data or data.get("version") != CACHE_VERSION:
         return []
     ws = str(workspace_id or "").strip()
@@ -1518,8 +1568,7 @@ def snapshot(config, api, ident, full=False, auth_source="", start_date="", end_
     })
     if use_cache and not is_custom_range:
         save_cache(payload, expected_auth_sig=expected_auth_sig, auth_fingerprint=auth_fp)
-    apply_pending_overlay(payload, config, auth_fingerprint=auth_fp)
-    _attach_quota_and_pending(payload, config, ident.workspace_id, ident.user_id, auth_fp)
+    _overlay_and_attach(payload, config, ident.workspace_id, ident.user_id, auth_fp)
     return payload
 
 
@@ -1935,12 +1984,8 @@ def conflict_token(op):
 
 
 def pending_queue_token():
-    """Digest of the whole pending file, i.e. of everything Clear would drop ("" when empty)."""
-    try:
-        data = pending_path().read_bytes()
-    except OSError:
-        return ""
-    return hashlib.sha256(data).hexdigest()[:32] if data.strip() else ""
+    """Current token of the whole pending file (for Clear's check under the locks)."""
+    return _queue_token_of(_read_pending_bytes())
 
 
 def _pending_candidates(ops):
@@ -1953,7 +1998,7 @@ def _pending_candidates(ops):
     return out
 
 
-def _pending_conflict_fields(ops):
+def _pending_conflict_fields(ops, queue_token):
     op = _conflict_op(ops)
     cands = [c for c in ((op or {}).get("createCandidates") or []) if isinstance(c, dict)]
     more = max(0, len(cands) - MAX_CREATE_CANDIDATES)
@@ -1964,19 +2009,28 @@ def _pending_conflict_fields(ops):
         "pendingConflictToken": conflict_token(op) if op else "",
         "pendingCandidates": _pending_candidates(ops),
         "pendingCandidatesMore": more,
-        "pendingQueueToken": pending_queue_token(),
+        "pendingQueueToken": str(queue_token or ""),
     }
 
 
-def apply_pending_overlay(payload, config, auth_fingerprint=""):
-    ws_id = str(payload.get("workspaceId") or "").strip()
-    user_id = str(payload.get("userId") or "").strip()
-    fp = str(auth_fingerprint or "").strip() or _active_auth_fingerprint(config)
-    ops = load_pending(ws_id, user_id=user_id, auth_fingerprint=fp) if (ws_id and user_id and fp) else []
+def _apply_pending_fields(payload, ops, queue_token):
+    """All pending fields of a payload, from one snapshot (see pending_snapshot)."""
     payload["pendingCount"] = len(ops)
     payload["pendingSummary"] = _pending_summary_text(len(ops))
     payload["pendingConflict"] = _pending_conflict_text(ops)
-    payload.update(_pending_conflict_fields(ops))
+    payload.update(_pending_conflict_fields(ops, queue_token))
+
+
+def apply_pending_overlay(payload, config, auth_fingerprint="", snapshot=None):
+    """Overlay queued ops onto the payload. snapshot: (ops, queue_token) from pending_snapshot, so
+    the overlay and every pending field come from the same read; taken here when not given."""
+    ws_id = str(payload.get("workspaceId") or "").strip()
+    user_id = str(payload.get("userId") or "").strip()
+    fp = str(auth_fingerprint or "").strip() or _active_auth_fingerprint(config)
+    if snapshot is None:
+        snapshot = pending_snapshot(ws_id, user_id, fp) if (ws_id and user_id and fp) else ([], "")
+    ops, queue_token = snapshot
+    _apply_pending_fields(payload, ops, queue_token)
     if not ops or payload.get("rangeOnly"):
         return payload
 
@@ -2063,17 +2117,16 @@ def apply_pending_overlay(payload, config, auth_fingerprint=""):
     return payload
 
 
-def _attach_quota_and_pending(payload, config, workspace_id="", user_id="", auth_fingerprint=""):
+def _attach_quota_and_pending(payload, config, workspace_id="", user_id="", auth_fingerprint="", snapshot=None):
     ws_id = str(workspace_id or payload.get("workspaceId") or config.get("workspaceId") or "").strip()
     uid = str(user_id or payload.get("userId") or "").strip()
     fp = str(auth_fingerprint or "").strip() or _active_auth_fingerprint(config)
     payload.update(quota_status(ws_id, config))
-    if fp and (ws_id or uid or payload.get("configured")):
-        ops = load_pending(ws_id, user_id=uid, auth_fingerprint=fp)
-        payload["pendingCount"] = len(ops)
-        payload["pendingSummary"] = _pending_summary_text(len(ops))
-        payload["pendingConflict"] = _pending_conflict_text(ops)
-        payload.update(_pending_conflict_fields(ops))
+    if snapshot is not None:
+        _apply_pending_fields(payload, snapshot[0], snapshot[1])
+    elif fp and (ws_id or uid or payload.get("configured")):
+        ops, queue_token = pending_snapshot(ws_id, uid, fp)
+        _apply_pending_fields(payload, ops, queue_token)
     else:
         payload["pendingCount"] = int(payload.get("pendingCount") or 0)
         payload["pendingSummary"] = str(payload.get("pendingSummary") or "")
@@ -2083,6 +2136,17 @@ def _attach_quota_and_pending(payload, config, workspace_id="", user_id="", auth
         payload.setdefault("pendingConflictToken", "")
         payload.setdefault("pendingCandidatesMore", 0)
         payload.setdefault("pendingQueueToken", "")
+    return payload
+
+
+def _overlay_and_attach(payload, config, workspace_id, user_id, auth_fp):
+    """Pending overlay + quota/pending fields from ONE pending_snapshot (never two reads)."""
+    ws_id = str(workspace_id or "").strip()
+    uid = str(user_id or "").strip()
+    fp = str(auth_fp or "").strip() or _active_auth_fingerprint(config)
+    snap = pending_snapshot(ws_id, uid, fp) if (ws_id and uid and fp) else ([], "")
+    apply_pending_overlay(payload, config, auth_fingerprint=fp, snapshot=snap)
+    _attach_quota_and_pending(payload, config, ws_id, uid, fp, snapshot=snap)
     return payload
 
 
@@ -2102,8 +2166,7 @@ def _cached_state_with_overlay(config, ident, auth_source, auth_fp):
             "loadedStartDate": today_iso,
             "loadedEndDate": today_iso,
         })
-    apply_pending_overlay(payload, config, auth_fingerprint=auth_fp)
-    _attach_quota_and_pending(payload, config, ident.workspace_id, ident.user_id, auth_fp)
+    _overlay_and_attach(payload, config, ident.workspace_id, ident.user_id, auth_fp)
     return payload
 
 
@@ -3220,8 +3283,7 @@ def _pending_flush_incomplete_payload(config, api, ident, source, auth_fp, flush
     if flush_res.get("conflict"):
         payload["ok"] = False
         payload["httpStatus"] = 409
-        if not flush_res.get("staleAnswer"):
-            payload["pendingConflict"] = err_msg or str(payload.get("pendingConflict") or "")
+        # pendingConflict / its token stay as read from the one pending snapshot above.
         if synced > 0:
             payload["error"] = "Synced %d queued change%s, then paused: %s" % (
                 synced,
@@ -3322,8 +3384,7 @@ def fast_mutation_snapshot(
         "fetchedAt": utc_stamp(moment),
     })
     save_cache(payload, expected_auth_sig=expected_auth_sig, auth_fingerprint=auth_fp)
-    apply_pending_overlay(payload, config, auth_fingerprint=auth_fp)
-    _attach_quota_and_pending(payload, config, ident.workspace_id, ident.user_id, auth_fp)
+    _overlay_and_attach(payload, config, ident.workspace_id, ident.user_id, auth_fp)
     return payload
 
 
@@ -3579,8 +3640,7 @@ def cmd_status(args):
         fp = _credential_fingerprint(cred, source)
         cached_payload = _payload_from_cache(config, source, fp)
         if cached_payload is not None:
-            apply_pending_overlay(cached_payload, config, auth_fingerprint=fp)
-            _attach_quota_and_pending(cached_payload, config, cached_payload.get("workspaceId"), cached_payload.get("userId"), fp)
+            _overlay_and_attach(cached_payload, config, cached_payload.get("workspaceId"), cached_payload.get("userId"), fp)
             return cached_payload
     api, ident, source = open_client(config, force_identity=bool(args.full))
     if not api:
@@ -5250,9 +5310,14 @@ def cmd_clear_pending(args):
     with _sync_lock():
         with _state_lock():
             # --queue-token: the panel's Clear drops only the queue it showed; a changed queue is refused.
-            if expected_queue is not None and str(expected_queue) != pending_queue_token():
-                raise ApiError("Queued changes changed since they were shown — nothing was cleared; review them again", 409)
-            clear_pending()
+            if expected_queue is not None:
+                current = pending_queue_token()
+                if not str(expected_queue):
+                    current = None  # the panel showed no queued changes: nothing of this queue to clear
+                elif str(expected_queue) != current:
+                    raise ApiError("Queued changes changed since they were shown — nothing was cleared; review them again", 409)
+            if expected_queue is None or current is not None:
+                clear_pending()
     cred, _, source = resolve_auth(config)
     if not cred:
         payload = unconfigured(config, note="Cleared local pending queue")
