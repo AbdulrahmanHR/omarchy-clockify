@@ -5,9 +5,8 @@ import qs.Commons as Commons
 import qs.Ui
 
 // Copy of the Omarchy shell's Ui/NumberField.qml (MIT) for io.github.abdulrahmanhr.clockify.
-// The only change: the editable text input caps its length and routes its paste paths
-// (Ctrl+V / Shift+Insert, middle-click) through the bounded, asynchronous clipboard read
-// instead of Qt's synchronous native paste.
+// The only change: the SpinBox's editable input is a SingleLineEdit (a TextEdit) instead of
+// a TextInput, so it never reads the clipboard on its own, and its pastes are bounded.
 
 Column {
   id: root
@@ -76,21 +75,53 @@ Column {
       }
     }
 
-    contentItem: TextInput {
-      text: spin.displayText
+    // A SingleLineEdit (TextEdit) instead of the shell's TextInput: a writable
+    // TextInput reads the whole clipboard offer on every clipboard change on
+    // Qt 6.11/6.12.0. Only digits (and "-" when negative values are allowed)
+    // are accepted; Enter or leaving the field commits the clamped value.
+    contentItem: SingleLineEdit {
+      id: numberEdit
       font: spin.font
-      color: root.foreground
+      foreground: root.foreground
       selectionColor: Style.selectionFillFor(root.foreground, root.accent)
-      selectedTextColor: root.foreground
       horizontalAlignment: Qt.AlignHCenter
-      verticalAlignment: Qt.AlignVCenter
       readOnly: !spin.editable
-      validator: spin.validator
       inputMethodHints: Qt.ImhFormattedNumbersOnly
       maximumLength: 9
-      Keys.onPressed: function(event) { numberPaste.handleKey(event) }
+      rejectPattern: root.from < 0 ? /[^0-9-]/ : /[^0-9]/
 
-      BoundedPaste { id: numberPaste }
+      function commit() {
+        var v = parseInt(numberEdit.text, 10)
+        if (isNaN(v)) {
+          numberEdit.text = spin.displayText
+          return
+        }
+        v = Math.max(root.from, Math.min(root.to, v))
+        if (v !== spin.value) {
+          spin.value = v
+          root.modified(v)
+        }
+        if (numberEdit.text !== spin.displayText) numberEdit.text = spin.displayText
+      }
+      function stepBy(up) {
+        numberEdit.commit()
+        var before = spin.value
+        if (up) spin.increase()
+        else spin.decrease()
+        if (spin.value !== before) root.modified(spin.value)
+      }
+
+      Component.onCompleted: numberEdit.text = spin.displayText
+      Connections {
+        target: spin
+        function onDisplayTextChanged() {
+          if (numberEdit.text !== spin.displayText) numberEdit.text = spin.displayText
+        }
+      }
+      onAccepted: numberEdit.commit()
+      onActiveFocusChanged: if (!activeFocus) numberEdit.commit()
+      Keys.onUpPressed: function(event) { event.accepted = true; numberEdit.stepBy(true) }
+      Keys.onDownPressed: function(event) { event.accepted = true; numberEdit.stepBy(false) }
     }
   }
 }

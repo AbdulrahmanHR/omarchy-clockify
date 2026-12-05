@@ -259,21 +259,46 @@ class BoundedFieldWiringTests(unittest.TestCase):
             head = panel[m.end():m.end() + 120]
             self.assertRegex(head, r"maximumLength: \d+", head)
 
-    def test_only_bounded_components_declare_raw_inputs(self):
+    def test_no_text_input_anywhere_in_the_plugin(self):
+        # A writable TextInput (the base of every Controls TextField and SpinBox input) reads
+        # the whole clipboard offer on each clipboard change on Qt 6.11/6.12.0. The only text
+        # input is SingleLineEdit, a TextEdit.
         for name in self.QML:
             src = self.read(name)
-            for raw in ("TextInput", "TextEdit", "TextArea", "SearchField"):
-                found = re.findall(r"(?<![\w.])%s\s*\{" % raw, src)
-                if name == "BoundedNumberField.qml" and raw == "TextInput":
-                    self.assertEqual(len(found), 1)
-                    continue
-                self.assertEqual(found, [], "%s in %s" % (raw, name))
-            fields = re.findall(r"(?<![\w.])TextField\s*\{", src)
-            self.assertEqual(len(fields), 1 if name == "BoundedTextField.qml" else 0, name)
+            for raw in ("TextInput", "TextField", "TextArea", "SearchField", "ComboBox", "FilterInput",
+                        "SearchableDropdown", "MultiSelect", "NumberField"):
+                self.assertEqual(re.findall(r"(?<![\w.])%s\s*\{" % raw, src), [], "%s in %s" % (raw, name))
+            edits = re.findall(r"(?<![\w.])TextEdit\s*\{", src)
+            self.assertEqual(len(edits), 1 if name == "SingleLineEdit.qml" else 0, name)
+            spins = re.findall(r"(?<![\w.])(?:QQC\.)?SpinBox\s*\{", src)
+            if name == "BoundedNumberField.qml":
+                self.assertEqual(len(spins), 1)
+                self.assertIn("contentItem: SingleLineEdit {", src)
+            else:
+                self.assertEqual(spins, [], name)
+        self.assertRegex(self.read("BoundedTextField.qml"), r"\nSingleLineEdit \{")
+        single = self.read("SingleLineEdit.qml")
+        self.assertRegex(single, r"\nTextEdit \{")
+        self.assertIn("textFormat: TextEdit.PlainText", single)
 
-    def test_bounded_text_field_closes_every_native_paste_path(self):
-        src = self.read("BoundedTextField.qml")
-        self.assertIn("Keys.onPressed: function(event) { paster.handleKey(event) }", src)
+    def test_shell_controls_the_panel_uses_have_no_text_input(self):
+        ui = Path("/usr/share/omarchy/shell/Ui")
+        if not ui.is_dir():
+            self.skipTest("Omarchy shell not installed")
+        used = set()
+        for name in self.QML:
+            used.update(re.findall(r"(?<![\w.])([A-Z]\w+)\s*\{", self.read(name)))
+        shell_types = sorted(t for t in used if (ui / (t + ".qml")).exists())
+        self.assertIn("Button", shell_types)
+        for t in shell_types:
+            src = (ui / (t + ".qml")).read_text(encoding="utf-8")
+            for raw in ("TextInput", "TextField", "TextEdit", "TextArea", "SearchField", "SpinBox", "ComboBox",
+                        "FilterInput", "SearchableDropdown", "MultiSelect", "NumberField"):
+                self.assertEqual(re.findall(r"(?<![\w.])%s\s*\{" % raw, src), [], "%s in shell %s" % (raw, t))
+
+    def test_single_line_edit_closes_every_native_paste_path(self):
+        src = self.read("SingleLineEdit.qml")
+        self.assertIn("if (paster.handleKey(event)) return", src)
         self.assertIn("QQC.ContextMenu.menu: editMenu", src)
         paste_item = re.search(r'text: "Paste"\s*\n\s*enabled: [^\n]*\n\s*onTriggered: ([^\n]*)', src)
         self.assertEqual(paste_item.group(1).strip(), "paster.request(false)")
@@ -284,29 +309,62 @@ class BoundedFieldWiringTests(unittest.TestCase):
         self.assertIn('"--max-bytes", String(paster.maxBytes)', paster)
         self.assertIn("Model.clipboardPasteResult", paster)
         for name in self.QML:
-            self.assertNotRegex(self.read(name), r"\.paste\(\)|clipboardText", name)
+            code = re.sub(r"//[^\n]*", "", self.read(name))
+            self.assertNotRegex(code, r"\.paste\(\)|clipboardText|mimeData", name)
 
     def test_vendored_dropdowns_and_number_field_use_the_bounded_input(self):
         for name in ("BoundedSearchableDropdown.qml", "BoundedMultiSelect.qml"):
             src = self.read(name)
             self.assertRegex(src, r"BoundedTextField \{\n\s*id: searchField\n\s*maximumLength: \d+", name)
-            self.assertIn("if (searchField.handlePasteKey(event)) return", src)
         num = self.read("BoundedNumberField.qml")
-        block = num[num.index("contentItem: TextInput {"):]
+        block = num[num.index("contentItem: SingleLineEdit {"):]
         self.assertIn("maximumLength: 9", block)
-        self.assertIn("Keys.onPressed: function(event) { numberPaste.handleKey(event) }", block)
-        self.assertIn("BoundedPaste { id: numberPaste }", block)
+        self.assertIn("rejectPattern:", block)
 
-    def test_qml_headless_paste_paths(self):
+    def run_qml_test(self, name):
         runner = shutil.which("qmltestrunner6") or "/usr/lib/qt6/bin/qmltestrunner"
         if not os.path.exists(runner):
             self.skipTest("Qt 6 qmltestrunner not installed")
         env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
         proc = subprocess.run([runner, "-import", str(PLUGIN_DIR / "test" / "qml" / "stubs"),
-                               "-input", str(PLUGIN_DIR / "test" / "qml" / "tst_bounded_paste.qml")],
+                               "-input", str(PLUGIN_DIR / "test" / "qml" / name)],
                               capture_output=True, text=True, env=env, timeout=120, check=False)
         self.assertEqual(proc.returncode, 0, proc.stdout[-4000:] + proc.stderr[-2000:])
         self.assertRegex(proc.stdout, r"Totals: \d+ passed, 0 failed")
+
+    def test_qml_headless_paste_paths(self):
+        self.run_qml_test("tst_bounded_paste.qml")
+
+    def test_qml_headless_single_line_inputs(self):
+        self.run_qml_test("tst_single_line.qml")
+
+
+@unittest.skipUnless(os.environ.get("CLOCKIFY_WAYLAND_PROBE") == "1",
+                     "set CLOCKIFY_WAYLAND_PROBE=1 (needs sway, wl-copy and Qt 6's qml tool)")
+class WaylandClipboardProbeTests(unittest.TestCase):
+    """On a private headless sway, another client offers a slow clipboard (one byte every
+    0.2 s for 6 s) while the plugin's fields exist. Set QT_ROOT to an extracted older Qt
+    (e.g. 6.12.0) to run the same probes on it."""
+
+    def probe(self, name):
+        proc = subprocess.run([str(PLUGIN_DIR / "test" / "wayland" / "run_probe.sh"),
+                               str(PLUGIN_DIR / "test" / "wayland" / name)],
+                              capture_output=True, text=True, timeout=60, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        values = dict(line.split("=", 1) for line in proc.stdout.split() if "=" in line)
+        return int(values["maxGapMs"]), int(values["reads"])
+
+    def test_plugin_fields_never_read_the_offer(self):
+        gap, reads = self.probe("probe_fields.qml")
+        self.assertEqual(reads, 0)
+        self.assertLess(gap, 500)
+
+    def test_control_text_input_on_an_affected_qt_does_read_it(self):
+        if not os.environ.get("QT_ROOT"):
+            self.skipTest("set QT_ROOT to an extracted Qt 6.11/6.12.0 to show the control stalling")
+        gap, reads = self.probe("probe_textinput.qml")
+        self.assertGreaterEqual(reads, 1)
+        self.assertGreater(gap, 3000)
 
 
 if __name__ == "__main__":

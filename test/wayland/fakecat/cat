@@ -1,0 +1,9 @@
+#!/bin/sh
+# Fake `cat` for wl-copy. wl-copy runs `cat` to store stdin in a temp file (stdout is
+# that file: behave like cat) and to serve each paste request (stdout is the reader's
+# pipe): log the request and trickle one byte every 0.2 s for $TRICKLE_SEC seconds,
+# i.e. a slow clipboard source that never finishes within a normal read.
+if [ $# -ne 0 ] || [ -f /proc/self/fd/1 ]; then exec /usr/bin/cat "$@"; fi
+echo "$(date +%s.%N) read-requested" >> "$SOURCE_LOG"
+end=$(( $(date +%s) + ${TRICKLE_SEC:-6} ))
+while [ "$(date +%s)" -lt "$end" ]; do printf x || exit 0; sleep 0.2; done

@@ -1140,7 +1140,7 @@ Panel {
                 password: true
                 placeholderText: "Paste Clockify API key"
                 foreground: root.foreground
-                font.family: root.fontFamily
+                font.family: "monospace" // equal-width cells under the password dots
                 enabled: !clockify.actionBusy
                 onAccepted: root.commitKey()
                 Keys.onEscapePressed: focus = false
@@ -3748,7 +3748,7 @@ Panel {
                 password: true
                 placeholderText: "Switch to Personal API Key (always-on + full edit)"
                 foreground: root.foreground
-                font.family: root.fontFamily
+                font.family: "monospace" // equal-width cells under the password dots
                 enabled: !clockify.actionBusy
                 onAccepted: root.commitSettingsKey()
                 Keys.onEscapePressed: focus = false

@@ -7,9 +7,9 @@ import qs.Commons as Commons
 import qs.Ui
 
 // Copy of the Omarchy shell's Ui/MultiSelect.qml (MIT) for io.github.abdulrahmanhr.clockify.
-// The only change: the popup's search field is a BoundedTextField, so its paste paths
-// (Ctrl+V / Shift+Insert, the context menu, middle-click) go through the bounded,
-// asynchronous clipboard read instead of Qt's synchronous native paste.
+// The only change: the popup's search field is a BoundedTextField, which is built on
+// TextEdit rather than TextInput (a writable TextInput reads the whole clipboard offer on
+// every clipboard change on Qt 6.11/6.12.0) and whose pastes are bounded and asynchronous.
 
 // Searchable multi-select dropdown. Trigger shape matches Dropdown /
 // SearchableDropdown; the popup shows a search field, an optional refresh
@@ -487,7 +487,6 @@ Item {
                 }
 
                 Keys.onPressed: function(event) {
-                  if (searchField.handlePasteKey(event)) return
                   if (event.key === Qt.Key_Escape) {
                     popup.close(); event.accepted = true
                   } else if (event.key === Qt.Key_Down) {
