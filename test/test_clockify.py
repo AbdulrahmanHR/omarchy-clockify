@@ -2765,7 +2765,7 @@ class AuthIsolationTests(unittest.TestCase):
             conn_to.request.assert_called_once()
 
         # 3. 502/503/504 on POST -> ambiguous=True; 429 on POST -> ambiguous=False
-        for status, exp_ambig in ((502, True), (503, True), (504, True), (429, False)):
+        for status, exp_ambig in ((500, True), (502, True), (503, True), (504, True), (524, True), (429, False), (400, False)):
             api_http = clockify.Api("k1", addresses=[addr1])
             conn_http = mock.MagicMock()
             conn_http.getresponse.return_value = _make_response(status, {"message": "err"})
@@ -5479,20 +5479,17 @@ class V1314TransitionArchiveTests(unittest.TestCase):
                 self.assertEqual(self._leftovers(), [])
                 self.assertEqual([(o["opId"], o.get("clearHeld")) for o in self._pending()], [("A", True), ("B", True)])
 
-    def test_write_that_fails_after_the_rename_took_effect_counts_as_committed(self):
+    def test_write_that_fails_after_the_rename_took_effect_counts_as_committed_once_durable(self):
         self._held_queue()
-        real_chmod = os.chmod
-        failed = []
+        real_save = clockify.save_config
 
-        def _chmod(path, mode, *a, **kw):
-            if Path(path) == clockify.config_path() and not failed:  # the transition's own config write
-                failed.append(path)
-                raise PermissionError(1, "Operation not permitted", str(path))
-            return real_chmod(path, mode, *a, **kw)
+        def _save(cfg, durable=False):  # rename takes effect, then the directory fsync fails once
+            with mock.patch.object(clockify, "_fsync_dir", side_effect=OSError(5, "Input/output error")):
+                return real_save(cfg, durable=durable)
 
         transitions, ident = self._transitions()
-        with self._offline(ident), mock.patch.object(clockify.os, "chmod", side_effect=_chmod):
-            transitions["switch"]()
+        with self._offline(ident), mock.patch.object(clockify, "save_config", side_effect=_save):
+            transitions["switch"]()  # the settle step fsyncs the config again; that succeeds
         self.assertEqual(clockify.load_config()["workspaceId"], "w2")
         self.assertFalse(clockify.pending_path().exists())  # discarded with the old workspace, as before
         self.assertFalse(any(p.exists() for p in clockify.clear_block_paths()))
@@ -5646,6 +5643,478 @@ class V1314TransitionArchiveTests(unittest.TestCase):
         self.assertEqual(res["synced"], 0)
         self.assertEqual(api.calls, [])
 
+
+
+class V1315DurabilityTests(unittest.TestCase):
+    """v1.3.15: transition recovery decides only from a positively read config and never deletes the
+    archived queue before the new config is durable; a write answered 2xx with an unreadable body is
+    an unconfirmed outcome; private files are never written through a link."""
+
+    setUp = V135RaceTests.setUp
+    tearDown = V135RaceTests.tearDown
+    _seed_cache = V135RaceTests._seed_cache
+    _pending = V135RaceTests._pending
+    _flush = V135RaceTests._flush
+    _run = V135RaceTests._run
+    _confirm_listed_candidate = V135RaceTests._confirm_listed_candidate
+    _enqueue = V1312ApprovedSetTests._enqueue
+    _clear = V1310QueueStoreTests._clear
+    _deny_unlink_of = staticmethod(V1310QueueStoreTests._deny_unlink_of)
+    _queue_a_b_and_fail_clear = V1312ApprovedSetTests._queue_a_b_and_fail_clear
+    _files = V1314TransitionArchiveTests._files
+    _leftovers = V1314TransitionArchiveTests._leftovers
+    _held_queue = V1314TransitionArchiveTests._held_queue
+    _transitions = V1314TransitionArchiveTests._transitions
+    _offline = V1314TransitionArchiveTests._offline
+    _recover_via_next_command = V1314TransitionArchiveTests._recover_via_next_command
+    _crash_during = V1314TransitionArchiveTests._crash_during
+    _assert_restored = V1314TransitionArchiveTests._assert_restored
+
+    # ---- Finding 1: recovery from a positively read config only ----------------------------------
+
+    def _crash_before_commit(self, name="switch"):
+        self._held_queue()
+        before = self._files()
+        self._crash_during(name, save_config=_Crash())
+        archive = clockify._archive_path(clockify.pending_path())
+        self.assertTrue(archive.exists())
+        return before, archive, archive.read_bytes()
+
+    def _assert_kept(self, archive, archived_bytes, result):
+        self.assertFalse(result["ok"], msg=result)
+        self.assertIn("could not be settled", result["error"])
+        self.assertIn("kept", result["error"])
+        self.assertEqual(archive.read_bytes(), archived_bytes)  # the only copy of the old queue
+        self.assertTrue(clockify.transition_manifest_path().exists())
+
+    def test_unreadable_config_during_recovery_keeps_the_archive(self):
+        before, archive, archived = self._crash_before_commit()
+        real_read = Path.read_bytes
+
+        def _read(path, *a, **kw):
+            if Path(path) == clockify.config_path():
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_read(path, *a, **kw)
+
+        with mock.patch.object(Path, "read_bytes", _read):
+            self._assert_kept(archive, archived, self._recover_via_next_command())
+            self._assert_kept(archive, archived, self._recover_via_next_command())  # still refused, still kept
+        self.assertTrue(self._recover_via_next_command()["ok"])  # readable again: settled from it
+        self._assert_restored(before)
+        self.assertEqual([o["opId"] for o in self._pending()], ["A", "B"])
+
+    def test_corrupt_config_during_recovery_keeps_the_archive(self):
+        before, archive, archived = self._crash_before_commit("set-key")
+        good = clockify.config_path().read_bytes()
+        clockify.config_path().write_text("{not json", encoding="utf-8")
+        self._assert_kept(archive, archived, self._recover_via_next_command())
+        clockify.config_path().write_bytes(good)
+        self.assertTrue(self._recover_via_next_command()["ok"])
+        self._assert_restored(before)
+
+    def test_missing_config_when_one_existed_keeps_the_archive(self):
+        _, archive, archived = self._crash_before_commit("clear-key")
+        clockify.config_path().unlink()
+        self._assert_kept(archive, archived, self._recover_via_next_command())
+
+    def test_config_with_neither_scope_keeps_the_archive(self):
+        _, archive, archived = self._crash_before_commit()
+        clockify.save_config({"apiKey": "k1", "workspaceId": "w1", "authEpoch": "someone-else"})
+        self._assert_kept(archive, archived, self._recover_via_next_command())
+
+    def test_transition_failing_while_unreadable_never_deletes_the_queue(self):
+        self._held_queue()
+        queue = clockify.pending_path().read_bytes()
+        real_save, real_read = clockify.save_config, Path.read_bytes
+        broken = []
+
+        def _save(cfg, durable=False):
+            broken.append(True)  # from here on the config cannot be read back
+            raise OSError(5, "Input/output error")
+
+        def _read(path, *a, **kw):
+            if broken and Path(path) == clockify.config_path():
+                raise OSError(5, "Input/output error", str(path))
+            return real_read(path, *a, **kw)
+
+        transitions, ident = self._transitions()
+        with self._offline(ident), mock.patch.object(clockify, "save_config", side_effect=_save), \
+             mock.patch.object(Path, "read_bytes", _read):
+            with self.assertRaises(clockify.PendingStoreError):
+                transitions["switch"]()
+        self.assertEqual(clockify._archive_path(clockify.pending_path()).read_bytes(), queue)
+        self.assertTrue(clockify.transition_manifest_path().exists())
+        self.assertTrue(self._recover_via_next_command()["ok"])  # readable again: old config, restored
+        self.assertEqual(clockify.pending_path().read_bytes(), queue)
+        self.assertEqual(self._leftovers(), [])
+
+    def test_directory_fsync_failure_keeps_the_archive_until_the_config_is_durable(self):
+        self._held_queue()
+        queue = clockify.pending_path().read_bytes()
+        real_save, real_fsync_dir = clockify.save_config, clockify._fsync_dir
+        failing = []
+
+        def _save(cfg, durable=False):
+            failing.append(True)  # every directory fsync fails from the config write on
+            return real_save(cfg, durable=durable)
+
+        def _fsync_dir(directory):
+            if failing:
+                raise OSError(5, "Input/output error")
+            return real_fsync_dir(directory)
+
+        transitions, ident = self._transitions()
+        with self._offline(ident), mock.patch.object(clockify, "save_config", side_effect=_save), \
+             mock.patch.object(clockify, "_fsync_dir", side_effect=_fsync_dir):
+            with self.assertRaises(clockify.PendingStoreError) as ctx:
+                transitions["switch"]()
+            self.assertIn("Could not confirm the new Clockify settings", str(ctx.exception))
+            self.assertEqual(clockify._archive_path(clockify.pending_path()).read_bytes(), queue)
+            self.assertTrue(clockify.transition_manifest_path().exists())
+            self.assertTrue(clockify.cache_path().exists())  # nothing cleaned up yet
+            self.assertFalse(self._recover_via_next_command()["ok"])  # still not durable: still kept
+            self.assertEqual(clockify._archive_path(clockify.pending_path()).read_bytes(), queue)
+        # fsync works again: the next command makes the new config durable, then discards the archive.
+        self.assertTrue(self._recover_via_next_command()["ok"])
+        self.assertEqual(clockify.load_config()["workspaceId"], "w2")
+        self.assertEqual(self._leftovers(), [])
+        self.assertFalse(clockify.pending_path().exists())
+
+    def test_directory_fsync_failure_while_setting_aside_changes_nothing(self):
+        self._held_queue()
+        before = self._files()
+        real = clockify._fsync_dirs
+        calls = []
+
+        def _fsync_dirs(paths):
+            calls.append(True)
+            if len(calls) == 1:  # the fsync after renaming the queue files to archives
+                raise OSError(5, "Input/output error")
+            return real(paths)
+
+        transitions, ident = self._transitions()
+        with self._offline(ident), mock.patch.object(clockify, "_fsync_dirs", side_effect=_fsync_dirs):
+            with self.assertRaises(clockify.PendingStoreError) as ctx:
+                transitions["set-key"]()
+        self.assertIn("nothing was changed", str(ctx.exception))
+        self.assertEqual(self._files(), before)
+        self.assertEqual(self._leftovers(), [])
+
+    def test_durable_write_raises_when_the_directory_fsync_fails(self):
+        target = clockify.config_path().with_name("probe.json")
+        with mock.patch.object(clockify.os, "fsync", side_effect=[None, OSError(5, "Input/output error")]):
+            with self.assertRaises(OSError):
+                clockify._write_private_json(target, {"a": 1}, durable=True)
+
+    # ---- Finding 2: a 2xx with an unreadable body is unconfirmed ---------------------------------
+
+    def test_decode_marks_unreadable_or_unexpected_write_answers_ambiguous(self):
+        for status, raw in ((200, "<html>proxy</html>"), (201, "{trunc"), (302, "")):
+            with self.subTest(status=status, raw=raw):
+                with self.assertRaises(clockify.ApiError) as ctx:
+                    clockify.Api._decode(status, raw, write=True)
+                self.assertTrue(ctx.exception.ambiguous)
+                self.assertNotIn(ctx.exception.code, (404, 409, 429))
+        with self.assertRaises(clockify.ApiError) as ctx:
+            clockify.Api._decode(200, "<html>", write=False)  # a read is simply retried / reported
+        self.assertFalse(ctx.exception.ambiguous)
+        self.assertIsNone(clockify.Api._decode(204, "", write=True))
+
+    def test_api_call_post_with_junk_2xx_body_is_ambiguous(self):
+        api = clockify.Api("k1", addresses=[(2, ("1.1.1.1", 443))])
+        conn = mock.MagicMock()
+        resp = mock.MagicMock()
+        resp.status = 201
+        resp.read.return_value = b"\xff\xfe<html>gateway</html>"
+        resp.getheader.return_value = None
+        conn.getresponse.return_value = resp
+        with mock.patch.object(api, "_open", return_value=conn), mock.patch.object(clockify, "record_workspace_request"):
+            for method in ("POST", "PUT", "DELETE", "PATCH"):
+                with self.subTest(method=method):
+                    with self.assertRaises(clockify.ApiError) as ctx:
+                        api.call(method, "/workspaces/w1/time-entries", body={"start": "2026-12-05T10:00:00Z"})
+                    self.assertTrue(ctx.exception.ambiguous)
+        self.assertEqual(conn.request.call_count, 4)  # each sent exactly once, never re-sent
+
+    @staticmethod
+    def _junk_after_commit(api):
+        orig = api.call
+
+        def _call(method, path, body=None, params=None, no_resend=False):
+            res = orig(method, path, body=body, params=params)  # Clockify commits the write ...
+            if method != "GET":
+                clockify.Api._decode(200, "<html>upstream</html>", write=True)  # ... the body is junk
+            return res
+
+        return orig, _call
+
+    def test_online_create_with_junk_2xx_keeps_the_checkpoint_and_never_reposts(self):
+        self._seed_cache()
+        api = FakeClockify()
+        orig, api.call = self._junk_after_commit(api)
+        res = self._run(api, ["add-manual", "--description", "Block", "--date", "2026-12-04", "--start", "08:00", "--end", "09:00"])
+        self.assertTrue(res["createUnconfirmed"], msg=res)
+        self.assertTrue(self._pending()[0]["createAmbiguous"])
+        api.call = orig
+        api.calls.clear()
+        res = self._flush(api)  # background sync: lists the match, sends nothing
+        self.assertTrue(res["conflict"], msg=res)
+        self.assertEqual(api.writes(), [])
+        self.assertEqual(self._confirm_listed_candidate(api, list(api.entries)[0])["remaining"], 0)
+        self.assertEqual(api.writes("POST"), [])
+        self.assertEqual(len(api.entries), 1)
+
+    def test_queued_create_replay_with_junk_2xx_stays_unconfirmed(self):
+        self._seed_cache()
+        body = {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T09:00:00Z", "description": "Q", "billable": False, "tagIds": []}
+        self._enqueue({"opId": "m1", "kind": "add-manual", "localId": "local:m1", "body": dict(body), "queuedAt": "2026-12-04T09:00:00Z"})
+        api = FakeClockify()
+        orig, api.call = self._junk_after_commit(api)
+        res = self._flush(api)
+        self.assertEqual(res["remaining"], 1)
+        self.assertEqual(len(api.writes("POST")), 1)
+        self.assertTrue(self._pending()[0]["createAmbiguous"])  # checkpoint kept, not cleared
+        api.call = orig
+        api.calls.clear()
+        res = self._flush(api)
+        self.assertTrue(res["conflict"], msg=res)
+        self.assertEqual(api.writes(), [])  # no second POST: the user decides
+
+    def test_edit_and_delete_with_junk_2xx_are_confirmed_by_reread(self):
+        entry = {"id": "e1", "description": "Old", "billable": False, "tagIds": [],
+                 "timeInterval": {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T09:00:00Z"}}
+        api = FakeClockify([entry])
+        orig, api.call = self._junk_after_commit(api)
+        body = clockify._entry_to_put_body(entry)
+        body["description"] = "New"
+        res = clockify._put_entry_confirmed(self.ident, api, "e1", body, "update entry")
+        self.assertEqual(res["description"], "New")
+        self.assertEqual(len(api.writes("PUT")), 1)  # confirmed by a GET, not re-sent
+        clockify._delete_entry_confirmed(self.ident, api, "e1", "delete entry")
+        self.assertEqual(len(api.writes("DELETE")), 1)
+        self.assertNotIn("e1", api.entries)
+
+    def test_edit_answered_2xx_without_the_entry_is_reread(self):
+        entry = {"id": "e1", "description": "Old", "billable": False, "tagIds": [],
+                 "timeInterval": {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T09:00:00Z"}}
+        api = FakeClockify([entry])
+        body = clockify._entry_to_put_body(entry)
+        body["description"] = "New"
+        orig = api.call
+
+        def _empty_put(method, path, body=None, params=None, no_resend=False):
+            res = orig(method, path, body=body, params=params)
+            return {} if method == "PUT" else res
+
+        api.call = _empty_put
+        res = clockify._put_entry_confirmed(self.ident, api, "e1", body, "update entry")
+        self.assertEqual(res["description"], "New")
+        self.assertEqual(len(api.writes("PUT")), 1)
+
+    def test_stop_with_junk_2xx_is_confirmed_by_reread(self):
+        running = {"id": "r1", "description": "Run", "billable": False, "tagIds": [],
+                   "timeInterval": {"start": "2026-12-04T11:00:00Z", "end": None}}
+        api = FakeClockify([running])
+        orig, api.call = self._junk_after_commit(api)
+        res = clockify.stop_running(self.ident, api, entry=dict(running), verified=True)
+        self.assertEqual(res["id"], "r1")
+        self.assertTrue(res["timeInterval"]["end"])
+        self.assertEqual(len(api.writes("PUT")), 1)
+
+    # ---- Finding 3: private files are never written through a link -------------------------------
+
+    def test_symlink_at_target_is_refused_and_its_destination_untouched(self):
+        victim = Path(self._tmp.name) / "victim.txt"
+        victim.write_text("unrelated data", encoding="utf-8")
+        for path in (clockify.config_path(), clockify.pending_path(), clockify.clear_block_paths()[0],
+                     clockify.transition_manifest_path()):
+            with self.subTest(path=path.name):
+                if os.path.lexists(path):
+                    path.unlink()
+                path.symlink_to(victim)
+                with self.assertRaises(OSError):
+                    clockify._write_private_json(path, {"apiKey": "secret"}, durable=True)
+                self.assertTrue(path.is_symlink())
+                self.assertEqual(victim.read_text(encoding="utf-8"), "unrelated data")
+                path.unlink()
+
+    def test_non_regular_target_is_refused(self):
+        target = clockify.pending_path()
+        target.mkdir()
+        with self.assertRaises(OSError):
+            clockify._write_private_json(target, {"ops": []})
+        self.assertTrue(target.is_dir())
+
+    def test_link_planted_at_the_old_predictable_temp_path_is_never_followed(self):
+        victim = Path(self._tmp.name) / "victim.txt"
+        victim.write_text("unrelated data", encoding="utf-8")
+        for path in (clockify.config_path(), clockify.pending_path()):
+            stale = path.with_name(path.name + ".tmp")
+            stale.symlink_to(victim)
+            clockify._write_private_json(path, {"apiKey": "secret"}, durable=True)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "unrelated data")
+            self.assertTrue(stale.is_symlink())
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"apiKey": "secret"})
+
+    def test_private_file_is_0600_regular_and_no_temp_is_left(self):
+        path = clockify.config_path()
+        old_umask = os.umask(0)
+        try:
+            clockify._write_private_json(path, {"apiKey": "secret"}, durable=True)
+        finally:
+            os.umask(old_umask)
+        info = os.lstat(path)
+        self.assertTrue(stat.S_ISREG(info.st_mode))
+        self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
+        self.assertEqual([p.name for p in path.parent.iterdir() if p.name.endswith(".tmp")], [])
+
+    def test_failed_write_removes_its_temp_file_and_keeps_the_old_file(self):
+        path = clockify.config_path()
+        old = path.read_bytes()
+        with mock.patch.object(clockify.json, "dump", side_effect=ValueError("boom")):
+            with self.assertRaises(ValueError):
+                clockify._write_private_json(path, {"apiKey": "secret"})
+        self.assertEqual(path.read_bytes(), old)
+        self.assertEqual([p.name for p in path.parent.iterdir() if p.name.endswith(".tmp")], [])
+
+    def test_lock_files_are_not_opened_through_a_link(self):
+        victim = Path(self._tmp.name) / "victim.txt"
+        victim.write_text("unrelated data", encoding="utf-8")
+        lock = clockify.config_path().with_name("clockify-sync.lock")
+        lock.symlink_to(victim)
+        with self.assertRaises(OSError):
+            with clockify._sync_lock():
+                pass
+        self.assertEqual(victim.read_text(encoding="utf-8"), "unrelated data")
+
+    # ---- Neighbours: other read-modify-writes decide only from a positively read file -----------
+
+    def test_damaged_queue_file_is_never_overwritten_by_an_enqueue_or_checkpoint(self):
+        self._seed_cache()
+        damaged = b'{"version": 1, "ops": [{"opId": "A"'  # truncated
+        clockify.pending_path().write_bytes(damaged)
+        op = {"opId": "N", "kind": "add-manual", "localId": "local:N", "queuedAt": "2026-12-04T09:00:00Z",
+              "body": {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T08:30:00Z", "description": "N"}}
+        with self.assertRaises(clockify.PendingStoreError) as ctx:
+            self._enqueue(op)
+        self.assertIn("NOT saved", str(ctx.exception))
+        self.assertEqual(clockify.pending_path().read_bytes(), damaged)
+        api = FakeClockify()
+        with self.assertRaises(clockify.ApiError):
+            self._run(api, ["add-manual", "--description", "Block", "--date", "2026-12-04", "--start", "08:00", "--end", "09:00"])
+        self.assertEqual(api.writes(), [])  # no checkpoint, so no POST
+        self.assertEqual(clockify.pending_path().read_bytes(), damaged)
+
+    def test_unreadable_queue_file_is_never_overwritten(self):
+        self._seed_cache()
+        self._enqueue({"opId": "A", "kind": "add-manual", "localId": "local:A", "queuedAt": "2026-12-04T09:00:00Z",
+                       "body": {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T08:30:00Z", "description": "A"}})
+        before = clockify.pending_path().read_bytes()
+        real_read = Path.read_bytes
+
+        def _read(path, *a, **kw):
+            if Path(path) == clockify.pending_path():
+                raise OSError(5, "Input/output error", str(path))
+            return real_read(path, *a, **kw)
+
+        with mock.patch.object(Path, "read_bytes", _read):
+            with self.assertRaises(clockify.PendingStoreError):
+                self._enqueue({"opId": "B", "kind": "add-manual", "localId": "local:B", "queuedAt": "2026-12-04T09:01:00Z",
+                               "body": {"start": "2026-12-04T09:00:00Z", "end": "2026-12-04T09:30:00Z", "description": "B"}})
+            self.assertIsNotNone(clockify.hold_queue_after_failed_clear())  # nothing it could not read is "held"
+        self.assertEqual(clockify.pending_path().read_bytes(), before)  # the queue was not rewritten
+        self.assertEqual([o["opId"] for o in self._pending()], ["A"])
+
+    def test_unreadable_settings_are_never_replaced_by_a_preferences_save(self):
+        good = clockify.config_path().read_bytes()
+        clockify.config_path().write_text('{"apiKey": "k1", "workspa', encoding="utf-8")
+        damaged = clockify.config_path().read_bytes()
+        with self.assertRaises(clockify.ApiError):
+            clockify.cmd_set_config(clockify.build_parser().parse_args(["set-config", "--pomodoro", "true"]))
+        self.assertFalse(clockify.update_config_guarded(None, {"defaultProjectId": "p1"}))
+        self.assertEqual(clockify.config_path().read_bytes(), damaged)
+        clockify.config_path().write_bytes(good)
+        clockify.cmd_set_config(clockify.build_parser().parse_args(["set-config", "--pomodoro", "true"]))
+        self.assertEqual(clockify.load_config()["apiKey"], "k1")
+        self.assertTrue(clockify.load_config()["pomodoroEnabled"])
+
+    def _op(self, oid):
+        return {"opId": oid, "kind": "add-manual", "localId": "local:" + oid, "queuedAt": "2026-12-04T09:00:00Z",
+                "body": {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T08:30:00Z", "description": oid}}
+
+    def test_queue_of_another_workspace_is_never_replaced_or_deleted(self):
+        self._seed_cache()
+        self._enqueue(self._op("A"))  # queued for w1
+        before = clockify.pending_path().read_bytes()
+        other = clockify.Identity("u1", "w2", "Tester")
+        with self.assertRaises(clockify.PendingStoreError) as ctx:
+            clockify.enqueue_pending_op(clockify.load_config(), other, self.fp, self._op("B"))
+        self.assertIn("another Clockify workspace", str(ctx.exception))
+        sig = clockify._auth_signature(clockify.load_config())
+        with self.assertRaises(clockify.PendingStoreError):
+            clockify._commit_pending_update("w2", "u1", self.fp, sig, completed_op_id="A")
+        with self.assertRaises(clockify.ApiError):
+            clockify._write_pending_ops_strict("w2", "u1", self.fp, sig, lambda ops: ops + [self._op("C")])
+        self.assertEqual(clockify.pending_path().read_bytes(), before)
+        self.assertEqual([o["opId"] for o in self._pending()], ["A"])
+
+    def test_pending_write_refused_while_a_transition_is_unsettled(self):
+        self._seed_cache()
+        self._enqueue(self._op("A"))
+        self._crash_during("switch", save_config=_Crash())
+        archive = clockify._archive_path(clockify.pending_path())
+        archived = archive.read_bytes()
+        # A process that passed recovery before the crash must not write a fresh queue now.
+        with self.assertRaises(clockify.PendingStoreError):
+            self._enqueue(self._op("B"))
+        self.assertFalse(clockify.pending_path().exists())
+        self.assertTrue(self._recover_via_next_command()["ok"])
+        self.assertEqual(clockify.pending_path().read_bytes(), archived)
+        self.assertEqual([o["opId"] for o in self._pending()], ["A"])
+
+    def test_missing_runtime_dir_does_not_block_transitions(self):
+        self._seed_cache()
+        self._enqueue(self._op("A"))
+        shutil.rmtree(Path(os.environ["XDG_RUNTIME_DIR"]))
+        transitions, ident = self._transitions()
+        with self._offline(ident):
+            transitions["switch"]()
+        self.assertEqual(clockify.load_config()["workspaceId"], "w2")
+        self.assertEqual(self._leftovers(), [])
+        self.assertTrue(self._recover_via_next_command()["ok"])
+
+    def test_enqueue_whose_rename_landed_but_fsync_failed_says_it_is_queued(self):
+        self._seed_cache()
+        real = clockify._fsync_dir
+        with mock.patch.object(clockify, "_fsync_dir", side_effect=OSError(5, "Input/output error")):
+            with self.assertRaises(clockify.PendingStoreError) as ctx:
+                self._enqueue(self._op("A"))
+        self.assertIn("is queued (do not enter it again)", str(ctx.exception))
+        self.assertNotIn("NOT saved", str(ctx.exception))
+        self.assertEqual([o["opId"] for o in self._pending()], ["A"])
+        self.assertIs(clockify._fsync_dir, real)
+
+    def test_v1_manifest_never_discards_on_a_config_without_a_new_generation(self):
+        _, archive, archived = self._crash_before_commit()
+        clockify.transition_manifest_path().write_text(json.dumps(
+            {"version": 1, "scope": {"authEpoch": "old-epoch", "workspaceId": "w1"}}))
+        clockify.save_config({"apiKey": "k1"})  # parses, but carries no generation at all
+        self._assert_kept(archive, archived, self._recover_via_next_command())
+        clockify.save_config({"apiKey": "k1", "workspaceId": "w1", "authEpoch": "new-epoch"})
+        self.assertTrue(self._recover_via_next_command()["ok"])  # a real new generation: committed
+        self.assertFalse(archive.exists())
+
+    def test_report_export_refuses_a_fifo_or_link_target(self):
+        fifo = Path(self._tmp.name) / "report.csv"
+        os.mkfifo(fifo)
+        ident = clockify.Identity("u1", "w1", "Tester")
+        args = clockify.build_parser().parse_args(["export-csv", "--output", str(fifo), "--overwrite"])
+        with mock.patch.object(clockify, "open_client", return_value=(mock.MagicMock(), ident, "api-key")), \
+             mock.patch.object(clockify, "snapshot", return_value={"ok": True, "recentEntries": []}), \
+             mock.patch.object(clockify, "remember_host"):
+            with self.assertRaises(clockify.ApiError) as ctx:
+                clockify.cmd_export_csv(args)
+        self.assertIn("not a regular file", str(ctx.exception))
 
 if __name__ == "__main__":
     unittest.main()

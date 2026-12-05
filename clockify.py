@@ -25,7 +25,9 @@ import os
 import re
 import socket
 import ssl
+import stat
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -154,30 +156,64 @@ def _read_json_dict(path):
     return data if isinstance(data, dict) else {}
 
 
+def _refuse_unsafe_target(path):
+    """Private state is only ever replaced as a regular file owned by this helper: a symbolic link or
+    anything that is not a regular file at the target is refused (nothing is written through it)."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(info.st_mode):
+        raise OSError(40, "Refusing to replace %s: it is a symbolic link" % path, str(path))
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(22, "Refusing to replace %s: it is not a regular file" % path, str(path))
+
+
+def _fsync_dir(directory):
+    """fsync a directory so renames/unlinks in it are durable. Raises OSError on any failure."""
+    dir_fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+class WriteNotDurable(OSError):
+    """The new file is in place (the rename took effect) but its directory could not be fsynced:
+    the write is visible now and may or may not survive a crash."""
+
+
 def _write_private_json(path, data, indent=2, durable=False):
-    """Atomically replace path (temp + rename); durable=True also fsyncs file and directory."""
+    """Atomically replace path with a fresh private file. The temporary file is created by mkstemp
+    in the same directory (unpredictable name, O_CREAT|O_EXCL, so it never opens an existing file or
+    follows a link) with mode 0600 from creation, then renamed over path. A target that is a symbolic
+    link or not a regular file is refused. durable=True fsyncs the file and its directory; any
+    failure raises OSError (the caller must not treat the write as committed)."""
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        json.dump(data, handle, indent=indent, sort_keys=True)
-        handle.write("\n")
-        if durable:
+    _refuse_unsafe_target(path)
+    descriptor, temporary = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            json.dump(data, handle, indent=indent, sort_keys=True)
+            handle.write("\n")
             handle.flush()
-            os.fsync(handle.fileno())
-    os.replace(temporary, path)
-    os.chmod(path, 0o600)
-    if durable:
+            if durable:
+                os.fsync(handle.fileno())
+        _refuse_unsafe_target(path)
+        os.replace(temporary, path)
+    except BaseException:
         try:
-            dir_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        except OSError:
-            return
-        try:
-            os.fsync(dir_fd)
+            os.unlink(temporary)
         except OSError:
             pass
-        finally:
-            os.close(dir_fd)
+        raise
+    if durable:
+        try:
+            _fsync_dir(path.parent)
+        except OSError as error:
+            raise WriteNotDurable(error.errno, "%s was replaced but not flushed to disk (%s)" % (path, error.strerror or error)) from error
 
 
 def load_config():
@@ -204,7 +240,7 @@ def _state_lock():
         return
     lock_path = config_path().with_name("clockify.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         _STATE_LOCK_HELD.depth = 1
@@ -242,7 +278,7 @@ def _sync_lock(timeout=None):
         return
     lock_path = config_path().with_name("clockify-sync.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         if timeout is None:
             fcntl.flock(fd, fcntl.LOCK_EX)
@@ -351,7 +387,11 @@ def update_config_guarded(expected_auth_sig, updates):
     if not updates:
         return True
     with _state_lock():
-        latest = load_config()
+        digest, latest, _ = _read_config_state()
+        if latest is None:
+            if digest != "":
+                return False  # never rewrite settings that could not be read (they hold the credential)
+            latest = {}
         if expected_auth_sig is not None and _auth_signature(latest) != expected_auth_sig:
             return False
         changed = False
@@ -585,6 +625,54 @@ def load_pending(workspace_id="", user_id="", auth_fingerprint=""):
     return _scope_pending_data(_read_json_dict(pending_path()), workspace_id, user_id, auth_fingerprint)
 
 
+def _read_pending_for_write():
+    """Positively read pending.json before a read-modify-write of it: {} when it does not exist.
+    A file that exists but cannot be read or parsed raises PendingStoreError, so a rewrite never
+    replaces queued changes it could not see (load_pending reads such a file as empty)."""
+    path = pending_path()
+    if os.path.lexists(transition_manifest_path()):
+        # An account change was interrupted after this process passed recovery: writing a fresh queue
+        # now would block restoring the archived one. The next command settles it first.
+        raise PendingStoreError("An interrupted account change is not settled yet; nothing was saved — try again", 0)
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return {}
+    except OSError as error:
+        raise PendingStoreError("Could not read the local queue file %s (%s); it was not changed" % (path, error), 0) from error
+    if not raw.strip():
+        return {}
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        data = None
+    if not isinstance(data, dict):
+        raise PendingStoreError(
+            "The local queue file %s is damaged (not a valid queue); it was not changed — move it aside to continue" % path, 0
+        )
+    return data
+
+
+def _load_pending_for_write(workspace_id, user_id, auth_fingerprint):
+    """Scoped ops for a read-modify-write. A queue that holds changes for another workspace, user or
+    credential is never replaced or deleted by this scope's write (refused instead); it is synced by
+    switching back, or discarded only by an explicit account / workspace change. Queues of another
+    format version or account generation were discarded by design and may be replaced."""
+    data = _read_pending_for_write()
+    ops = data.get("ops") if isinstance(data.get("ops"), list) else []
+    if ops and data.get("version") == CACHE_VERSION:
+        for key, want in (("workspaceId", workspace_id), ("userId", user_id), ("authFingerprint", auth_fingerprint)):
+            want = str(want or "").strip()
+            if want and str(data.get(key) or "") != want:
+                raise PendingStoreError(
+                    "The local queue holds %d unsent change%s for another Clockify workspace or account; nothing was "
+                    "saved — switch back to sync %s, or switch workspace / reconnect to discard %s"
+                    % (len(ops), "" if len(ops) == 1 else "s", "them" if len(ops) != 1 else "it", "them" if len(ops) != 1 else "it"),
+                    0,
+                )
+    return _scope_pending_data(data, workspace_id, user_id, auth_fingerprint)
+
+
 def _scope_pending_data(data, workspace_id="", user_id="", auth_fingerprint=""):
     if not data or data.get("version") != CACHE_VERSION:
         return []
@@ -616,7 +704,7 @@ def save_pending(ops, workspace_id, user_id, auth_fingerprint, expected_auth_sig
         latest_config = load_config()
         if expected_auth_sig is not None and _auth_signature(latest_config) != expected_auth_sig:
             return
-        prev_meta = _hold_meta(load_pending(ws_id, user_id=uid, auth_fingerprint=fp))
+        prev_meta = _hold_meta(_load_pending_for_write(ws_id, uid, fp))
         if not ops:
             clear_pending()
             return
@@ -682,6 +770,12 @@ def _write_pending_file(safe_pending, prev_meta=None):
         safe_pending["ops"], held_now, marker = _carry_clear_hold(prev_meta, list(safe_pending.get("ops") or []))
     try:
         _write_private_json(pending_path(), safe_pending, indent=None, durable=True)
+    except WriteNotDurable as error:
+        failure = PendingStoreError(
+            "The local queue file %s was updated but could not be flushed to disk (%s)" % (pending_path(), error), 0
+        )
+        failure.written = True  # the new queue is what is on disk now (and what the panel shows)
+        raise failure from error
     except OSError as error:
         raise PendingStoreError("Could not save the local queue file %s (%s)" % (pending_path(), error), 0) from error
     if held_now and not held_now <= marker:
@@ -717,35 +811,34 @@ def _archive_path(path):
 
 
 def _fsync_dirs(paths):
-    for directory in {Path(p).parent for p in paths}:
-        try:
-            dir_fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        except OSError:
-            continue
-        try:
-            os.fsync(dir_fd)
-        except OSError:
-            pass
-        finally:
-            os.close(dir_fd)
+    """fsync every directory holding one of paths. Raises OSError on the first failure: callers
+    must not proceed as if a rename there were durable."""
+    for directory in sorted({str(Path(p).parent) for p in paths}):
+        if not os.path.isdir(directory):
+            continue  # no such directory: nothing was renamed or written there
+        _fsync_dir(directory)
 
 
 def _restore_archived_queue():
-    """Rename archived queue files back to their names. Returns "" or a description of what could
-    not be restored (its archive is kept, so nothing is lost)."""
+    """Rename archived queue files back to their names and make that durable. Returns "" or a
+    description of what could not be restored or synced (the archive / manifest is then kept, so
+    nothing is lost)."""
     failed = []
     for path in _queue_state_paths():
         archived = _archive_path(path)
-        if not archived.exists():
+        if not os.path.lexists(archived):
             continue
-        if path.exists():
+        if os.path.lexists(path):
             failed.append("%s (a newer %s exists)" % (archived, path.name))
             continue
         try:
             os.replace(archived, path)
         except OSError as error:
             failed.append("%s (%s)" % (archived, error))
-    _fsync_dirs(_queue_state_paths())
+    try:
+        _fsync_dirs(_queue_state_paths())
+    except OSError as error:
+        failed.append("restored queue not yet durable (%s)" % (error,))
     return "; ".join(failed)
 
 
@@ -765,28 +858,112 @@ def _scope_of(config):
     return {"authEpoch": str(config.get("authEpoch") or ""), "workspaceId": str(config.get("workspaceId") or "")}
 
 
+def _read_config_state():
+    """Read the committed config positively, for decisions that may delete data. Returns
+    (digest, config, problem): digest is the sha256 of its exact bytes ("" when the file is
+    missing), config the parsed dict or None, problem "" or why it could not be read / parsed.
+    Unlike load_config, a missing, unreadable or corrupt file is never mistaken for an empty one."""
+    path = config_path()
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return "", None, "%s is missing" % path
+    except OSError as error:
+        return None, None, "%s cannot be read (%s)" % (path, error)
+    digest = hashlib.sha256(raw).hexdigest()
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return digest, None, "%s is not valid JSON" % path
+    if not isinstance(data, dict):
+        return digest, None, "%s is not a JSON object" % path
+    return digest, data, ""
+
+
+def _load_config_for_write():
+    """The config for a read-modify-write: {} when it does not exist yet. A file that exists but
+    cannot be read or parsed raises, so saving preferences never replaces the stored credential."""
+    digest, config, problem = _read_config_state()
+    if config is not None:
+        return config
+    if digest == "":
+        return {}
+    raise ApiError("%s; the settings were not changed" % problem, 0)
+
+
+def _sync_committed_config():
+    """Make the config currently on disk durable (file and directory). Raises OSError."""
+    path = config_path()
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    _fsync_dir(path.parent)
+
+
+def _archive_names():
+    return ", ".join(str(_archive_path(p)) for p in _queue_state_paths() if os.path.lexists(_archive_path(p))) or "the archive"
+
+
 def resolve_transition_archive():
-    """Settle an account transition that did not finish (caller holds the transition lock), by the
-    scope stamped on its archive: if the committed config still has that scope, the new config was
-    never committed, so the old queue is restored exactly; otherwise the commit happened and the
-    archive (the queue the transition discards) is deleted; it is never replayed against the new
-    account. Returns "" once settled (or nothing to do), else why it could not be settled yet."""
+    """Settle an account transition that did not finish (caller holds the transition lock). The
+    archived old queue is restored or deleted only on positive evidence from the config on disk:
+    - its exact bytes are the ones recorded before the transition (including "missing" when there
+      was no config), or it parses with the old scope: the new config was never committed, so the
+      old queue is restored exactly;
+    - it parses with the new scope recorded by the transition (version 1 manifests: any other
+      scope): the commit happened; the config is first fsynced (file and directory) and only then
+      is the archive (the queue the transition discards) deleted. It is never replayed.
+    Anything else (config unreadable, corrupt, missing when one existed, an unknown scope, or the
+    fsync failing) settles nothing: the archive and manifest are kept and the reason is returned.
+    Returns "" once settled (or nothing to do)."""
     manifest_path = transition_manifest_path()
-    if not manifest_path.exists():
+    if not os.path.lexists(manifest_path):
         return ""
     manifest = _read_json_dict(manifest_path)
-    # The config is replaced atomically, so it is either the old or the new one (missing or
-    # unreadable reads as empty, as everywhere else: then no account can send anything anyway).
-    current = load_config()
-    if manifest.get("version") != 1 or not isinstance(manifest.get("scope"), dict):
-        return "Could not read %s to settle an interrupted account change" % manifest_path
-    if _scope_of(current) == {k: str(manifest["scope"].get(k) or "") for k in ("authEpoch", "workspaceId")}:
+    version = manifest.get("version")
+    if version not in (1, 2) or not isinstance(manifest.get("scope"), dict):
+        return "Could not read %s to settle an interrupted account change; the previous queued changes are kept in %s" % (
+            manifest_path, _archive_names())
+    old_scope = {k: str(manifest["scope"].get(k) or "") for k in ("authEpoch", "workspaceId")}
+    new_scope = None
+    old_digest = None
+    if version == 2:
+        if not isinstance(manifest.get("newScope"), dict) or "oldConfigDigest" not in manifest:
+            return "Could not read %s to settle an interrupted account change; the previous queued changes are kept in %s" % (
+                manifest_path, _archive_names())
+        new_scope = {k: str(manifest["newScope"].get(k) or "") for k in ("authEpoch", "workspaceId")}
+        old_digest = manifest.get("oldConfigDigest")
+    digest, current, problem = _read_config_state()
+    kept = "the previous account's queued changes are kept in %s until it is settled" % _archive_names()
+    if digest is not None and old_digest is not None and digest == old_digest:
+        decision = "restore"  # byte-identical to the config the transition started from
+    elif current is None:
+        if version == 1 and digest == "" and old_scope == {"authEpoch": "", "workspaceId": ""}:
+            decision = "restore"  # 1.3.14 manifest: there was no scoped config before either
+        else:
+            return "Cannot settle an interrupted account change: %s; %s" % (problem, kept)
+    elif _scope_of(current) == old_scope:
+        decision = "restore"
+    elif (new_scope is not None and _scope_of(current) == new_scope) or (
+        new_scope is None and _scope_of(current)["authEpoch"] not in ("", old_scope["authEpoch"])
+    ):
+        decision = "discard"
+    else:
+        return ("Cannot settle an interrupted account change: %s holds neither the previous nor the new "
+                "account; %s" % (config_path(), kept))
+    if decision == "restore":
         failed = _restore_archived_queue()
         if failed:
             return failed  # manifest kept: the old queue must come back before anything else runs
     else:
-        # Committed: the archive is the discarded old queue. Its files are never read under these
-        # names; one that cannot be deleted now is deleted before the next transition archives.
+        try:
+            _sync_committed_config()
+        except OSError as error:
+            return "Could not confirm the new Clockify settings are saved to disk (%s); %s" % (error, kept)
+        # Committed and durable: the archive is the discarded old queue. Its files are never read
+        # under these names; one that cannot be deleted now is deleted before the next transition.
         _discard_archived_queue()
     try:
         manifest_path.unlink()
@@ -794,13 +971,14 @@ def resolve_transition_archive():
         pass
     except OSError as error:
         return "%s (%s)" % (manifest_path, error)
-    _fsync_dirs([manifest_path])
+    # The manifest's removal need not be durable: if it reappears after a crash it is settled again
+    # with the same outcome (the queue is already restored durably, or the config already durable).
     return ""
 
 
 def recover_interrupted_transition():
     """Run before every command: settle an archive left by a transition that crashed mid-way."""
-    if not transition_manifest_path().exists():
+    if not os.path.lexists(transition_manifest_path()):
         return
     with _account_transition_lock():
         failed = resolve_transition_archive()
@@ -811,11 +989,13 @@ def recover_interrupted_transition():
 def commit_account_transition(new_config):
     """Commit a workspace switch / key change / Clear Key (caller holds _account_transition_lock) so
     the old account's unsent queue stays recoverable until the new config is durably committed:
-    1. stamp the old scope in a manifest, then rename (never delete) the queue and marker copies to
-       archives; 2. durably write the new config; 3. only then delete the archives and invalidate the
-    cache. If the config write fails, the archives are renamed back: the old config and its queue
-    are exactly as before, and the failure is raised. A crash at any point is settled by scope on
-    the next command (resolve_transition_archive)."""
+    1. record the old config (exact-bytes digest and scope) and the new scope in a durable
+       manifest, then rename (never delete) the queue and marker copies to archives and fsync their
+       directories; 2. durably write the new config (file and directory fsync; any failure raises);
+    3. settle by the config on disk (resolve_transition_archive): restore the archives if the old
+       config is still in force, delete them only once the new config is positively read and
+       durable, otherwise keep them and refuse. A crash at any point is settled the same way on the
+       next command."""
     pending_left = resolve_transition_archive()  # never stack a second archive on an unsettled one
     if pending_left:
         raise PendingStoreError("An interrupted account change could not be settled: %s — nothing was changed" % pending_left, 0)
@@ -824,45 +1004,74 @@ def commit_account_transition(new_config):
     orphan = _discard_archived_queue()
     if orphan:
         raise PendingStoreError("Could not remove an old discarded queue archive %s — nothing was changed" % orphan, 0)
-    old_scope = _scope_of(load_config())
+    old_digest, old_config, problem = _read_config_state()
+    if old_digest is None:
+        raise PendingStoreError("Could not read the current Clockify settings: %s — nothing was changed" % problem, 0)
+    new_scope = _scope_of(new_config)
+    old_scope = _scope_of(old_config or {})
+    if new_scope == old_scope:
+        raise PendingStoreError("Internal error: an account change must start a new account generation — nothing was changed", 0)
     manifest_path = transition_manifest_path()
     try:
-        _write_private_json(manifest_path, {"version": 1, "scope": old_scope, "at": utc_stamp(now_utc())},
-                            indent=None, durable=True)
+        _write_private_json(
+            manifest_path,
+            {"version": 2, "scope": old_scope, "newScope": new_scope, "oldConfigDigest": old_digest,
+             "at": utc_stamp(now_utc())},
+            indent=None,
+            durable=True,
+        )
     except OSError as error:
+        try:
+            manifest_path.unlink()  # nothing was archived yet: a manifest that is not durable means nothing
+        except OSError:
+            pass
         raise PendingStoreError("Could not set aside the local queue (%s) — nothing was changed" % (error,), 0) from error
+
+    def _abort(reason, error):
+        failed = _restore_archived_queue()
+        if not failed:
+            try:
+                manifest_path.unlink()
+            except OSError:
+                pass
+            raise PendingStoreError("%s — nothing was changed" % reason, 0) from error
+        raise PendingStoreError(
+            "%s — nothing was changed; the queued changes are kept in %s (restore pending: %s)" % (reason, _archive_names(), failed), 0
+        ) from error
+
     for path in _queue_state_paths():
         try:
-            os.replace(path, _archive_path(path))
+            os.replace(path, _archive_path(path))  # a rename moves a link itself, never its target
         except FileNotFoundError:
             continue
         except OSError as error:
-            failed = _restore_archived_queue()
-            if not failed:
-                try:
-                    manifest_path.unlink()
-                except OSError:
-                    pass
-            raise PendingStoreError(
-                "Could not set aside the local queue file %s (%s) — nothing was changed" % (path, error), 0
-            ) from error
-    _fsync_dirs(_queue_state_paths())
+            _abort("Could not set aside the local queue file %s (%s)" % (path, error), error)
+    try:
+        _fsync_dirs(_queue_state_paths())
+    except OSError as error:
+        _abort("Could not make setting aside the local queue durable (%s)" % (error,), error)
     save_error = None
     try:
         save_config(new_config, durable=True)
     except OSError as error:
         save_error = error
-    # Settle by what is actually committed (a write can fail after the rename took effect): restore
-    # the archive if the old config is still in force, delete it if the new one is.
+    # Settle by what is actually on disk: the archive is restored if the old config is still in force
+    # and deleted only once the new config is positively read and durable; otherwise it is kept.
     failed = resolve_transition_archive()
-    committed = _scope_of(load_config()) == _scope_of(new_config)
-    if not committed:
+    _, current, _ = _read_config_state()
+    committed = (not failed) and current is not None and _scope_of(current) == new_scope
+    if committed:
+        clear_cache()
+        return
+    if failed and current is not None and _scope_of(current) == new_scope:
         raise PendingStoreError(
-            "Could not save the new Clockify settings (%s) — nothing was changed; your queued changes are kept%s"
-            % (save_error or "not written", (" (restore pending: %s)" % failed) if failed else ""),
-            0,
+            "Could not confirm the new Clockify settings were saved (%s); %s" % (save_error or "not durable", failed), 0
         )
-    clear_cache()
+    raise PendingStoreError(
+        "Could not save the new Clockify settings (%s) — nothing was changed; your queued changes are kept%s"
+        % (save_error or "not written", (" (restore pending: %s)" % failed) if failed else ""),
+        0,
+    )
 
 
 CLEAR_BLOCKED_MSG = (
@@ -921,21 +1130,24 @@ def hold_queue_after_failed_clear():
     """Fail closed after a failed Clear (caller holds the sync + state locks): flag every queued op
     clearHeld in pending.json and write both marker copies with their IDs. Returns None if at least
     one of them persisted, else an error describing why the queue could not be held."""
-    raw = _read_pending_bytes()
-    try:
-        data = json.loads(raw.decode("utf-8")) if raw else {}
-    except (UnicodeDecodeError, ValueError):
-        data = {}
-    ops = data.get("ops") if isinstance(data, dict) and isinstance(data.get("ops"), list) else []
-    ids = [str(o.get("opId") or "") for o in ops if isinstance(o, dict)]
     errors = []
     try:
-        flagged = dict(data, ops=[dict(o, clearHeld=True) if isinstance(o, dict) else o for o in ops])
-        _write_private_json(pending_path(), flagged, indent=None, durable=True)
-        flags_ok = True
-    except OSError as error:
-        flags_ok = False
+        data = _read_pending_for_write()
+    except PendingStoreError as error:
+        data = None  # never rewrite a queue file that could not be read: leave it exactly as it is
         errors.append("queue flags: %s" % (error,))
+    ops = data.get("ops") if isinstance(data, dict) and isinstance(data.get("ops"), list) else []
+    ids = [str(o.get("opId") or "") for o in ops if isinstance(o, dict)]
+    flags_ok = False
+    if data:
+        try:
+            flagged = dict(data, ops=[dict(o, clearHeld=True) if isinstance(o, dict) else o for o in ops])
+            _write_private_json(pending_path(), flagged, indent=None, durable=True)
+            flags_ok = True
+        except OSError as error:
+            errors.append("queue flags: %s" % (error,))
+    if data is None:
+        return OSError("; ".join(errors))  # the queue could not be read, so nothing can be held
     try:
         write_clear_block(ids)
         markers_ok = True
@@ -1333,20 +1545,36 @@ class Api:
                 response.status,
                 raw,
                 retry_after=retry_after,
-                ambiguous=(not is_idempotent and response.status in (502, 503, 504)),
+                ambiguous=(not is_idempotent and response.status >= 500),  # a 5xx may follow a commit
+                write=not is_idempotent,
             )
 
         raise ApiError("Clockify did not answer (%s)" % (describe(failure),))
 
     @staticmethod
-    def _decode(status, raw, retry_after=0, ambiguous=False):
+    def _decode(status, raw, retry_after=0, ambiguous=False, write=False):
+        """write=True for a request that may change data (anything Api.call never re-sends). A write
+        answered with a non-error status that is not 2xx, or a 2xx whose body cannot be parsed, has an
+        unknown outcome: Clockify may already have applied it. That is raised as ambiguous (like a
+        lost response) so create checkpoints are kept and edits/stops/deletes are re-read, never
+        treated as a definitive rejection."""
         if status >= 400:
             raise ApiError(status_message(status, raw), status, retry_after=retry_after, ambiguous=ambiguous)
+        if write and not 200 <= status < 300:
+            raise ApiError(
+                "Clockify answered HTTP %d to a change; it may or may not have been applied" % status, 0, ambiguous=True
+            )
         if not raw.strip():
             return None
         try:
             return json.loads(raw)
         except ValueError as error:
+            if write:
+                raise ApiError(
+                    "Clockify accepted the change but its response could not be read; it may have been applied",
+                    0,
+                    ambiguous=True,
+                ) from error
             raise ApiError("Could not parse the Clockify response", ambiguous=ambiguous) from error
 
 
@@ -2375,7 +2603,10 @@ def _enqueue_pending_op_locked(config, ident, auth_fp, new_op):
         latest_config = load_config()
         if _auth_signature(latest_config) != expected_auth_sig:
             return []
-        ops = load_pending(ident.workspace_id, user_id=ident.user_id, auth_fingerprint=auth_fp)
+        try:
+            ops = _load_pending_for_write(ident.workspace_id, ident.user_id, auth_fp)
+        except PendingStoreError as error:
+            raise PendingStoreError("%s — the change was NOT saved" % (error,), 0) from error
         prev_meta = _hold_meta(ops)
         confirmed = load_confirmed_ids(ident.workspace_id, ident.user_id, auth_fp)
         updated = _compact_and_append_op(ops, new_op, confirmed=confirmed)
@@ -2392,6 +2623,10 @@ def _enqueue_pending_op_locked(config, ident, auth_fp, new_op):
         try:
             updated = _write_pending_file(safe_pending, prev_meta)
         except PendingStoreError as error:
+            if getattr(error, "written", False):
+                raise PendingStoreError(
+                    "%s — the change is queued (do not enter it again) but may be lost if the system crashes" % (error,), 0
+                ) from error
             raise PendingStoreError("%s — the change was NOT saved" % (error,), 0) from error
         return updated
 
@@ -2679,7 +2914,7 @@ def _commit_pending_update(
         latest_config = load_config()
         if expected_auth_sig is not None and _auth_signature(latest_config) != expected_auth_sig:
             return []
-        latest = load_pending(ws_id, user_id=uid, auth_fingerprint=fp)
+        latest = _load_pending_for_write(ws_id, uid, fp)
         prev_meta = _hold_meta(latest)
         if completed_op_id:
             cid = str(completed_op_id)
@@ -2735,7 +2970,10 @@ def _write_pending_ops_strict(ws_id, uid, fp, expected_auth_sig, mutate):
         latest_config = load_config()
         if expected_auth_sig is not None and _auth_signature(latest_config) != expected_auth_sig:
             raise ApiError("Account changed while saving a local sync checkpoint; request not sent")
-        current = load_pending(ws_id, user_id=uid, auth_fingerprint=fp)
+        try:
+            current = _load_pending_for_write(ws_id, uid, fp)
+        except PendingStoreError as error:
+            raise ApiError("%s; request not sent" % (error,)) from error
         prev_meta = _hold_meta(current)
         latest = mutate(current)
         safe_pending = {
@@ -3435,11 +3673,16 @@ def _put_entry_confirmed(ident, api, entry_id, body, action_label, keep_running=
     A queued edit is later rebuilt only from a fresh read via the three-way merge against its base."""
     path = "/workspaces/%s/time-entries/%s" % (ident.workspace_id, entry_id)
     try:
-        return api.call("PUT", path, body=body)
+        res = api.call("PUT", path, body=body)
     except ApiError as err:
         if not getattr(err, "ambiguous", False):
             raise
         uncertain = err
+    else:
+        if isinstance(res, dict) and str(res.get("id") or "").strip():
+            return res
+        # A success status without the entry in the body: the outcome is unknown, so re-read.
+        uncertain = ApiError("Clockify returned no entry for %s" % action_label, 0, ambiguous=True)
     try:
         fresh = api.call("GET", path)
     except ApiError as err:
@@ -4117,6 +4360,8 @@ def stop_running(ident, api, end_dt=None, entry=None, require_running=False, cla
             raise
         if isinstance(res, dict) and str(res.get("id") or "").strip():
             return res
+        if attempt == 0:
+            continue  # success status without the entry: unknown outcome, re-read before deciding
         raise ApiError("Clockify returned no entry for the stop request; refresh to verify", 0, ambiguous=True)
     raise ApiError("Clockify did not confirm the stop; refresh to verify", 0, ambiguous=True)
 
@@ -4144,7 +4389,10 @@ def remember_host(config, api):
     host = str(api.good_host or "")
     if host and host != str(config.get("apiHost") or ""):
         config["apiHost"] = host
-        update_config_guarded(_auth_signature(config), {"apiHost": host})
+        try:
+            update_config_guarded(_auth_signature(config), {"apiHost": host})
+        except OSError:
+            pass  # a connection hint only; never turns a completed remote write into a failure
 
 
 def unconfigured(config, note=""):
@@ -4327,6 +4575,10 @@ def cmd_export_csv(args):
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     overwrite = bool(getattr(args, "overwrite", False))
+    try:
+        _refuse_unsafe_target(out_path)  # never truncate through a link or into a FIFO / device
+    except OSError as error:
+        raise ApiError("Cannot write the report to %s: %s" % (out_path, error.strerror or error), 0) from error
     flags = os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if overwrite else os.O_EXCL)
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
@@ -5766,7 +6018,7 @@ def cmd_switch_workspace(args):
     if not ws_id:
         raise ApiError("Workspace id cannot be empty")
     with _account_transition_lock():  # waits for (never overlaps) a replay; fails visibly on timeout
-        config = load_config()
+        config = _load_config_for_write()  # a switch keeps the credential: never rebuilt from an unread file
         config["workspaceId"] = ws_id
         config["defaultProjectId"] = ""
         config["defaultTaskId"] = ""
@@ -5992,7 +6244,7 @@ def _parse_bool_arg(val):
 
 def cmd_set_config(args):
     with _state_lock():
-        config = load_config()
+        config = _load_config_for_write()
         if args.project is not None:
             config["defaultProjectId"] = str(args.project).strip()
             if not config["defaultProjectId"]:
