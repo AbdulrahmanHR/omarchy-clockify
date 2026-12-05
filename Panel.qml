@@ -738,8 +738,9 @@ Panel {
                   fontFamily: root.fontFamily
                 }
 
-                TextField {
+                BoundedTextField {
                   id: runEditDescField
+                  maximumLength: 5000
                   width: parent.width
                   placeholderText: "Description"
                   foreground: root.foreground
@@ -748,7 +749,7 @@ Panel {
                   Keys.onEscapePressed: focus = false
                 }
 
-                SearchableDropdown {
+                BoundedSearchableDropdown {
                   id: runEditProjectDropdown
                   width: parent.width
                   showLabel: false
@@ -764,7 +765,7 @@ Panel {
                   }
                 }
 
-                SearchableDropdown {
+                BoundedSearchableDropdown {
                   id: runEditTaskDropdown
                   width: parent.width
                   visible: root.runEditProjectId !== ""
@@ -778,7 +779,7 @@ Panel {
                   onChanged: function(val) { root.runEditTaskId = val }
                 }
 
-                MultiSelect {
+                BoundedMultiSelect {
                   id: runEditTagsMulti
                   width: parent.width
                   showLabel: false
@@ -1132,8 +1133,9 @@ Panel {
               width: parent.width
               spacing: Style.space(8)
 
-              TextField {
+              BoundedTextField {
                 id: keyField
+                maximumLength: 512
                 Layout.fillWidth: true
                 password: true
                 placeholderText: "Paste Clockify API key"
@@ -1273,8 +1275,9 @@ Panel {
               width: parent.width
               spacing: Style.space(8)
 
-              TextField {
+              BoundedTextField {
                 id: descriptionField
+                maximumLength: 5000
                 width: parent.width
                 placeholderText: root.trackerMode === "manual"
                   ? "What did you work on?"
@@ -1293,7 +1296,7 @@ Panel {
                 Keys.onEscapePressed: focus = false
               }
 
-              SearchableDropdown {
+              BoundedSearchableDropdown {
                 id: projectDropdown
                 width: parent.width
                 showLabel: false
@@ -1311,7 +1314,7 @@ Panel {
                 }
               }
 
-              SearchableDropdown {
+              BoundedSearchableDropdown {
                 id: taskDropdown
                 width: parent.width
                 visible: root.draftProjectId !== ""
@@ -1329,7 +1332,7 @@ Panel {
                 }
               }
 
-              MultiSelect {
+              BoundedMultiSelect {
                 id: tagsMulti
                 width: parent.width
                 showLabel: false
@@ -1961,8 +1964,9 @@ Panel {
               width: parent.width
               spacing: Style.space(6)
 
-              TextField {
+              BoundedTextField {
                 id: historyFilterField
+                maximumLength: 256
                 Layout.fillWidth: true
                 placeholderText: "Search entries, projects, tasks, tags…"
                 foreground: root.foreground
@@ -2023,7 +2027,7 @@ Panel {
                 anchors.margins: Style.space(7)
                 spacing: Style.space(6)
 
-                SearchableDropdown {
+                BoundedSearchableDropdown {
                   id: filterProjectDropdown
                   width: parent.width
                   showLabel: false
@@ -2039,7 +2043,7 @@ Panel {
                   }
                 }
 
-                SearchableDropdown {
+                BoundedSearchableDropdown {
                   id: filterTaskDropdown
                   width: parent.width
                   showLabel: false
@@ -2767,8 +2771,9 @@ Panel {
               }
             }
 
-            TextField {
+            BoundedTextField {
               id: manageSearchField
+              maximumLength: 256
               width: parent.width
               placeholderText: "Filter " + root.manageTab + "s…"
               foreground: root.foreground
@@ -2783,8 +2788,9 @@ Panel {
               width: parent.width
               spacing: Style.space(8)
 
-              TextField {
+              BoundedTextField {
                 id: newProjectNameField
+                maximumLength: 250
                 width: parent.width
                 placeholderText: "New project name"
                 foreground: root.foreground
@@ -2963,7 +2969,7 @@ Panel {
               width: parent.width
               spacing: Style.space(8)
 
-              SearchableDropdown {
+              BoundedSearchableDropdown {
                 id: newTaskProjectDropdown
                 width: parent.width
                 showLabel: false
@@ -2980,8 +2986,9 @@ Panel {
                 width: parent.width
                 spacing: Style.space(8)
 
-                TextField {
+                BoundedTextField {
                   id: newTaskNameField
+                  maximumLength: 250
                   Layout.fillWidth: true
                   placeholderText: "New task name"
                   foreground: root.foreground
@@ -3079,8 +3086,9 @@ Panel {
                 width: parent.width
                 spacing: Style.space(8)
 
-                TextField {
+                BoundedTextField {
                   id: newTagNameField
+                  maximumLength: 250
                   Layout.fillWidth: true
                   placeholderText: "New tag name"
                   foreground: root.foreground
@@ -3166,8 +3174,9 @@ Panel {
                 width: parent.width
                 spacing: Style.space(8)
 
-                TextField {
+                BoundedTextField {
                   id: newClientNameField
+                  maximumLength: 250
                   Layout.fillWidth: true
                   placeholderText: "New client name"
                   foreground: root.foreground
@@ -3307,7 +3316,7 @@ Panel {
               width: parent.width
               spacing: Style.space(10)
 
-              NumberField {
+              BoundedNumberField {
                 label: "Width (px)"
                 value: clockify.panelWidth
                 from: 380
@@ -3322,7 +3331,7 @@ Panel {
                 }
               }
 
-              NumberField {
+              BoundedNumberField {
                 label: "Max height (px)"
                 value: clockify.panelHeight
                 from: 420
@@ -3364,7 +3373,7 @@ Panel {
               width: parent.width
               spacing: Style.space(8)
 
-              NumberField {
+              BoundedNumberField {
                 label: "Arrow time step (min)"
                 value: clockify.timeStepMinutes
                 from: 1
@@ -3418,7 +3427,7 @@ Panel {
               width: parent.width
               spacing: Style.space(8)
 
-              NumberField {
+              BoundedNumberField {
                 label: "Second adjust step (min)"
                 value: clockify.quickStepMinutes
                 from: 1
@@ -3500,7 +3509,7 @@ Panel {
               width: parent.width
               spacing: Style.space(10)
 
-              NumberField {
+              BoundedNumberField {
                 label: "Daily target (hrs)"
                 value: Math.round(clockify.dailyTargetHours)
                 from: 0
@@ -3515,7 +3524,7 @@ Panel {
                 }
               }
 
-              NumberField {
+              BoundedNumberField {
                 label: "Weekly target (hrs)"
                 value: Math.round(clockify.weeklyTargetHours)
                 from: 0
@@ -3556,7 +3565,7 @@ Panel {
               width: parent.width
               spacing: Style.space(10)
 
-              NumberField {
+              BoundedNumberField {
                 label: "Work (min)"
                 value: clockify.pomodoroWorkMin
                 from: 1
@@ -3570,7 +3579,7 @@ Panel {
                 }
               }
 
-              NumberField {
+              BoundedNumberField {
                 label: "Break (min)"
                 value: clockify.pomodoroBreakMin
                 from: 1
@@ -3663,7 +3672,7 @@ Panel {
               width: parent.width
               spacing: Style.space(10)
 
-              NumberField {
+              BoundedNumberField {
                 label: "Remind every (min)"
                 value: clockify.idleRemindMin
                 from: 5
@@ -3678,7 +3687,7 @@ Panel {
                 }
               }
 
-              NumberField {
+              BoundedNumberField {
                 label: "Auto-stop after (min)"
                 value: clockify.idleStopMin
                 from: 15
@@ -3732,8 +3741,9 @@ Panel {
               width: parent.width
               spacing: Style.space(8)
 
-              TextField {
+              BoundedTextField {
                 id: settingsKeyField
+                maximumLength: 512
                 Layout.fillWidth: true
                 password: true
                 placeholderText: "Switch to Personal API Key (always-on + full edit)"
@@ -3773,7 +3783,7 @@ Panel {
                 width: parent.width
                 spacing: Style.space(10)
 
-                NumberField {
+                BoundedNumberField {
                   label: "Auto-refresh / hr"
                   value: clockify.refreshRequestsPerHour
                   from: 0
@@ -3788,7 +3798,7 @@ Panel {
                   }
                 }
 
-                NumberField {
+                BoundedNumberField {
                   label: "Hourly API limit"
                   value: clockify.hourlyRequestLimit
                   from: 0
@@ -3940,7 +3950,8 @@ Panel {
       width: parent ? parent.width : Style.space(420)
       spacing: Style.space(6)
 
-      TextField {
+      BoundedTextField {
+        maximumLength: 5000
         width: parent.width
         text: root.entryEditDesc
         placeholderText: "Description"
@@ -3950,7 +3961,7 @@ Panel {
         Keys.onEscapePressed: root.editingEntryId = ""
       }
 
-      SearchableDropdown {
+      BoundedSearchableDropdown {
         width: parent.width
         showLabel: false
         placeholderText: "Filter projects"
@@ -3965,7 +3976,7 @@ Panel {
         }
       }
 
-      SearchableDropdown {
+      BoundedSearchableDropdown {
         width: parent.width
         visible: root.entryEditProjectId !== ""
         showLabel: false
@@ -3978,7 +3989,7 @@ Panel {
         onChanged: function(val) { root.entryEditTaskId = val }
       }
 
-      MultiSelect {
+      BoundedMultiSelect {
         width: parent.width
         showLabel: false
         placeholderText: "Filter tags"
@@ -4116,8 +4127,9 @@ Panel {
       if (timeInput.text !== next) timeInput.text = next
     }
 
-    TextField {
+    BoundedTextField {
       id: timeInput
+      maximumLength: 32
       Layout.fillWidth: true
       foreground: tsf.foreground
       accent: tsf.accent
@@ -4198,8 +4210,9 @@ Panel {
       onClicked: dsf.step(-1)
     }
 
-    TextField {
+    BoundedTextField {
       id: dateInput
+      maximumLength: 32
       Layout.fillWidth: true
       foreground: dsf.foreground
       accent: dsf.accent

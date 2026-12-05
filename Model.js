@@ -946,3 +946,41 @@ function buildWeeklyTimesheet(entries, projects, weekStart, offset, nowDate) {
     grandTotalSeconds: grandTotalSeconds
   }
 }
+
+// Bounded paste. The panel's text fields never use Qt's native paste (it reads
+// the whole clipboard synchronously on the shell's GUI thread); they run
+// clipboard.py, which reads at most PASTE_MAX_BYTES within PASTE_TIMEOUT_SEC,
+// and insert what it returns. This turns the helper's output into the text to
+// insert (cut to the room left under the field's maximumLength) and a note.
+var PASTE_MAX_BYTES = 16384
+var PASTE_TIMEOUT_SEC = 2
+
+function clipboardPasteResult(stdoutText, exitCode, room, maxLength) {
+  var res = null
+  try {
+    res = JSON.parse(String(stdoutText === undefined || stdoutText === null ? "" : stdoutText).trim())
+  } catch (e) {
+    res = null
+  }
+  if (exitCode !== 0 || !res || typeof res !== "object") {
+    return { insert: "", note: "Paste failed: the clipboard reader did not answer. Nothing was pasted." }
+  }
+  if (res.ok !== true) {
+    var reason = String(res.reason || "")
+    if (reason === "too_large") return { insert: "", note: "Clipboard text is over " + Math.round(PASTE_MAX_BYTES / 1024) + " KB. Nothing was pasted." }
+    if (reason === "timeout") return { insert: "", note: "The clipboard did not answer within " + PASTE_TIMEOUT_SEC + " s. Nothing was pasted." }
+    if (reason === "not_text") return { insert: "", note: "The clipboard holds no UTF-8 text. Nothing was pasted." }
+    if (reason === "unavailable") return { insert: "", note: "The clipboard could not be read (wl-paste). Nothing was pasted." }
+    return { insert: "", note: "" } // empty clipboard: like a native paste, nothing happens
+  }
+  var text = typeof res.text === "string" ? res.text : ""
+  if (text === "") return { insert: "", note: "" }
+  var left = Math.max(0, Math.floor(Number(room) || 0))
+  if (text.length <= left) return { insert: text, note: "" }
+  var limit = Math.max(0, Math.floor(Number(maxLength) || 0))
+  if (left === 0) return { insert: "", note: "This field is full (" + limit + " characters). Nothing was pasted." }
+  var cut = text.slice(0, left)
+  var last = cut.charCodeAt(cut.length - 1)
+  if (last >= 0xD800 && last <= 0xDBFF) cut = cut.slice(0, -1) // never split a surrogate pair
+  return { insert: cut, note: "Pasted text was cut to this field's " + limit + "-character limit." }
+}
