@@ -4611,7 +4611,17 @@ class V1310QueueStoreTests(unittest.TestCase):
         self._failed_clear()
         api = FakeClockify()
         state_copy = clockify.clear_block_paths()[0]
-        with self._deny_unlink_of(state_copy):
+        real_write = clockify._write_private_json
+
+        def _no_release_of_state_copy(path, data, indent=2, durable=False):
+            if Path(path) == state_copy:
+                raise OSError(13, "Permission denied")
+            return real_write(path, data, indent=indent, durable=durable)
+
+        # v1.3.18: a copy is retired by first recording its release; one that can neither record
+        # that nor be removed keeps holding.
+        with self._deny_unlink_of(state_copy), \
+             mock.patch.object(clockify, "_write_private_json", side_effect=_no_release_of_state_copy):
             # v1.3.12: the approved op itself is sent (the user explicitly approved exactly it) ...
             res = clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key", user_sync=True,
                                          queue_token_arg=clockify.pending_queue_token())
@@ -6766,6 +6776,179 @@ class V1317JournaledDecisionTests(unittest.TestCase):
         self.assertTrue(all(p.exists() for p in clockify.clear_block_paths()))
         self.assertEqual(clockify.remove_clear_block(), "")
         self.assertFalse(any(p.exists() for p in clockify.clear_block_paths()))
+
+
+class V1318CompletedRecordTests(unittest.TestCase):
+    """v1.3.18: a record whose work is done is first rewritten as completed, then removed and its
+    directory fsynced. If that last cleanup is unconfirmed the outcome is reported as finished (no
+    Retry promised), and a completed record that remains or comes back after a crash is removed
+    silently by the next command, re-applying nothing."""
+
+    setUp = V135RaceTests.setUp
+    tearDown = V135RaceTests.tearDown
+    _seed_cache = V135RaceTests._seed_cache
+    _pending = V135RaceTests._pending
+    _flush = V135RaceTests._flush
+    _enqueue = V1312ApprovedSetTests._enqueue
+    _queue_a_b_and_fail_clear = V1312ApprovedSetTests._queue_a_b_and_fail_clear
+    _clear = V1310QueueStoreTests._clear
+    _deny_unlink_of = staticmethod(V1310QueueStoreTests._deny_unlink_of)
+    _files = V1314TransitionArchiveTests._files
+    _leftovers = V1314TransitionArchiveTests._leftovers
+    _held_queue = V1314TransitionArchiveTests._held_queue
+    _transitions = V1314TransitionArchiveTests._transitions
+    _offline = V1314TransitionArchiveTests._offline
+    _crash_during = V1314TransitionArchiveTests._crash_during
+    _crash_before_commit = V1315DurabilityTests._crash_before_commit
+    _bounded = V1316SetAsideAndBoundedReadTests._bounded
+    _main = V1316SetAsideAndBoundedReadTests._main
+    _sa = staticmethod(V1316SetAsideAndBoundedReadTests._sa)
+    _v1_interrupted = V1316SetAsideAndBoundedReadTests._v1_interrupted
+    _set_aside = V1317JournaledDecisionTests._set_aside
+    _op_path = V1317JournaledDecisionTests._op_path
+    _sa_record = V1317JournaledDecisionTests._sa_record
+
+    def _fail_final_sync_of(self, path):
+        real = clockify._fsync_dirs
+
+        def _fsync_dirs(paths):
+            if [Path(p) for p in paths] == [path]:
+                raise OSError(5, "Input/output error")
+            return real(paths)
+
+        return mock.patch.object(clockify, "_fsync_dirs", side_effect=_fsync_dirs)
+
+    def _assert_clean_next_command(self):
+        res = self._main(["set-config"])
+        self.assertTrue(res["ok"], msg=res)
+        self.assertNotIn("cleanupNote", res)
+        self.assertEqual((res["setAsideIncomplete"], res["setAsideToken"], res["setAsideNote"]), ("", "", ""))
+        return res
+
+    # ---- the decision journal --------------------------------------------------------------------
+
+    def test_decision_whose_final_sync_fails_reports_finished_without_promising_retry(self):
+        for action in ("restore", "discard"):
+            with self.subTest(action=action):
+                self.tearDown()
+                self.setUp()
+                res, files = self._set_aside(restorable=(action == "restore"))
+                with self._fail_final_sync_of(self._op_path()):
+                    out = self._main(["set-aside-queue", "--action", action, "--token", res["setAsideToken"]])
+                self.assertTrue(out["ok"], msg=out)  # the decision itself finished
+                self.assertIn("finished", out["note"])
+                self.assertIn("not yet confirmed", out["note"])
+                self.assertNotIn("Retry", out["note"])
+                self.assertEqual((out["setAsideIncomplete"], out["setAsideToken"]), ("", ""))
+                for path, data in files.items():
+                    if action == "restore":
+                        self.assertEqual(path.read_bytes(), data)
+                    self.assertFalse(os.path.lexists(self._sa(path)))
+                self._assert_clean_next_command()
+
+    def test_completed_journal_after_a_crash_is_finished_silently_and_nothing_is_reapplied(self):
+        for action in ("restore", "discard"):
+            with self.subTest(action=action):
+                self.tearDown()
+                self.setUp()
+                res, files = self._set_aside(restorable=(action == "restore"))
+                out = self._main(["set-aside-queue", "--action", action, "--token", res["setAsideToken"]])
+                self.assertTrue(out["ok"], msg=out)
+                live = {p: (p.read_bytes() if p.exists() else None) for p in files}
+                # A crash brings back the completed journal and the set-aside record (removal lost).
+                self._op_path().write_text(json.dumps({"version": 1, "state": "completed", "action": action, "count": 2}))
+                self._sa_record().write_text(json.dumps({"version": 1, "scope": {}, "transitionAt": "x"}))
+                self._assert_clean_next_command()
+                self.assertFalse(self._op_path().exists())
+                self.assertFalse(self._sa_record().exists())
+                self.assertEqual({p: (p.read_bytes() if p.exists() else None) for p in files}, live)  # untouched
+                # Normal work continues: the completed journal never blocks queue writes.
+                self._enqueue({"opId": "N", "kind": "add-manual", "localId": "local:N", "queuedAt": "2026-12-04T09:00:00Z",
+                               "body": {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T08:30:00Z", "description": "N"}})
+
+    def test_completed_journal_while_its_cleanup_still_fails_offers_no_decision(self):
+        res, _ = self._set_aside()
+        self._main(["set-aside-queue", "--action", "restore", "--token", res["setAsideToken"]])
+        self._op_path().write_text(json.dumps({"version": 1, "state": "completed", "action": "restore", "count": 2}))
+        with self._deny_unlink_of(self._op_path()):
+            shown = self._main(["set-config"])
+            self.assertTrue(shown["ok"], msg=shown)
+            self.assertEqual((shown["setAsideIncomplete"], shown["setAsideToken"]), ("", ""))  # no Retry, no buttons
+            self.assertIn("finished", shown["setAsideNote"])
+            out = self._main(["set-aside-queue", "--action", "restore", "--token", "x" * 32])
+            self.assertFalse(out["ok"])
+            self.assertIn("already finished", out["error"])
+        self._assert_clean_next_command()
+
+    # ---- the transition record -------------------------------------------------------------------
+
+    def test_transition_record_whose_final_sync_fails_reports_settled_without_a_false_promise(self):
+        self._held_queue()
+        before = self._files()
+        self._crash_during("switch", save_config=_Crash())
+        with self._fail_final_sync_of(clockify.transition_manifest_path()):
+            res = self._main(["set-config"])
+        self.assertTrue(res["ok"], msg=res)  # the old queue is restored: the change is settled
+        self.assertIn("not yet confirmed", res["cleanupNote"])
+        self.assertEqual(clockify.pending_path().read_bytes(), before[str(clockify.pending_path())])
+        self._assert_clean_next_command()
+
+    def test_settled_transition_record_after_a_crash_is_removed_silently(self):
+        self._held_queue()
+        queue = clockify.pending_path().read_bytes()
+        clockify.transition_manifest_path().write_text(json.dumps(
+            {"version": 2, "state": "completed", "outcome": "restore", "scope": {"authEpoch": "gone", "workspaceId": "w0"}}))
+        self._assert_clean_next_command()
+        self.assertFalse(clockify.transition_manifest_path().exists())
+        self.assertEqual(clockify.pending_path().read_bytes(), queue)  # nothing re-applied
+
+    def test_settled_transition_record_with_archives_present_is_kept(self):
+        self._held_queue()
+        clockify.transition_manifest_path().write_text(json.dumps({"version": 2, "state": "completed", "outcome": "discard"}))
+        archive = clockify._archive_path(clockify.pending_path())
+        archive.write_bytes(clockify.pending_path().read_bytes())
+        res = self._main(["set-config"])
+        self.assertFalse(res["ok"], msg=res)
+        self.assertTrue(archive.exists())
+        self.assertTrue(clockify.transition_manifest_path().exists())
+
+    # ---- the failed-Clear hold markers and Clear --------------------------------------------------
+
+    def test_marker_whose_final_sync_fails_lifts_the_hold_and_promises_nothing(self):
+        self._queue_a_b_and_fail_clear()
+        token = clockify.pending_queue_token()
+        runtime_marker = clockify.clear_block_paths()[1]
+        with self._fail_final_sync_of(runtime_marker):
+            res = self._main(["clear-pending", "--queue-token", token])
+        self.assertTrue(res["ok"], msg=res)  # cleared and the hold lifted
+        self.assertIn("not yet confirmed", res["note"])
+        self.assertNotIn("stay held", res.get("note", ""))
+        self.assertFalse(any(os.path.lexists(p) for p in clockify.clear_block_paths()))
+        self._assert_clean_next_command()
+
+    def test_released_marker_after_a_crash_holds_nothing_and_is_removed_silently(self):
+        self._queue_a_b_and_fail_clear()
+        for path in clockify.clear_block_paths():
+            data = json.loads(path.read_text())
+            path.write_text(json.dumps(dict(data, released=True)))  # completed state revived by a crash
+        self.assertEqual(clockify.clear_block_op_ids(), set())
+        self._assert_clean_next_command()
+        self.assertFalse(any(os.path.lexists(p) for p in clockify.clear_block_paths()))
+
+    def test_clear_whose_queue_removal_is_unconfirmed_keeps_the_hold_and_says_so(self):
+        self._queue_a_b_and_fail_clear()
+        token = clockify.pending_queue_token()
+        with self._fail_final_sync_of(clockify.pending_path()):
+            res = self._main(["clear-pending", "--queue-token", token])
+        self.assertFalse(res["ok"], msg=res)
+        self.assertIn("not yet confirmed on disk", res["error"])
+        self.assertIn("lifted automatically", res["error"])
+        self.assertTrue(all(p.exists() for p in clockify.clear_block_paths()))  # the hold really stays
+        self.assertFalse(clockify.pending_path().exists())
+        res = self._main(["set-config"])
+        api = FakeClockify()
+        clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key")  # lifts it once durable
+        self.assertFalse(any(os.path.lexists(p) for p in clockify.clear_block_paths()))
 
 if __name__ == "__main__":
     unittest.main()

@@ -756,7 +756,7 @@ def _read_pending_for_write():
         # An account change was interrupted after this process passed recovery: writing a fresh queue
         # now would block restoring the archived one. The next command settles it first.
         raise PendingStoreError("An interrupted account change is not settled yet; nothing was saved — try again", 0)
-    if os.path.lexists(set_aside_op_path()):
+    if _set_aside_op_incomplete():
         raise PendingStoreError("%s; nothing was saved" % SET_ASIDE_INCOMPLETE_MSG, 0)
     try:
         raw = _read_state_bytes(path)
@@ -941,6 +941,40 @@ def _fsync_dirs(paths):
         _fsync_dir(directory)
 
 
+# Notes about cleanup that finished but whose removal is not yet confirmed on disk. They promise no
+# action: a completed record left behind by a crash is finished silently by the next command.
+_CLEANUP_NOTES = []
+
+
+def _retire_record(path, completed):
+    """Remove a record whose work is done, without ever leaving a state that promises an action that
+    can no longer run: 1. durably rewrite it as completed (completed is the record's final content);
+    2. unlink it; 3. fsync its directory. Raises OSError only if step 1 failed (the record is then
+    still in its previous, resumable state). If step 2 or 3 fails, the work is still done: a
+    completed record that is still there (or comes back after a crash) is removed silently by the
+    next command; a note says the cleanup is not yet confirmed durable. Returns that note or ""."""
+    try:
+        _write_private_json(path, completed, indent=None, durable=True)
+    except WriteNotDurable:
+        pass  # visible now; if a crash undoes it, the previous state is resumable and idempotent
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        return "cleanup of %s is pending (%s); it finishes automatically on the next action" % (path.name, error)
+    try:
+        _fsync_dirs([path])
+    except OSError as error:
+        return "removal of %s is not yet confirmed on disk (%s); it finishes automatically if needed" % (path.name, error)
+    return ""
+
+
+def _note_cleanup(note):
+    if note:
+        _CLEANUP_NOTES.append(note)
+
+
 def _restore_archived_queue():
     """Rename archived queue files back to their names and make that durable. Returns "" or a
     description of what could not be restored or synced (the archive / manifest is then kept, so
@@ -1053,6 +1087,13 @@ def resolve_transition_archive():
     if not os.path.lexists(manifest_path):
         return ""
     manifest = _read_json_dict(manifest_path)
+    if manifest.get("state") == "completed":
+        # Settled earlier (its outcome was durable before this was written); only removal was
+        # unconfirmed. Finish silently once the outcome still holds: nothing is re-applied.
+        if any(os.path.lexists(_archive_path(p)) for p in _queue_state_paths()):
+            return "%s is marked settled but archives are still present (%s); they are kept" % (manifest_path, _archive_names())
+        _note_cleanup(_retire_record(manifest_path, manifest))
+        return ""
     version = manifest.get("version")
     if version not in (1, 2) or not isinstance(manifest.get("scope"), dict):
         return "Could not read %s to settle an interrupted account change; the previous queued changes are kept in %s" % (
@@ -1115,11 +1156,12 @@ def resolve_transition_archive():
             _fsync_dirs([_archive_path(p) for p in _queue_state_paths()])
         except OSError as error:
             return "Removing the discarded queue is not durable yet (%s); %s" % (error, kept)
-    # Every directory touched was fsynced in this run: only now is the record cleared (durably).
+    # Every directory touched was fsynced in this run: only now is the record retired (marked
+    # completed durably, then removed).
     try:
-        _unlink_durably(manifest_path)
+        _note_cleanup(_retire_record(manifest_path, dict(manifest, state="completed", outcome=decision)))
     except OSError as error:
-        return "Could not durably remove %s (%s); it is settled again on the next action" % (manifest_path, error)
+        return "Could not record that the interrupted account change is settled (%s); it is settled again on the next action" % (error,)
     return ""
 
 
@@ -1180,7 +1222,7 @@ def _read_set_aside_op():
     except (UnicodeDecodeError, ValueError):
         op = None
     if not isinstance(op, dict) or op.get("version") != 1 or op.get("action") not in ("discard", "restore") \
-            or not str(op.get("token") or ""):
+            or (op.get("state") != "completed" and not str(op.get("token") or "")):
         raise StateFileError("%s is damaged; it was left as it is" % set_aside_op_path(), 0)
     return op
 
@@ -1193,6 +1235,11 @@ def set_aside_state():
     incomplete, that decision (its action, token and count) is returned as "incomplete": its
     partially moved files are its own, never a foreign queue, and Retry resumes it."""
     op = _read_set_aside_op()
+    if op is not None and op.get("state") == "completed":
+        # Finished; only its cleanup is unconfirmed (finished silently by the next command). No
+        # decision or Retry is offered for it.
+        return {"count": int(op.get("count") or 0), "token": "", "restorable": False,
+                "reason": str(op.get("reason") or ""), "incomplete": "", "completed": op["action"]}
     if op is not None:
         return {
             "count": int(op.get("count") or 0),
@@ -1254,6 +1301,11 @@ def _attach_set_aside(payload):
         return
     n = state["count"]
     plural = "" if n == 1 else "s"
+    if state.get("completed"):
+        payload.update(empty)
+        payload["setAsideNote"] = ("%s of %d set-aside change%s finished; its cleanup is not yet confirmed on disk "
+                                   "and completes automatically" % ("Restore" if state["completed"] == "restore" else "Discard", n, plural))
+        return
     if state["incomplete"]:
         note = ("%s of %d set-aside change%s is incomplete; press Retry to finish it (nothing else is sent "
                 "or queued until then)" % ("Restore" if state["incomplete"] == "restore" else "Discard", n, plural))
@@ -1273,6 +1325,39 @@ def _attach_set_aside(payload):
 
 
 SET_ASIDE_INCOMPLETE_MSG = "A Discard / Restore of set-aside changes is incomplete; press Retry to finish it first"
+
+
+def _set_aside_op_incomplete():
+    """True while a resumable (not completed) decision journal exists; an unreadable one counts."""
+    if not os.path.lexists(set_aside_op_path()):
+        return False
+    try:
+        op = _read_set_aside_op()
+    except ApiError:
+        return True
+    return op is not None and op.get("state") != "completed"
+
+
+def _finish_completed_records():
+    """Before every command (under the transition lock): records whose work finished but whose removal
+    was not confirmed (a completed decision journal, released failed-Clear markers) are removed
+    silently once their outcome still holds. Nothing is ever re-applied."""
+    try:
+        op = _read_set_aside_op()
+    except ApiError:
+        op = None
+    if op is not None and op.get("state") == "completed":
+        if not any(os.path.lexists(_set_aside_path(p)) for p in _queue_state_paths()):
+            try:
+                set_aside_manifest_path().unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                return
+            _note_cleanup(_retire_record(set_aside_op_path(), op))
+    for path in clear_block_paths():
+        if os.path.lexists(path) and _read_json_dict(path).get("released"):
+            _note_cleanup(_retire_record(path, _read_json_dict(path)))
 
 
 def recover_interrupted_transition():
@@ -1295,7 +1380,7 @@ def commit_account_transition(new_config):
        config is still in force, delete them only once the new config is positively read and
        durable, otherwise keep them and refuse. A crash at any point is settled the same way on the
        next command."""
-    if os.path.lexists(set_aside_op_path()):
+    if _set_aside_op_incomplete():
         raise PendingStoreError("%s — nothing was changed" % SET_ASIDE_INCOMPLETE_MSG, 0)
     pending_left = resolve_transition_archive()  # never stack a second archive on an unsettled one
     if pending_left:
@@ -1332,9 +1417,9 @@ def commit_account_transition(new_config):
         failed = _restore_archived_queue()  # renames back and fsyncs; "" only once durable
         if not failed:
             try:
-                _unlink_durably(manifest_path)
+                _note_cleanup(_retire_record(manifest_path, {"version": 2, "state": "completed", "outcome": "aborted"}))
             except OSError:
-                pass  # a record left behind is settled by scope (the old config): restore finds nothing
+                pass  # left in its previous state: settled by scope (the old config), restore finds nothing
             raise PendingStoreError("%s — nothing was changed" % reason, 0) from error
         raise PendingStoreError(
             "%s — nothing was changed; the queued changes are kept in %s (restore pending: %s)" % (reason, _archive_names(), failed), 0
@@ -1402,6 +1487,9 @@ def write_clear_block(op_ids):
     return written
 
 
+QUEUE_NOT_DURABLE_PREFIX = "the local queue's removal is not yet confirmed on disk "
+
+
 def remove_clear_block():
     """Remove every copy, checking each. Returns "" on success, else a description of the copy that
     could not be removed (the block then stays in force). The queue directory is fsynced first, so
@@ -1410,20 +1498,16 @@ def remove_clear_block():
     try:
         _fsync_dirs([pending_path()])
     except OSError as error:
-        return "the local queue's state is not durable yet (%s)" % (error,)
+        return QUEUE_NOT_DURABLE_PREFIX + "(%s)" % (error,)
+    released = {"version": 2, "released": True, "opIds": [], "pendingPath": str(pending_path()), "at": utc_stamp(now_utc())}
     failed = []
     for path in clear_block_paths():
+        if not os.path.lexists(path):
+            continue
         try:
-            path.unlink()
-        except FileNotFoundError:
-            pass
+            _note_cleanup(_retire_record(path, released))
         except OSError as error:
-            failed.append("%s (%s)" % (path, error))
-    if not failed:
-        try:
-            _fsync_dirs(clear_block_paths())
-        except OSError as error:
-            failed.append("marker removal not durable yet (%s)" % (error,))
+            failed.append("%s (%s)" % (path, error))  # still holding: the hold stays, as reported
     return "; ".join(failed)
 
 
@@ -1433,7 +1517,7 @@ def clear_block_op_ids():
     blocked = set()
     for path in clear_block_paths():
         data = _read_json_dict(path)
-        if data.get("version") == 2 and str(data.get("pendingPath") or "") == str(pending_path()):
+        if data.get("version") == 2 and not data.get("released") and str(data.get("pendingPath") or "") == str(pending_path()):
             blocked.update(str(x) for x in (data.get("opIds") or []) if x)
     return blocked
 
@@ -1478,6 +1562,8 @@ def clear_block_state(ops):
     if not clear_block_op_ids():
         return "", False
     failed = remove_clear_block()
+    if failed.startswith(QUEUE_NOT_DURABLE_PREFIX):
+        return "The failed-Clear hold stays until %s; it is lifted automatically once it is" % failed, True
     if failed:
         return "Could not remove the failed-Clear marker %s; queued changes stay held until it is removed" % failed, True
     return "", False
@@ -4259,7 +4345,7 @@ def flush_pending(
 
         # A journaled Discard / Restore of set-aside changes is incomplete: nothing is replayed
         # until the user finishes it (its partially restored queue must not be sent half-way).
-        if ops and os.path.lexists(set_aside_op_path()):
+        if ops and _set_aside_op_incomplete():
             return _held(SET_ASIDE_INCOMPLETE_MSG)
 
         # 1. Validate the user's answer first (head op + token as shown, which includes any clearHeld
@@ -6518,6 +6604,9 @@ def cmd_set_aside_queue(args):
     token = str(args.token or "")
     with _account_transition_lock():
         op = _read_set_aside_op()
+        if op is not None and op.get("state") == "completed":
+            raise ApiError("That %s already finished; only its cleanup is pending and completes automatically — "
+                           "nothing was changed" % op["action"], 409)
         if op is not None:
             if token != op["token"] or action != op["action"]:
                 raise ApiError("%s — nothing was changed" % SET_ASIDE_INCOMPLETE_MSG, 409)
@@ -6565,13 +6654,33 @@ def cmd_set_aside_queue(args):
                 raise PendingStoreError("%s incomplete: %s (%s) — press Retry to finish" % (verb, source, error), 0) from error
         try:
             _fsync_dirs(touched)
-            _unlink_durably(set_aside_manifest_path())
-            _unlink_durably(set_aside_op_path())
         except OSError as error:
+            # The journal is still resumable: Retry redoes the (idempotent) steps and this sync.
             raise PendingStoreError("%s incomplete: not yet durable (%s) — press Retry to finish" % (verb, error), 0) from error
+        completed = {"version": 1, "state": "completed", "action": action, "count": count, "at": utc_stamp(now_utc())}
+        try:
+            _write_private_json(set_aside_op_path(), completed, indent=None, durable=True)
+        except WriteNotDurable:
+            pass  # visible; if a crash undoes it, the resumable journal comes back and Retry is valid
+        except OSError as error:
+            raise PendingStoreError("%s incomplete: could not record completion (%s) — press Retry to finish" % (verb, error), 0) from error
+        # Finished. From here on nothing can fail the decision; cleanup that is not confirmed is
+        # reported as such (no Retry) and finished silently by the next command.
+        cleanup = ""
+        try:
+            set_aside_manifest_path().unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            cleanup = "cleanup of %s is pending (%s); it finishes automatically on the next action" % (set_aside_manifest_path().name, error)
+        if not cleanup:
+            cleanup = _retire_record(set_aside_op_path(), completed)
     payload = _local_state_payload(load_config())
     payload["note"] = ("Restored %d set-aside change%s" if action == "restore" else "Discarded %d set-aside change%s") % (
         count, "" if count == 1 else "s")
+    if cleanup:
+        payload["note"] += " — %s finished; %s" % (verb, cleanup)
+        payload["cleanupPending"] = True
     return payload
 
 
@@ -6641,6 +6750,13 @@ def cmd_clear_pending(args):
                 "be sent on the next sync or action — fix the file and press Clear again" % (failure, block_error)
             )
         payload.pop("note", None)
+        return payload
+    if marker_left.startswith(QUEUE_NOT_DURABLE_PREFIX):
+        payload["ok"] = False
+        payload["error"] = (
+            "Cleared the local queue, but %s; the failed-Clear hold stays in place (so nothing that reappears is "
+            "sent) and is lifted automatically once the removal is confirmed" % marker_left
+        )
         return payload
     if marker_left:
         payload["ok"] = False
@@ -6988,8 +7104,12 @@ def _preflight_state_files(queue_only=False):
 
 def main(argv):
     args = build_parser().parse_args(argv)
+    del _CLEANUP_NOTES[:]  # notes belong to this command only
     try:
         _preflight_state_files(queue_only=args.handler is cmd_set_aside_queue)
+        if any(os.path.lexists(p) for p in [set_aside_op_path()] + list(clear_block_paths())):
+            with _account_transition_lock():
+                _finish_completed_records()
         if args.handler is not cmd_set_aside_queue:
             # The decision on an earlier set-aside queue must stay possible even while a later
             # interrupted change waits for it ("discard or restore them first").
@@ -7027,6 +7147,10 @@ def main(argv):
             _attach_set_aside(payload)
         except Exception:
             pass
+        if _CLEANUP_NOTES:
+            notes = "; ".join(dict.fromkeys(_CLEANUP_NOTES))
+            payload["cleanupNote"] = notes
+            payload["note"] = ("%s — %s" % (payload["note"], notes)) if payload.get("note") else notes
     json.dump(payload, sys.stdout)
     sys.stdout.write("\n")
     return 0

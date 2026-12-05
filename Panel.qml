@@ -1001,7 +1001,7 @@ Panel {
                 }
 
                 Button {
-                  visible: clockify.setAsideIncomplete === "" && clockify.setAsideRestorable
+                  visible: clockify.setAsideIncomplete === "" && clockify.setAsideToken !== "" && clockify.setAsideRestorable
                   text: "Restore"
                   bordered: true
                   enabled: !clockify.actionBusy && !clockify.refreshing && clockify.pendingActionArmed && clockify.setAsideToken !== ""
@@ -1012,7 +1012,7 @@ Panel {
                 }
 
                 Button {
-                  visible: clockify.setAsideIncomplete === ""
+                  visible: clockify.setAsideIncomplete === "" && clockify.setAsideToken !== ""
                   text: "Discard"
                   bordered: true
                   enabled: !clockify.actionBusy && !clockify.refreshing && clockify.pendingActionArmed && clockify.setAsideToken !== ""
