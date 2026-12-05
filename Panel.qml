@@ -4,6 +4,7 @@ import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
@@ -19,9 +20,9 @@ Panel {
   readonly property string barTooltip: button.tooltipText
 
   readonly property string helperPath: String(Qt.resolvedUrl("clockify.py")).replace(/^file:\/\//, "")
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
-  readonly property color accent: Color.accent
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color accent: Commons.Color.accent
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
@@ -1216,7 +1217,7 @@ Panel {
             visible: clockify.configured
             value: root.activeTab
             foreground: root.foreground
-            background: Color.popups.background
+            background: Commons.Color.popups.background
             accent: root.accent
             fontFamily: root.fontFamily
             options: [
@@ -1253,7 +1254,7 @@ Panel {
               ButtonGroup {
                 value: root.trackerMode
                 foreground: root.foreground
-                background: Color.popups.background
+                background: Commons.Color.popups.background
                 accent: root.accent
                 fontFamily: root.fontFamily
                 options: [
@@ -1756,7 +1757,7 @@ Panel {
             ButtonGroup {
               value: root.periodMode
               foreground: root.foreground
-              background: Color.popups.background
+              background: Commons.Color.popups.background
               accent: root.accent
               fontFamily: root.fontFamily
               fontSize: Style.font.caption
@@ -2068,7 +2069,7 @@ Panel {
                 ButtonGroup {
                   value: root.filterBillable
                   foreground: root.foreground
-                  background: Color.popups.background
+                  background: Commons.Color.popups.background
                   accent: root.accent
                   fontFamily: root.fontFamily
                   fontSize: Style.font.caption
@@ -2279,7 +2280,7 @@ Panel {
                 ButtonGroup {
                   value: root.breakdownMode
                   foreground: root.foreground
-                  background: Color.popups.background
+                  background: Commons.Color.popups.background
                   accent: root.accent
                   fontFamily: root.fontFamily
                   fontSize: Style.font.caption
@@ -2754,7 +2755,7 @@ Panel {
             ButtonGroup {
               value: root.manageTab
               foreground: root.foreground
-              background: Color.popups.background
+              background: Commons.Color.popups.background
               accent: root.accent
               fontFamily: root.fontFamily
               options: [
@@ -3288,7 +3289,7 @@ Panel {
             ButtonGroup {
               value: clockify.panelWidth + "x" + clockify.panelHeight
               foreground: root.foreground
-              background: Color.popups.background
+              background: Commons.Color.popups.background
               accent: root.accent
               fontFamily: root.fontFamily
               fontSize: Style.font.caption
@@ -3401,7 +3402,7 @@ Panel {
                 ButtonGroup {
                   value: String(clockify.timeStepMinutes)
                   foreground: root.foreground
-                  background: Color.popups.background
+                  background: Commons.Color.popups.background
                   accent: root.accent
                   fontFamily: root.fontFamily
                   fontSize: Style.font.caption
@@ -3455,7 +3456,7 @@ Panel {
                 ButtonGroup {
                   value: String(clockify.quickStepMinutes)
                   foreground: root.foreground
-                  background: Color.popups.background
+                  background: Commons.Color.popups.background
                   accent: root.accent
                   fontFamily: root.fontFamily
                   fontSize: Style.font.caption
@@ -3488,7 +3489,7 @@ Panel {
             ButtonGroup {
               value: clockify.durationFormat
               foreground: root.foreground
-              background: Color.popups.background
+              background: Commons.Color.popups.background
               accent: root.accent
               fontFamily: root.fontFamily
               fontSize: Style.font.caption
@@ -3710,7 +3711,7 @@ Panel {
             ButtonGroup {
               value: clockify.weekStart
               foreground: root.foreground
-              background: Color.popups.background
+              background: Commons.Color.popups.background
               accent: root.accent
               fontFamily: root.fontFamily
               options: [
