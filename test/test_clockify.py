@@ -6504,26 +6504,6 @@ class V1316SetAsideAndBoundedReadTests(unittest.TestCase):
                 self.assertFalse(clockify.pending_path().exists())
                 self.assertEqual(self._sa(clockify.pending_path()).read_bytes(), archived)
 
-    def test_partial_restore_never_brings_the_queue_back_without_its_hold(self):
-        before, _, archived = self._v1_interrupted()
-        clockify.save_config({"apiKey": "k-other", "workspaceId": "w7", "authEpoch": "restored-backup"})
-        self._main(["set-config"])
-        clockify.config_path().write_bytes(before[str(clockify.config_path())])
-        token = self._main(["set-config"])["setAsideToken"]
-        real_replace = os.replace
-        runtime_marker = self._sa(clockify.clear_block_paths()[1])
-
-        def _replace(src, dst, *a, **kw):
-            if Path(src) == runtime_marker:
-                raise OSError(5, "Input/output error")
-            return real_replace(src, dst, *a, **kw)
-
-        with mock.patch.object(clockify.os, "replace", side_effect=_replace):
-            out = self._main(["set-aside-queue", "--action", "restore", "--token", token])
-        self.assertFalse(out["ok"])
-        self.assertFalse(clockify.pending_path().exists())  # the queue stays set aside
-        self.assertEqual(self._sa(clockify.pending_path()).read_bytes(), archived)
-
     def test_no_phantom_set_aside_when_nothing_was_archived(self):
         self._seed_cache()  # empty queue
         self._crash_during("switch", save_config=_Crash())
@@ -6543,6 +6523,249 @@ class V1316SetAsideAndBoundedReadTests(unittest.TestCase):
         out = self._main(["set-aside-queue", "--action", "discard", "--token", token])
         self.assertTrue(out["ok"], msg=out)
         self.assertTrue(stat.S_ISFIFO(os.lstat(clockify.cache_path()).st_mode))
+
+
+class V1317JournaledDecisionTests(unittest.TestCase):
+    """v1.3.17: a set-aside Discard / Restore is a journaled, resumable operation (every
+    intermediate state is its own; Retry finishes it), and no record (transition, set-aside,
+    decision journal, failed-Clear hold) is cleared before the directories it touched are fsynced
+    in that same run."""
+
+    setUp = V135RaceTests.setUp
+    tearDown = V135RaceTests.tearDown
+    _seed_cache = V135RaceTests._seed_cache
+    _pending = V135RaceTests._pending
+    _flush = V135RaceTests._flush
+    _enqueue = V1312ApprovedSetTests._enqueue
+    _queue_a_b_and_fail_clear = V1312ApprovedSetTests._queue_a_b_and_fail_clear
+    _clear = V1310QueueStoreTests._clear
+    _deny_unlink_of = staticmethod(V1310QueueStoreTests._deny_unlink_of)
+    _files = V1314TransitionArchiveTests._files
+    _leftovers = V1314TransitionArchiveTests._leftovers
+    _held_queue = V1314TransitionArchiveTests._held_queue
+    _transitions = V1314TransitionArchiveTests._transitions
+    _offline = V1314TransitionArchiveTests._offline
+    _crash_during = V1314TransitionArchiveTests._crash_during
+    _crash_before_commit = V1315DurabilityTests._crash_before_commit
+    _bounded = V1316SetAsideAndBoundedReadTests._bounded
+    _main = V1316SetAsideAndBoundedReadTests._main
+    _sa = staticmethod(V1316SetAsideAndBoundedReadTests._sa)
+    _v1_interrupted = V1316SetAsideAndBoundedReadTests._v1_interrupted
+
+    def _set_aside(self, restorable=True):
+        """Queue A, B (held by a failed Clear: flags + both marker copies) set aside by a v1 change."""
+        before, _, archived = self._v1_interrupted()
+        old_config = before[str(clockify.config_path())]
+        clockify.save_config({"apiKey": "k-other", "workspaceId": "w7", "authEpoch": "restored-backup"})
+        self._main(["set-config"])
+        if restorable:
+            clockify.config_path().write_bytes(old_config)
+        res = self._main(["set-config"])
+        files = {p: self._sa(p).read_bytes() for p in clockify._queue_state_paths()}
+        self.assertEqual(len(files), 3)
+        return res, files
+
+    def _op_path(self):
+        return clockify.config_path().with_name("clockify-set-aside-op.json")
+
+    def _sa_record(self):
+        return clockify.config_path().with_name("clockify-set-aside.json")
+
+    def _fail_move_of(self, path, op):
+        real = {"replace": os.replace, "unlink": os.unlink}
+
+        def _replace(src, dst, *a, **kw):
+            if op == "replace" and Path(src) == path:
+                raise OSError(5, "Input/output error")
+            return real["replace"](src, dst, *a, **kw)
+
+        real_path_unlink = Path.unlink
+
+        def _unlink(self_path, *a, **kw):
+            if op == "unlink" and Path(self_path) == path:
+                raise PermissionError(13, "Permission denied", str(self_path))
+            return real_path_unlink(self_path, *a, **kw)
+
+        return contextlib.ExitStack(), _replace, _unlink
+
+    def _assert_incomplete(self, action, token):
+        res = self._main(["set-config"])
+        self.assertEqual(res["setAsideIncomplete"], action, msg=res)
+        self.assertEqual(res["setAsideToken"], token)  # Retry carries the journal's own token
+        self.assertIn("incomplete", res["setAsideNote"])
+        self.assertTrue(self._op_path().exists())
+        return res
+
+    def test_restore_failing_at_each_move_resumes_on_retry(self):
+        for index in range(3):
+            with self.subTest(failing=index):
+                self.tearDown()
+                self.setUp()
+                res, files = self._set_aside()
+                token = res["setAsideToken"]
+                target = self._sa(clockify._queue_state_paths()[index])
+                real_replace = os.replace
+
+                def _replace(src, dst, *a, **kw):
+                    if Path(src) == target:
+                        raise OSError(5, "Input/output error")
+                    return real_replace(src, dst, *a, **kw)
+
+                with mock.patch.object(clockify.os, "replace", side_effect=_replace):
+                    out = self._main(["set-aside-queue", "--action", "restore", "--token", token])
+                self.assertFalse(out["ok"])
+                first_error = out["error"]
+                # Meanwhile nothing is replayed or queued.
+                if clockify.pending_path().exists():
+                    api = FakeClockify()
+                    self.assertEqual(self._flush(api)["synced"], 0)
+                    self.assertEqual(api.calls, [])
+                with self.assertRaises(clockify.PendingStoreError):
+                    self._enqueue({"opId": "N", "kind": "add-manual", "localId": "local:N", "body": {}})
+                # Retry (as the panel offers it, with the token it shows now) finishes from where it stopped.
+                shown = self._main(["set-config"])
+                self.assertTrue(shown["setAsideRestorable"], msg=shown)  # a partly restored queue is its own
+                out = self._main(["set-aside-queue", "--action", "restore", "--token", shown["setAsideToken"]])
+                self.assertTrue(out["ok"], msg=out)
+                self.assertIn("Restore incomplete", first_error)
+                self.assertEqual(shown["setAsideIncomplete"], "restore")
+                self.assertEqual(shown["setAsideToken"], token)  # Retry carries the journal's own token
+                for path, data in files.items():
+                    self.assertEqual(path.read_bytes(), data)
+                    self.assertFalse(os.path.lexists(self._sa(path)))
+                self.assertFalse(self._op_path().exists())
+                self.assertFalse(self._sa_record().exists())
+                self.assertEqual([(o["opId"], o.get("clearHeld")) for o in self._pending()], [("A", True), ("B", True)])
+                self.assertEqual(out["setAsideCount"], 0)
+
+    def test_discard_failing_at_each_removal_resumes_on_retry(self):
+        for index in range(3):
+            with self.subTest(failing=index):
+                self.tearDown()
+                self.setUp()
+                res, files = self._set_aside(restorable=False)
+                token = res["setAsideToken"]
+                target = self._sa(clockify._queue_state_paths()[index])
+                real_unlink = Path.unlink
+
+                def _unlink(path_self, *a, **kw):
+                    if Path(path_self) == target:
+                        raise PermissionError(13, "Permission denied", str(path_self))
+                    return real_unlink(path_self, *a, **kw)
+
+                with mock.patch.object(Path, "unlink", _unlink):
+                    out = self._main(["set-aside-queue", "--action", "discard", "--token", token])
+                self.assertFalse(out["ok"])
+                shown = self._main(["set-config"])
+                out = self._main(["set-aside-queue", "--action", "discard", "--token", shown["setAsideToken"]])
+                self.assertTrue(out["ok"], msg=out)
+                self.assertEqual(shown["setAsideToken"], token)  # resumed under the token the user approved
+                self.assertFalse(any(os.path.lexists(self._sa(p)) for p in files))
+                self.assertFalse(self._op_path().exists())
+                self.assertFalse(self._sa_record().exists())
+
+    def test_decision_fsync_failure_keeps_the_journal_and_retry_syncs_before_clearing(self):
+        for action in ("restore", "discard"):
+            with self.subTest(action=action):
+                self.tearDown()
+                self.setUp()
+                res, files = self._set_aside(restorable=(action == "restore"))
+                real = clockify._fsync_dir
+                # The journal is written durably; every move succeeds; the directory sync after them fails.
+                with mock.patch.object(clockify, "_fsync_dirs", side_effect=OSError(5, "Input/output error")):
+                    out = self._main(["set-aside-queue", "--action", action, "--token", res["setAsideToken"]])
+                self.assertFalse(out["ok"])
+                self.assertTrue(self._sa_record().exists())  # record kept
+                self.assertTrue(self._op_path().exists())  # journal kept
+                self.assertIn("not yet durable", out["error"])
+                retry = self._assert_incomplete(action, res["setAsideToken"])
+                synced = []
+
+                def _count(directory):
+                    synced.append(str(directory))
+                    return real(directory)
+
+                with mock.patch.object(clockify, "_fsync_dir", side_effect=_count):
+                    out = self._main(["set-aside-queue", "--action", action, "--token", retry["setAsideToken"]])
+                self.assertTrue(out["ok"], msg=out)
+                self.assertIn(str(clockify.pending_path().parent), synced)  # re-synced in this run
+                self.assertFalse(self._op_path().exists())
+
+    def test_incomplete_decision_refuses_other_actions_and_tokens(self):
+        res, _ = self._set_aside()
+        with mock.patch.object(clockify, "_fsync_dirs", side_effect=OSError(5, "Input/output error")):
+            self._main(["set-aside-queue", "--action", "restore", "--token", res["setAsideToken"]])
+        for action, token in (("discard", res["setAsideToken"]), ("restore", "0" * 32)):
+            out = self._main(["set-aside-queue", "--action", action, "--token", token])
+            self.assertFalse(out["ok"])
+            self.assertEqual(out.get("httpStatus"), 409)
+            self.assertTrue(self._op_path().exists())
+        transitions, ident = self._transitions()
+        with self._offline(ident), self.assertRaises(clockify.PendingStoreError):
+            transitions["switch"]()
+
+    # ---- Finding 2: never clear a record before this run's fsync succeeded ----------------------
+
+    def test_set_aside_record_is_kept_until_its_directory_sync_succeeds(self):
+        before, archive, archived = self._v1_interrupted()
+        clockify.save_config({"apiKey": "k-other", "workspaceId": "w7", "authEpoch": "restored-backup"})
+        real = clockify._fsync_dir
+        with mock.patch.object(clockify, "_fsync_dirs", side_effect=OSError(5, "Input/output error")):
+            first = self._main(["set-config"])  # every rename succeeds, the directory sync fails
+            self.assertFalse(first["ok"], msg=first)
+            self.assertFalse(archive.exists())  # no source archive is left ...
+            self.assertTrue(clockify.transition_manifest_path().exists())  # ... but the record stays
+            second = self._main(["set-config"])  # still failing: still kept, not reported complete
+            self.assertFalse(second["ok"], msg=second)
+            self.assertTrue(clockify.transition_manifest_path().exists())
+        synced = []
+
+        def _count(directory):
+            synced.append(str(directory))
+            return real(directory)
+
+        with mock.patch.object(clockify, "_fsync_dir", side_effect=_count):
+            third = self._main(["set-config"])
+        self.assertTrue(third["ok"], msg=third)
+        self.assertIn(str(clockify.pending_path().parent), synced)  # re-synced before clearing
+        self.assertFalse(clockify.transition_manifest_path().exists())
+        self.assertEqual(self._sa(clockify.pending_path()).read_bytes(), archived)
+        self.assertEqual(third["setAsideCount"], 2)
+
+    def test_committed_discard_keeps_the_transition_record_until_durable(self):
+        self._held_queue()
+        real_save = clockify.save_config
+
+        def _save_then_die(cfg, durable=False):
+            real_save(cfg, durable=durable)
+            raise _Crash()
+
+        self._crash_during("set-key", save_config=_save_then_die)
+        calls = []
+        real = clockify._fsync_dir
+
+        def _fail_archive_dir(directory):
+            calls.append(directory)
+            if len(calls) > 1:  # the config's own sync passes; syncing the removed archives fails
+                raise OSError(5, "Input/output error")
+            return real(directory)
+
+        with mock.patch.object(clockify, "_fsync_dir", side_effect=_fail_archive_dir):
+            res = self._main(["set-config"])
+        self.assertFalse(res["ok"], msg=res)
+        self.assertTrue(clockify.transition_manifest_path().exists())
+        self.assertTrue(self._main(["set-config"])["ok"])
+        self.assertFalse(clockify.transition_manifest_path().exists())
+
+    def test_failed_clear_hold_is_not_lifted_before_the_queue_removal_is_durable(self):
+        self._queue_a_b_and_fail_clear()
+        self.assertTrue(all(p.exists() for p in clockify.clear_block_paths()))
+        clockify.pending_path().unlink()  # the queue is gone, but its directory is not synced yet
+        with mock.patch.object(clockify, "_fsync_dir", side_effect=OSError(5, "Input/output error")):
+            self.assertTrue(clockify.remove_clear_block())
+        self.assertTrue(all(p.exists() for p in clockify.clear_block_paths()))
+        self.assertEqual(clockify.remove_clear_block(), "")
+        self.assertFalse(any(p.exists() for p in clockify.clear_block_paths()))
 
 if __name__ == "__main__":
     unittest.main()

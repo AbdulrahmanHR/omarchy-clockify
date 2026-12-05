@@ -989,7 +989,19 @@ Panel {
                 spacing: Style.space(6)
 
                 Button {
-                  visible: clockify.setAsideRestorable
+                  visible: clockify.setAsideIncomplete !== ""
+                  text: "Retry"
+                  iconText: "󰑐"
+                  bordered: true
+                  enabled: !clockify.actionBusy && !clockify.refreshing && clockify.pendingActionArmed && clockify.setAsideToken !== ""
+                  foreground: root.urgent
+                  fontFamily: root.fontFamily
+                  fontSize: Style.font.caption
+                  onClicked: clockify.decideSetAside(clockify.setAsideIncomplete)
+                }
+
+                Button {
+                  visible: clockify.setAsideIncomplete === "" && clockify.setAsideRestorable
                   text: "Restore"
                   bordered: true
                   enabled: !clockify.actionBusy && !clockify.refreshing && clockify.pendingActionArmed && clockify.setAsideToken !== ""
@@ -1000,6 +1012,7 @@ Panel {
                 }
 
                 Button {
+                  visible: clockify.setAsideIncomplete === ""
                   text: "Discard"
                   bordered: true
                   enabled: !clockify.actionBusy && !clockify.refreshing && clockify.pendingActionArmed && clockify.setAsideToken !== ""
@@ -1851,7 +1864,7 @@ Panel {
               visible: clockify.pendingExportOverwritePath !== ""
               width: parent.width
               implicitHeight: exportConfirmRow.implicitHeight + Style.space(12)
-              radius: Style.radius("sm")
+              radius: Style.cornerRadius
               color: Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.12)
               border.width: 1
               border.color: Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.45)

@@ -90,6 +90,8 @@ Item {
   property string setAsideToken: ""
   property bool setAsideRestorable: false
   property string setAsideNote: ""
+  // "restore" / "discard" while that journaled decision is incomplete: the banner offers Retry.
+  property string setAsideIncomplete: ""
   onSetAsideTokenChanged: _disarmPendingActions()
   onPendingConflictTokenChanged: _disarmPendingActions()
   onPendingQueueTokenChanged: _disarmPendingActions()
@@ -782,6 +784,7 @@ Item {
     if (payload.setAsideToken !== undefined) setAsideToken = String(payload.setAsideToken || "")
     if (payload.setAsideRestorable !== undefined) setAsideRestorable = payload.setAsideRestorable === true
     if (payload.setAsideNote !== undefined) setAsideNote = String(payload.setAsideNote || "")
+    if (payload.setAsideIncomplete !== undefined) setAsideIncomplete = String(payload.setAsideIncomplete || "")
   }
 
   function _engageRateLimitBackoff(payload, msgText) {

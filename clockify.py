@@ -133,6 +133,12 @@ def set_aside_manifest_path():
     return _xdg_omarchy_dir() / "clockify-set-aside.json"
 
 
+def set_aside_op_path():
+    """Journal of a Discard / Restore of the set-aside queue the user approved: written durably
+    before the first step, removed (and that removal fsynced) only after every step is durable."""
+    return _xdg_omarchy_dir() / "clockify-set-aside-op.json"
+
+
 CLEAR_BLOCK_NAME = "clockify-clear-blocked.json"
 
 
@@ -750,6 +756,8 @@ def _read_pending_for_write():
         # An account change was interrupted after this process passed recovery: writing a fresh queue
         # now would block restoring the archived one. The next command settles it first.
         raise PendingStoreError("An interrupted account change is not settled yet; nothing was saved — try again", 0)
+    if os.path.lexists(set_aside_op_path()):
+        raise PendingStoreError("%s; nothing was saved" % SET_ASIDE_INCOMPLETE_MSG, 0)
     try:
         raw = _read_state_bytes(path)
     except StateFileError as error:
@@ -1081,10 +1089,14 @@ def resolve_transition_archive():
             "the active settings are not the ones this account change wrote" if new_scope is not None
             else "an account change from an older version was interrupted, and it cannot be proven which settings it wrote"
         )
-    if decision == "set-aside" and not any(os.path.lexists(_archive_path(p)) for p in _queue_state_paths()):
+    transition_key = str(manifest.get("id") or manifest.get("at") or "")
+    if decision == "set-aside" and not any(os.path.lexists(_archive_path(p)) for p in _queue_state_paths()) \
+            and not _set_aside_record_is(transition_key):
         pass  # nothing was archived (empty queue, or already decided): there is nothing to set aside
     elif decision == "set-aside":
-        failed = _set_aside_archive(old_scope, reason, str(manifest.get("id") or manifest.get("at") or ""))
+        # Also when every archive was already moved by an earlier attempt: its fsync is redone here,
+        # and the transition record is cleared only once that succeeded in this run.
+        failed = _set_aside_archive(old_scope, reason, transition_key)
         if failed:
             return "%s; %s" % (failed, kept)
     elif decision == "restore":
@@ -1099,15 +1111,23 @@ def resolve_transition_archive():
         # Committed and durable: the archive is the discarded old queue. Its files are never read
         # under these names; one that cannot be deleted now is deleted before the next transition.
         _discard_archived_queue()
+        try:
+            _fsync_dirs([_archive_path(p) for p in _queue_state_paths()])
+        except OSError as error:
+            return "Removing the discarded queue is not durable yet (%s); %s" % (error, kept)
+    # Every directory touched was fsynced in this run: only now is the record cleared (durably).
     try:
-        manifest_path.unlink()
-    except FileNotFoundError:
-        pass
+        _unlink_durably(manifest_path)
     except OSError as error:
-        return "%s (%s)" % (manifest_path, error)
-    # The manifest's removal need not be durable: if it reappears after a crash it is settled again
-    # with the same outcome (the queue is already restored durably, or the config already durable).
+        return "Could not durably remove %s (%s); it is settled again on the next action" % (manifest_path, error)
     return ""
+
+
+def _set_aside_record_is(transition_key):
+    """True if the set-aside record on disk belongs to this transition (a set-aside in progress)."""
+    if not os.path.lexists(set_aside_manifest_path()):
+        return False
+    return str(_read_json_dict(set_aside_manifest_path()).get("transitionAt") or "") == transition_key
 
 
 def _set_aside_path(path):
@@ -1149,11 +1169,38 @@ def _set_aside_archive(old_scope, reason, transition_at):
     return ""
 
 
+def _read_set_aside_op():
+    """The journaled decision in progress, or None. Raises StateFileError if the journal exists but
+    cannot be read or parsed (it is then never treated as absent)."""
+    raw = _read_state_bytes(set_aside_op_path())
+    if raw is None:
+        return None
+    try:
+        op = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        op = None
+    if not isinstance(op, dict) or op.get("version") != 1 or op.get("action") not in ("discard", "restore") \
+            or not str(op.get("token") or ""):
+        raise StateFileError("%s is damaged; it was left as it is" % set_aside_op_path(), 0)
+    return op
+
+
 def set_aside_state():
     """What is set aside, for the panel and for validating a decision: None when nothing is.
     The token is the digest of the exact set-aside manifest and files, so a decision applies only
     to what was shown. restorable: the settings of the account it was queued for are active again
-    (positively read) and nothing else is queued."""
+    (positively read) and nothing else is queued or unsettled. While a journaled decision is
+    incomplete, that decision (its action, token and count) is returned as "incomplete": its
+    partially moved files are its own, never a foreign queue, and Retry resumes it."""
+    op = _read_set_aside_op()
+    if op is not None:
+        return {
+            "count": int(op.get("count") or 0),
+            "token": str(op["token"]),
+            "restorable": op["action"] == "restore",
+            "reason": str(op.get("reason") or ""),
+            "incomplete": op["action"],
+        }
     manifest_path = set_aside_manifest_path()
     if not os.path.lexists(manifest_path):
         return None
@@ -1189,31 +1236,43 @@ def set_aside_state():
         "token": digest.hexdigest()[:32],
         "restorable": restorable,
         "reason": str(manifest.get("reason") or "") if isinstance(manifest, dict) else "",
+        "incomplete": "",
     }
 
 
 def _attach_set_aside(payload):
+    empty = {"setAsideCount": 0, "setAsideToken": "", "setAsideRestorable": False, "setAsideIncomplete": "",
+             "setAsideNote": ""}
     try:
         state = set_aside_state()
     except ApiError as error:
-        payload["setAsideCount"], payload["setAsideToken"], payload["setAsideRestorable"] = 0, "", False
+        payload.update(empty)
         payload["setAsideNote"] = "Queued changes were set aside but cannot be read: %s" % (error,)
         return
     if not state:
-        payload.update({"setAsideCount": 0, "setAsideToken": "", "setAsideRestorable": False, "setAsideNote": ""})
+        payload.update(empty)
         return
+    n = state["count"]
+    plural = "" if n == 1 else "s"
+    if state["incomplete"]:
+        note = ("%s of %d set-aside change%s is incomplete; press Retry to finish it (nothing else is sent "
+                "or queued until then)" % ("Restore" if state["incomplete"] == "restore" else "Discard", n, plural))
+    else:
+        note = "%d queued change%s from an interrupted account change %s set aside (%s); they are not sent. %s" % (
+            n, plural, "was" if n == 1 else "were", state["reason"] or "it could not be settled automatically",
+            "Restore them, or discard them." if state["restorable"] else
+            "They can be restored only while that account's settings are active; otherwise discard them.",
+        )
     payload.update({
-        "setAsideCount": state["count"],
+        "setAsideCount": n,
         "setAsideToken": state["token"],
         "setAsideRestorable": state["restorable"],
-        "setAsideNote": "%d queued change%s from an interrupted account change %s set aside (%s); they are not "
-                        "sent. %s" % (
-                            state["count"], "" if state["count"] == 1 else "s", "was" if state["count"] == 1 else "were",
-                            state["reason"] or "it could not be settled automatically",
-                            "Restore them, or discard them." if state["restorable"] else
-                            "They can be restored only while that account's settings are active; otherwise discard them.",
-                        ),
+        "setAsideIncomplete": state["incomplete"],
+        "setAsideNote": note,
     })
+
+
+SET_ASIDE_INCOMPLETE_MSG = "A Discard / Restore of set-aside changes is incomplete; press Retry to finish it first"
 
 
 def recover_interrupted_transition():
@@ -1236,6 +1295,8 @@ def commit_account_transition(new_config):
        config is still in force, delete them only once the new config is positively read and
        durable, otherwise keep them and refuse. A crash at any point is settled the same way on the
        next command."""
+    if os.path.lexists(set_aside_op_path()):
+        raise PendingStoreError("%s — nothing was changed" % SET_ASIDE_INCOMPLETE_MSG, 0)
     pending_left = resolve_transition_archive()  # never stack a second archive on an unsettled one
     if pending_left:
         raise PendingStoreError("An interrupted account change could not be settled: %s — nothing was changed" % pending_left, 0)
@@ -1268,12 +1329,12 @@ def commit_account_transition(new_config):
         raise PendingStoreError("Could not set aside the local queue (%s) — nothing was changed" % (error,), 0) from error
 
     def _abort(reason, error):
-        failed = _restore_archived_queue()
+        failed = _restore_archived_queue()  # renames back and fsyncs; "" only once durable
         if not failed:
             try:
-                manifest_path.unlink()
+                _unlink_durably(manifest_path)
             except OSError:
-                pass
+                pass  # a record left behind is settled by scope (the old config): restore finds nothing
             raise PendingStoreError("%s — nothing was changed" % reason, 0) from error
         raise PendingStoreError(
             "%s — nothing was changed; the queued changes are kept in %s (restore pending: %s)" % (reason, _archive_names(), failed), 0
@@ -1343,7 +1404,13 @@ def write_clear_block(op_ids):
 
 def remove_clear_block():
     """Remove every copy, checking each. Returns "" on success, else a description of the copy that
-    could not be removed (the block then stays in force)."""
+    could not be removed (the block then stays in force). The queue directory is fsynced first, so
+    the hold is never lifted before the queue state that justified lifting it (e.g. the removal of
+    pending.json by Clear) is durable; the markers' own removal is fsynced afterwards."""
+    try:
+        _fsync_dirs([pending_path()])
+    except OSError as error:
+        return "the local queue's state is not durable yet (%s)" % (error,)
     failed = []
     for path in clear_block_paths():
         try:
@@ -1352,6 +1419,11 @@ def remove_clear_block():
             pass
         except OSError as error:
             failed.append("%s (%s)" % (path, error))
+    if not failed:
+        try:
+            _fsync_dirs(clear_block_paths())
+        except OSError as error:
+            failed.append("marker removal not durable yet (%s)" % (error,))
     return "; ".join(failed)
 
 
@@ -4185,6 +4257,11 @@ def flush_pending(
                 "error": message,
             }
 
+        # A journaled Discard / Restore of set-aside changes is incomplete: nothing is replayed
+        # until the user finishes it (its partially restored queue must not be sent half-way).
+        if ops and os.path.lexists(set_aside_op_path()):
+            return _held(SET_ASIDE_INCOMPLETE_MSG)
+
         # 1. Validate the user's answer first (head op + token as shown, which includes any clearHeld
         #    flag). A stale answer changes nothing: the hold, if any, stays intact.
         if answering_requested:
@@ -6417,59 +6494,84 @@ def _local_state_payload(config):
     return payload
 
 
+def _unlink_durably(path):
+    """Remove a record file, then fsync its directory. Raises OSError (a missing file is fine)."""
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    _fsync_dirs([path])
+
+
 def cmd_set_aside_queue(args):
-    """The user's explicit decision on a set-aside queue, bound to the token of what was shown:
-    discard deletes it; restore moves it back as the current queue only while the settings of the
-    account it was queued for are active and nothing else is queued. Anything else changes nothing."""
+    """The user's explicit decision on a set-aside queue, bound to the token of what was shown,
+    run as a journaled, resumable operation:
+    1. validate (token; for restore: that account's settings active, nothing else queued) and
+       durably write the journal (action, token, count);
+    2. each step is idempotent: restore moves each set-aside file back (queue first, marker copies
+       last; a file already moved is skipped, a foreign file at the destination stops it); discard
+       removes each set-aside file;
+    3. fsync every directory touched; 4. remove the set-aside record, fsync; 5. remove the journal,
+       fsync. Any failure keeps the journal: the panel shows "incomplete — Retry", and the same
+       command with the journal's token resumes from where it stopped."""
     action = str(args.action or "")
     token = str(args.token or "")
     with _account_transition_lock():
-        state = set_aside_state()
-        if not state:
-            raise ApiError("No queued changes are set aside — nothing was changed", 409)
-        if not token or token != state["token"]:
-            raise ApiError("The set-aside changes are not the ones shown — nothing was changed; review them again", 409)
-        if action == "restore" and not state["restorable"]:
-            raise ApiError(
-                "These changes can be restored only while the settings of the account they were queued for are "
-                "active and no other changes are queued — nothing was changed",
-                409,
-            )
-        failed = []
-        # Restore moves the marker copies back before the queue and stops at the first failure, so a
-        # live queue never comes back without the failed-Clear hold that came with it.
-        for path in (reversed(_queue_state_paths()) if action == "restore" else _queue_state_paths()):
+        op = _read_set_aside_op()
+        if op is not None:
+            if token != op["token"] or action != op["action"]:
+                raise ApiError("%s — nothing was changed" % SET_ASIDE_INCOMPLETE_MSG, 409)
+            count = int(op.get("count") or 0)
+        else:
+            state = set_aside_state()
+            if not state:
+                raise ApiError("No queued changes are set aside — nothing was changed", 409)
+            if not token or token != state["token"]:
+                raise ApiError("The set-aside changes are not the ones shown — nothing was changed; review them again", 409)
+            if action == "restore" and not state["restorable"]:
+                raise ApiError(
+                    "These changes can be restored only while the settings of the account they were queued for are "
+                    "active and no other changes are queued — nothing was changed",
+                    409,
+                )
+            count = state["count"]
+            try:
+                _write_private_json(set_aside_op_path(), {"version": 1, "action": action, "token": token, "count": count,
+                                                          "reason": state["reason"], "at": utc_stamp(now_utc())},
+                                    indent=None, durable=True)
+            except OSError as error:
+                try:
+                    set_aside_op_path().unlink()  # not durable: nothing has been moved yet
+                except OSError:
+                    pass
+                raise PendingStoreError("Could not start: %s — nothing was changed" % (error,), 0) from error
+        verb = "Restore" if action == "restore" else "Discard"
+        touched = []
+        for path in _queue_state_paths():  # queue first, marker copies last
             source = _set_aside_path(path)
+            touched += [source, path]
             if not os.path.lexists(source):
-                continue
+                continue  # already moved / removed by an earlier attempt (or never set aside)
             try:
                 if action == "restore":
+                    if os.path.lexists(path):
+                        raise OSError(17, "%s exists and was not restored from %s" % (path.name, source.name))
                     os.replace(source, path)
                 else:
                     source.unlink()
             except FileNotFoundError:
-                pass
+                continue
             except OSError as error:
-                failed.append("%s (%s)" % (source, error))
-                if action == "restore":
-                    break
+                raise PendingStoreError("%s incomplete: %s (%s) — press Retry to finish" % (verb, source, error), 0) from error
         try:
-            _fsync_dirs(_queue_state_paths())
+            _fsync_dirs(touched)
+            _unlink_durably(set_aside_manifest_path())
+            _unlink_durably(set_aside_op_path())
         except OSError as error:
-            failed.append("not durable yet (%s)" % (error,))
-        if failed:
-            raise PendingStoreError(
-                "Could not %s the set-aside changes: %s — the rest stay set aside" % (action, "; ".join(failed)), 0
-            )
-        try:
-            set_aside_manifest_path().unlink()
-        except FileNotFoundError:
-            pass
-        except OSError as error:
-            raise PendingStoreError("Could not finish: %s (%s)" % (set_aside_manifest_path(), error), 0) from error
+            raise PendingStoreError("%s incomplete: not yet durable (%s) — press Retry to finish" % (verb, error), 0) from error
     payload = _local_state_payload(load_config())
     payload["note"] = ("Restored %d set-aside change%s" if action == "restore" else "Discarded %d set-aside change%s") % (
-        state["count"], "" if state["count"] == 1 else "s")
+        count, "" if count == 1 else "s")
     return payload
 
 
@@ -6866,7 +6968,7 @@ def build_parser():
 
 def _state_file_paths():
     paths = [config_path(), cache_path(), quota_path(), confirmed_ids_path(), transition_manifest_path(),
-             set_aside_manifest_path()]
+             set_aside_manifest_path(), set_aside_op_path()]
     for path in _queue_state_paths():
         paths += [path, _archive_path(path), _set_aside_path(path)]
     return paths
