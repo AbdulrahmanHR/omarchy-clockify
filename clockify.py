@@ -1130,7 +1130,8 @@ def resolve_transition_archive():
             "the active settings are not the ones this account change wrote" if new_scope is not None
             else "an account change from an older version was interrupted, and it cannot be proven which settings it wrote"
         )
-    transition_key = str(manifest.get("id") or manifest.get("at") or "")
+    transition_key = str(manifest.get("id") or manifest.get("at") or "") or (
+        "digest-" + hashlib.sha256(_read_state_bytes(manifest_path) or b"").hexdigest()[:32])  # never a shared ""
     if decision == "set-aside" and not any(os.path.lexists(_archive_path(p)) for p in _queue_state_paths()) \
             and not _set_aside_record_is(transition_key):
         pass  # nothing was archived (empty queue, or already decided): there is nothing to set aside
@@ -1167,7 +1168,7 @@ def resolve_transition_archive():
 
 def _set_aside_record_is(transition_key):
     """True if the set-aside record on disk belongs to this transition (a set-aside in progress)."""
-    if not os.path.lexists(set_aside_manifest_path()):
+    if not transition_key or not os.path.lexists(set_aside_manifest_path()):
         return False
     return str(_read_json_dict(set_aside_manifest_path()).get("transitionAt") or "") == transition_key
 
@@ -1227,13 +1228,18 @@ def _read_set_aside_op():
     return op
 
 
-def _set_aside_id(record):
-    """The identity of one set-aside instance (records from 1.3.16-1.3.18 have none: "legacy")."""
-    return str(record.get("id") or "legacy") if isinstance(record, dict) else ""
+def _is_instance_id(value):
+    """A set-aside instance id: 32 random hex digits (never a shared or default value)."""
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) is not None
 
 
-def _journal_set_aside_id(op):
-    return str(op.get("setAsideId") or "legacy") if isinstance(op, dict) else ""
+def _set_aside_files_digest():
+    """Digest of the set-aside files as they are now (each file's exact bytes, or absent)."""
+    digest = hashlib.sha256()
+    for path in _queue_state_paths():
+        raw = _read_state_bytes(_set_aside_path(path))
+        digest.update(b"\0" + (b"-" if raw is None else (b"+" + raw)))
+    return digest.hexdigest()
 
 
 def _current_set_aside_record():
@@ -1248,18 +1254,117 @@ def _current_set_aside_record():
     return raw, (record if isinstance(record, dict) else {})
 
 
+def _set_aside_identity(raw, record):
+    """The identity of the set-aside instance on disk: its own random id; a record from 1.3.16-1.3.18
+    not yet migrated (no id) is identified by its own record bytes and set-aside files, never by a
+    shared default."""
+    if isinstance(record, dict) and _is_instance_id(record.get("id")):
+        return record["id"]
+    return "content-" + hashlib.sha256(b"unmigrated-set-aside\0" + (raw or b"") + b"\0"
+                                       + _set_aside_files_digest().encode("ascii")).hexdigest()[:32]
+
+
+def _legacy_set_aside_tokens(raw, restore_progress=False):
+    """The decision tokens 1.3.16-1.3.19 issued for this exact unmigrated set-aside (1.3.19 prefixed
+    its "legacy" fallback id). With restore_progress, a file a legacy Restore already moved back
+    counts as still set aside: that Restore moved the queue first and marker copies last, and nothing
+    else could be queued while it was incomplete."""
+    tokens = []
+    for prefix in (b"", b"legacy\0"):
+        digest = hashlib.sha256()
+        digest.update(prefix)
+        digest.update(raw or b"")
+        for path in _queue_state_paths():
+            data = _read_state_bytes(_set_aside_path(path))
+            if data is None and restore_progress:
+                data = _read_state_bytes(path)
+            digest.update(b"\0" + (b"-" if data is None else (b"+" + data)))
+        tokens.append(digest.hexdigest()[:32])
+    return tokens
+
+
+def _journal_binds(op, raw, record):
+    """True only if the decision journal belongs to the set-aside instance on disk now:
+    - a journal with an instance id: the record's id, or (started before the record's migration was
+      written) the exact bytes of the unmigrated record (recordDigest);
+    - a journal without one (1.3.17/1.3.18, or 1.3.19's "legacy"): a completed one never binds; a
+      resumable one binds only if its token is exactly this set-aside's legacy token (kept in the
+      record as legacyToken once migrated)."""
+    if not isinstance(op, dict) or record is None:
+        return False
+    has_id = _is_instance_id(record.get("id"))
+    if _is_instance_id(op.get("setAsideId")):
+        if has_id:
+            return op["setAsideId"] == record["id"]
+        return bool(op.get("recordDigest")) and op.get("recordDigest") == hashlib.sha256(raw or b"").hexdigest()
+    if op.get("state") == "completed" or op.get("setAsideId") not in (None, "", "legacy"):
+        return False
+    token = str(op.get("token") or "")
+    if not token:
+        return False
+    if has_id:
+        return token == str(record.get("legacyToken") or "")
+    return token in _legacy_set_aside_tokens(raw) + _legacy_set_aside_tokens(raw, restore_progress=op.get("action") == "restore")
+
+
 def _bound_set_aside_op():
-    """The decision journal only if it belongs to the set-aside instance on disk now (same id);
-    otherwise None. A journal for another (older) set-aside is stale: never shown, never blocking,
-    and removed under the lock by _finish_completed_records. Raises StateFileError if the journal
-    exists but is damaged (then it is never treated as absent)."""
+    """The decision journal only if it belongs to the set-aside instance on disk now; otherwise None.
+    A journal for anything else is stale: never shown, never blocking; _finish_completed_records
+    removes a completed one and moves a resumable one aside (kept for inspection). Raises
+    StateFileError if the journal exists but is damaged (then it is never treated as absent)."""
     op = _read_set_aside_op()
     if op is None:
         return None
-    _, record = _current_set_aside_record()
-    if record is None or _journal_set_aside_id(op) != _set_aside_id(record):
-        return None
-    return op
+    raw, record = _current_set_aside_record()
+    return op if _journal_binds(op, raw, record) else None
+
+
+def _preserve_stale_journal(op):
+    """Move a stale journal off the journal path: a completed one is removed; a resumable one is
+    renamed aside (never deleted) for inspection. Returns True if the journal path is free."""
+    path = set_aside_op_path()
+    try:
+        if isinstance(op, dict) and op.get("state") == "completed":
+            path.unlink()
+        else:
+            os.replace(path, path.with_name("%s.stale-%s" % (path.name, uuid.uuid4().hex[:12])))
+        _fsync_dirs([path])
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return not os.path.lexists(path)  # ignored meanwhile (never shown, never blocking)
+    return True
+
+
+def _migrate_legacy_set_aside():
+    """Under the transition lock: give a set-aside record without an id (1.3.16-1.3.18) its own
+    fresh random id, durably (temp file, fsync, rename, directory fsync), with the digest of its
+    set-aside files. A resumable legacy journal that binds to it keeps binding (legacyToken, then
+    its own setAsideId). If the write fails, the record keeps its content identity until a later
+    command migrates it."""
+    raw, record = _current_set_aside_record()
+    if raw is None or not record or _is_instance_id(record.get("id")):
+        return
+    try:
+        op = _read_set_aside_op()
+    except ApiError:
+        return  # a damaged journal is reported elsewhere; decide nothing about it here
+    bound = op if (op is not None and _journal_binds(op, raw, record)) else None
+    new_id = bound["setAsideId"] if bound is not None and _is_instance_id(bound.get("setAsideId")) else uuid.uuid4().hex
+    migrated = dict(record, id=new_id, contentDigest=_set_aside_files_digest())
+    if bound is not None and not _is_instance_id(bound.get("setAsideId")):
+        migrated["legacyToken"] = str(bound["token"])
+    try:
+        _write_private_json(set_aside_manifest_path(), migrated, indent=None, durable=True)
+    except WriteNotDurable:
+        pass  # visible; a crash that undoes it leaves the unmigrated record, migrated again later
+    except OSError:
+        return
+    if bound is not None and bound.get("setAsideId") != new_id:
+        try:
+            _write_private_json(set_aside_op_path(), dict(bound, setAsideId=new_id), indent=None, durable=True)
+        except OSError:
+            pass  # still bound through legacyToken
 
 
 def set_aside_state():
@@ -1289,7 +1394,8 @@ def set_aside_state():
     digest = hashlib.sha256()
     manifest_raw, record = _current_set_aside_record()
     manifest_raw = manifest_raw or b""
-    digest.update(_set_aside_id(record).encode("utf-8") + b"\0")  # a token never spans set-aside instances
+    identity = _set_aside_identity(manifest_raw, record)
+    digest.update(identity.encode("utf-8") + b"\0")  # a token never spans set-aside instances
     digest.update(manifest_raw)
     count = 0
     for path in _queue_state_paths():
@@ -1316,7 +1422,7 @@ def set_aside_state():
         and not os.path.lexists(transition_manifest_path())
     )
     return {
-        "id": _set_aside_id(record),
+        "id": identity,
         "count": count,
         "token": digest.hexdigest()[:32],
         "restorable": restorable,
@@ -1376,27 +1482,38 @@ def _set_aside_op_incomplete():
     return op is not None and op.get("state") != "completed"
 
 
-def _finish_completed_records():
-    """Before every command (under the transition lock): records whose work finished but whose removal
-    was not confirmed (a completed decision journal, released failed-Clear markers) are removed
-    silently once their outcome still holds. Nothing is ever re-applied."""
+def _set_aside_record_unsettled():
+    """True if the set-aside record still needs its id, or nothing it describes is left."""
+    raw, record = _current_set_aside_record()
+    if raw is None:
+        return False
+    return not _is_instance_id(record.get("id")) or not any(
+        os.path.lexists(_set_aside_path(p)) or os.path.lexists(_archive_path(p)) for p in _queue_state_paths())
+
+
+def _finish_completed_records(migrate=True):
+    """Before every command (under the transition lock):
+    - a set-aside record without an id is migrated to its own random id (not by a decision command,
+      so the token it was shown with stays valid);
+    - a decision journal that belongs to no current set-aside is moved off the journal path (a
+      completed one removed, a resumable one kept aside for inspection);
+    - records whose work finished but whose removal was not confirmed (a completed decision
+      journal, a set-aside record with nothing left set aside, released failed-Clear markers) are
+      removed silently once their outcome still holds. Nothing is ever re-applied."""
+    if migrate:
+        _migrate_legacy_set_aside()
     try:
         op = _read_set_aside_op()
         bound = _bound_set_aside_op()
     except ApiError:
         op = bound = None
     if op is not None and bound is None:
-        # Stale: belongs to a set-aside that no longer exists (any newer set-aside has its own id).
-        try:
-            set_aside_op_path().unlink()
-            _fsync_dirs([set_aside_op_path()])
-        except FileNotFoundError:
-            pass
-        except OSError:
-            pass  # ignored anyway (never shown, never blocking); removed by a later command
+        _preserve_stale_journal(op)
         op = None
+    nothing_left = not any(os.path.lexists(_set_aside_path(p)) or os.path.lexists(_archive_path(p))
+                           for p in _queue_state_paths())
     if op is not None and op.get("state") == "completed":
-        if not any(os.path.lexists(_set_aside_path(p)) for p in _queue_state_paths()):
+        if nothing_left:
             try:
                 set_aside_manifest_path().unlink()
             except FileNotFoundError:
@@ -1404,6 +1521,14 @@ def _finish_completed_records():
             except OSError:
                 return
             _note_cleanup(_retire_record(set_aside_op_path(), op))
+    elif op is None and nothing_left and os.path.lexists(set_aside_manifest_path()) \
+            and not os.path.lexists(set_aside_op_path()) and not os.path.lexists(transition_manifest_path()):
+        # A record left by a finished decision (its journal already gone): nothing is set aside.
+        try:
+            set_aside_manifest_path().unlink()
+            _fsync_dirs([set_aside_manifest_path()])
+        except OSError:
+            pass
     for path in clear_block_paths():
         if os.path.lexists(path) and _read_json_dict(path).get("released"):
             _note_cleanup(_retire_record(path, _read_json_dict(path)))
@@ -1569,7 +1694,7 @@ def clear_block_op_ids():
     epoch = str(load_config().get("authEpoch") or "")
     for path in clear_block_paths():
         data = _read_json_dict(path)
-        if "authEpoch" in data and epoch and str(data.get("authEpoch") or "") != epoch:
+        if "authEpoch" in data and str(data.get("authEpoch") or "") != epoch:
             continue  # written under another account generation: it never holds this one's queue
         if data.get("version") == 2 and not data.get("released") and str(data.get("pendingPath") or "") == str(pending_path()):
             blocked.update(str(x) for x in (data.get("opIds") or []) if x)
@@ -6657,7 +6782,7 @@ def cmd_set_aside_queue(args):
     action = str(args.action or "")
     token = str(args.token or "")
     with _account_transition_lock():
-        _finish_completed_records()
+        _finish_completed_records(migrate=False)  # the token shown stays valid for this decision
         op = _bound_set_aside_op()
         if op is not None and op.get("state") == "completed":
             raise ApiError("That %s already finished; only its cleanup is pending and completes automatically — "
@@ -6666,7 +6791,7 @@ def cmd_set_aside_queue(args):
             if token != op["token"] or action != op["action"]:
                 raise ApiError("%s — nothing was changed" % SET_ASIDE_INCOMPLETE_MSG, 409)
             count = int(op.get("count") or 0)
-            set_aside_id = _journal_set_aside_id(op)
+            identity = {k: op[k] for k in ("setAsideId", "recordDigest") if op.get(k)}
         else:
             state = set_aside_state()
             if not state:
@@ -6680,11 +6805,23 @@ def cmd_set_aside_queue(args):
                     409,
                 )
             count = state["count"]
-            set_aside_id = state["id"]
+            raw, record = _current_set_aside_record()
+            if _is_instance_id(record.get("id")):
+                identity = {"setAsideId": record["id"]}
+            else:  # not migrated yet: a fresh id, bound to this record's exact bytes
+                identity = {"setAsideId": uuid.uuid4().hex, "recordDigest": hashlib.sha256(raw or b"").hexdigest()}
+            if os.path.lexists(set_aside_op_path()):
+                try:
+                    stale = _read_set_aside_op()
+                except ApiError:
+                    stale = None
+                finished = isinstance(stale, dict) and stale.get("state") == "completed"  # nothing to keep
+                if not _preserve_stale_journal(stale) and not finished:
+                    raise PendingStoreError("Could not move aside an unfinished decision record of an earlier "
+                                            "set-aside (%s) — nothing was changed" % set_aside_op_path(), 0)
             try:
-                _write_private_json(set_aside_op_path(), {"version": 1, "action": action, "token": token, "count": count,
-                                                          "setAsideId": set_aside_id,
-                                                          "reason": state["reason"], "at": utc_stamp(now_utc())},
+                _write_private_json(set_aside_op_path(), dict({"version": 1, "action": action, "token": token, "count": count,
+                                                               "reason": state["reason"], "at": utc_stamp(now_utc())}, **identity),
                                     indent=None, durable=True)
             except OSError as error:
                 try:
@@ -6715,8 +6852,8 @@ def cmd_set_aside_queue(args):
         except OSError as error:
             # The journal is still resumable: Retry redoes the (idempotent) steps and this sync.
             raise PendingStoreError("%s incomplete: not yet durable (%s) — press Retry to finish" % (verb, error), 0) from error
-        completed = {"version": 1, "state": "completed", "action": action, "count": count, "setAsideId": set_aside_id,
-                     "at": utc_stamp(now_utc())}
+        completed = dict({"version": 1, "state": "completed", "action": action, "count": count,
+                          "at": utc_stamp(now_utc())}, **identity)
         try:
             _write_private_json(set_aside_op_path(), completed, indent=None, durable=True)
         except WriteNotDurable:
@@ -7166,9 +7303,9 @@ def main(argv):
     del _CLEANUP_NOTES[:]  # notes belong to this command only
     try:
         _preflight_state_files(queue_only=args.handler is cmd_set_aside_queue)
-        if any(os.path.lexists(p) for p in [set_aside_op_path()] + list(clear_block_paths())):
+        if any(os.path.lexists(p) for p in [set_aside_op_path()] + list(clear_block_paths())) or _set_aside_record_unsettled():
             with _account_transition_lock():
-                _finish_completed_records()
+                _finish_completed_records(migrate=args.handler is not cmd_set_aside_queue)
         if args.handler is not cmd_set_aside_queue:
             # The decision on an earlier set-aside queue must stay possible even while a later
             # interrupted change waits for it ("discard or restore them first").

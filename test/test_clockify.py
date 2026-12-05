@@ -4,6 +4,7 @@
 import base64
 import contextlib
 import csv
+import hashlib
 import http.client
 import io
 import json
@@ -6871,9 +6872,9 @@ class V1318CompletedRecordTests(unittest.TestCase):
         res, _ = self._set_aside()
         self._main(["set-aside-queue", "--action", "restore", "--token", res["setAsideToken"]])
         # v1.3.19: the completed journal is bound to its set-aside instance, whose record also survived.
-        self._sa_record().write_text(json.dumps({"version": 1, "id": "S1", "scope": {}, "transitionAt": "x"}))
+        self._sa_record().write_text(json.dumps({"version": 1, "id": "1" * 32, "scope": {}, "transitionAt": "x"}))
         self._op_path().write_text(json.dumps({"version": 1, "state": "completed", "action": "restore", "count": 2,
-                                               "setAsideId": "S1"}))
+                                               "setAsideId": "1" * 32}))
         real_unlink = Path.unlink
         denied = {self._op_path(), self._sa_record()}
 
@@ -7095,6 +7096,214 @@ class V1319SetAsideIdentityTests(unittest.TestCase):
             self.assertEqual(data["authEpoch"], str(clockify.load_config().get("authEpoch") or ""))
         cfg = clockify.load_config()
         clockify.save_config(dict(cfg, authEpoch="a-newer-generation"))
+        self.assertEqual(clockify.clear_block_op_ids(), set())
+
+
+class V1320LegacyIdentityTests(unittest.TestCase):
+    """v1.3.20: no shared fallback identity. Records, journals and markers written by v1.3.16-1.3.18
+    (no ids) are migrated to their own random id or identified by their own content."""
+
+    setUp = V135RaceTests.setUp
+    tearDown = V135RaceTests.tearDown
+    _seed_cache = V135RaceTests._seed_cache
+    _pending = V135RaceTests._pending
+    _flush = V135RaceTests._flush
+    _enqueue = V1312ApprovedSetTests._enqueue
+    _queue_a_b_and_fail_clear = V1312ApprovedSetTests._queue_a_b_and_fail_clear
+    _clear = V1310QueueStoreTests._clear
+    _deny_unlink_of = staticmethod(V1310QueueStoreTests._deny_unlink_of)
+    _files = V1314TransitionArchiveTests._files
+    _leftovers = V1314TransitionArchiveTests._leftovers
+    _held_queue = V1314TransitionArchiveTests._held_queue
+    _transitions = V1314TransitionArchiveTests._transitions
+    _offline = V1314TransitionArchiveTests._offline
+    _crash_during = V1314TransitionArchiveTests._crash_during
+    _crash_before_commit = V1315DurabilityTests._crash_before_commit
+    _bounded = V1316SetAsideAndBoundedReadTests._bounded
+    _main = V1316SetAsideAndBoundedReadTests._main
+    _sa = staticmethod(V1316SetAsideAndBoundedReadTests._sa)
+    _v1_interrupted = V1316SetAsideAndBoundedReadTests._v1_interrupted
+    _set_aside = V1317JournaledDecisionTests._set_aside
+    _op_path = V1317JournaledDecisionTests._op_path
+    _sa_record = V1317JournaledDecisionTests._sa_record
+
+    # ---- v1.3.18-format files (written exactly as v1.3.18 wrote them) ---------------------------
+
+    def _legacy_set_aside(self, restorable=True, at=None):
+        """A set-aside whose record is in v1.3.18 format (no id); returns its record bytes."""
+        self._set_aside(restorable=restorable)
+        record = json.loads(self._sa_record().read_text())
+        for key in ("id", "contentDigest", "legacyToken"):
+            record.pop(key, None)
+        if at is not None:
+            record["at"] = at
+        raw = (json.dumps(record, indent=None, sort_keys=True) + "\n").encode()
+        self._sa_record().write_bytes(raw)
+        return raw
+
+    def _v1318_token(self, raw):
+        """The token v1.3.18 issued: digest of the record bytes and each set-aside file."""
+        digest = hashlib.sha256(raw)
+        for path in clockify._queue_state_paths():
+            sa = self._sa(path)
+            data = sa.read_bytes() if os.path.lexists(sa) else None
+            digest.update(b"\0" + (b"-" if data is None else (b"+" + data)))
+        return digest.hexdigest()[:32]
+
+    def _v1318_journal(self, **fields):
+        self._op_path().write_text(json.dumps(dict({"version": 1, "at": "2026-12-01T10:00:00Z"}, **fields),
+                                              indent=None, sort_keys=True) + "\n")
+
+    def _preserved(self):
+        return sorted(self._op_path().parent.glob(self._op_path().name + ".stale-*"))
+
+    def _without_record_writes(self):
+        real = clockify._write_private_json
+
+        def _write(path, *a, **kw):
+            if Path(path) == clockify.set_aside_manifest_path():
+                raise OSError(28, "No space left on device")
+            return real(path, *a, **kw)
+        return mock.patch.object(clockify, "_write_private_json", side_effect=_write)
+
+    # ---- tests ---------------------------------------------------------------------------------
+
+    def test_stale_completed_legacy_journal_never_hides_a_newer_legacy_set_aside(self):
+        self._legacy_set_aside()
+        files = {p: self._sa(p).read_bytes() for p in clockify._queue_state_paths()}
+        # Left by a v1.3.18 decision on an earlier set-aside whose cleanup did not finish.
+        self._v1318_journal(state="completed", action="discard", count=1)
+        shown = self._main(["set-config"])
+        self.assertTrue(shown["ok"], msg=shown)
+        self.assertEqual((shown["setAsideCount"], shown["setAsideIncomplete"]), (2, ""))
+        self.assertTrue(shown["setAsideToken"])
+        self.assertTrue(shown["setAsideRestorable"])
+        self.assertNotIn("finished", shown["setAsideNote"])
+        self.assertFalse(self._op_path().exists())  # the stale completed journal is cleaned up
+        self.assertRegex(json.loads(self._sa_record().read_text())["id"], r"^[0-9a-f]{32}$")
+        for path, data in files.items():
+            self.assertEqual(self._sa(path).read_bytes(), data)
+        out = self._main(["set-aside-queue", "--action", "restore", "--token", shown["setAsideToken"]])
+        self.assertTrue(out["ok"], msg=out)
+        for path, data in files.items():
+            self.assertEqual(path.read_bytes(), data)
+        self.assertFalse(os.path.lexists(self._sa_record()))
+
+    def test_two_legacy_set_asides_in_sequence_have_distinct_identities(self):
+        raw = self._legacy_set_aside(restorable=False)
+        files = {p: self._sa(p).read_bytes() for p in clockify._queue_state_paths()}
+        first = self._main(["set-config"])
+        first_id = json.loads(self._sa_record().read_text()).get("id")
+        out = self._main(["set-aside-queue", "--action", "discard", "--token", first["setAsideToken"]])
+        self.assertTrue(out["ok"], msg=out)
+        # A later v1.3.18 set-aside with byte-identical record and files.
+        for path, data in files.items():
+            self._sa(path).write_bytes(data)
+        self._sa_record().write_bytes(raw)
+        second = self._main(["set-config"])
+        self.assertEqual(second["setAsideCount"], 2)
+        refused = self._main(["set-aside-queue", "--action", "discard", "--token", first["setAsideToken"]])
+        self.assertFalse(refused["ok"])
+        self.assertEqual(self._sa(clockify.pending_path()).read_bytes(), files[clockify.pending_path()])
+        self.assertNotEqual(second["setAsideToken"], first["setAsideToken"])
+        self.assertNotEqual(json.loads(self._sa_record().read_text())["id"], first_id)
+
+    def test_legacy_resumable_journal_matching_its_set_aside_resumes_with_retry(self):
+        raw = self._legacy_set_aside()
+        files = {p: self._sa(p).read_bytes() for p in clockify._queue_state_paths()}
+        token = self._v1318_token(raw)
+        # v1.3.18 journaled a Restore and moved the queue back (queue first) before it stopped.
+        self._v1318_journal(action="restore", token=token, count=2, reason="r")
+        os.replace(self._sa(clockify.pending_path()), clockify.pending_path())
+        shown = self._main(["set-config"])
+        self.assertEqual((shown["setAsideIncomplete"], shown["setAsideToken"]), ("restore", token))
+        out = self._main(["set-aside-queue", "--action", "restore", "--token", token])  # Retry
+        self.assertTrue(out["ok"], msg=out)
+        for path, data in files.items():
+            self.assertEqual(path.read_bytes(), data)
+        self.assertFalse(os.path.lexists(self._sa_record()))
+        self.assertFalse(self._op_path().exists())
+        self.assertEqual(self._preserved(), [])
+
+    def test_legacy_resumable_journal_not_matching_is_ignored_and_preserved(self):
+        self._legacy_set_aside()
+        self._v1318_journal(action="restore", token="f" * 32, count=5, reason="an older set-aside")
+        journal = self._op_path().read_bytes()
+        shown = self._main(["set-config"])
+        self.assertEqual(shown["setAsideIncomplete"], "")
+        self.assertTrue(shown["setAsideToken"])
+        self.assertEqual(shown["setAsideCount"], 2)
+        self.assertFalse(self._op_path().exists())
+        preserved = self._preserved()
+        self.assertEqual(len(preserved), 1)
+        self.assertEqual(preserved[0].read_bytes(), journal)  # kept for inspection, never deleted
+        out = self._main(["set-aside-queue", "--action", "discard", "--token", shown["setAsideToken"]])
+        self.assertTrue(out["ok"], msg=out)
+        self.assertEqual(self._preserved()[0].read_bytes(), journal)
+
+    def test_unmatched_legacy_journal_that_cannot_be_moved_aside_never_blocks(self):
+        self._legacy_set_aside()
+        self._v1318_journal(action="discard", token="f" * 32, count=5, reason="an older set-aside")
+        journal = self._op_path().read_bytes()
+        real = os.replace
+
+        def _replace(src, dst, *a, **kw):
+            if Path(src) == self._op_path():
+                raise OSError(5, "Input/output error")
+            return real(src, dst, *a, **kw)
+        with mock.patch.object(clockify.os, "replace", side_effect=_replace):
+            shown = self._main(["set-config"])
+            self.assertEqual(shown["setAsideIncomplete"], "")
+            self.assertTrue(shown["setAsideToken"])
+            self.assertFalse(clockify._set_aside_op_incomplete())  # queue writes and transitions go on
+            refused = self._main(["set-aside-queue", "--action", "discard", "--token", shown["setAsideToken"]])
+            self.assertFalse(refused["ok"])  # would overwrite it: refused, nothing changed
+        self.assertEqual(self._op_path().read_bytes(), journal)
+        self.assertTrue(os.path.lexists(self._sa(clockify.pending_path())))
+
+    def test_failed_migration_keeps_a_legacy_set_aside_usable_and_distinct(self):
+        raw_a = self._legacy_set_aside(restorable=False)
+        with self._without_record_writes():
+            shown = self._main(["set-config"])
+            again = self._main(["set-config"])
+            self.assertEqual(self._sa_record().read_bytes(), raw_a)  # not migrated
+            self.assertTrue(shown["setAsideToken"])
+            self.assertEqual(again["setAsideToken"], shown["setAsideToken"])
+            first_id = clockify.set_aside_state()["id"]
+            self._sa_record().write_bytes(raw_a.replace(b'"at": "', b'"at": "1'))  # another legacy instance
+            other_id = clockify.set_aside_state()["id"]
+            self.assertNotIn(first_id, ("", "legacy"))
+            self.assertNotEqual(first_id, other_id)
+            self._sa_record().write_bytes(raw_a)
+            out = self._main(["set-aside-queue", "--action", "discard", "--token", shown["setAsideToken"]])
+            self.assertTrue(out["ok"], msg=out)
+        self.assertFalse(os.path.lexists(self._sa(clockify.pending_path())))
+        self.assertFalse(os.path.lexists(self._sa_record()))
+
+    def test_decision_started_before_migration_survives_the_migration(self):
+        raw = self._legacy_set_aside()
+        with self._without_record_writes():
+            shown = self._main(["set-config"])
+        with mock.patch.object(clockify, "_fsync_dirs", side_effect=OSError(5, "Input/output error")):
+            out = self._main(["set-aside-queue", "--action", "restore", "--token", shown["setAsideToken"]])
+        self.assertFalse(out["ok"])
+        journal = json.loads(self._op_path().read_text())
+        self.assertEqual(journal["recordDigest"], hashlib.sha256(raw).hexdigest())
+        retry = self._main(["set-config"])  # migrates the record to the journal's own id
+        self.assertEqual(json.loads(self._sa_record().read_text())["id"], journal["setAsideId"])
+        self.assertEqual((retry["setAsideIncomplete"], retry["setAsideToken"]), ("restore", shown["setAsideToken"]))
+        done = self._main(["set-aside-queue", "--action", "restore", "--token", shown["setAsideToken"]])
+        self.assertTrue(done["ok"], msg=done)
+
+    def test_markers_from_another_generation_never_hold_even_under_an_unstamped_config(self):
+        self._queue_a_b_and_fail_clear()
+        cfg = clockify.load_config()
+        clockify.save_config(dict(cfg, authEpoch="generation-a"))
+        for path in clockify.clear_block_paths():  # written under generation A
+            path.write_text(json.dumps(dict(json.loads(path.read_text()), authEpoch="generation-a")))
+        self.assertTrue(clockify.clear_block_op_ids())
+        cfg = clockify.load_config()
+        clockify.save_config({k: v for k, v in cfg.items() if k != "authEpoch"})  # e.g. an old backup restored
         self.assertEqual(clockify.clear_block_op_ids(), set())
 
 if __name__ == "__main__":
