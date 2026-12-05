@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -6869,8 +6870,19 @@ class V1318CompletedRecordTests(unittest.TestCase):
     def test_completed_journal_while_its_cleanup_still_fails_offers_no_decision(self):
         res, _ = self._set_aside()
         self._main(["set-aside-queue", "--action", "restore", "--token", res["setAsideToken"]])
-        self._op_path().write_text(json.dumps({"version": 1, "state": "completed", "action": "restore", "count": 2}))
-        with self._deny_unlink_of(self._op_path()):
+        # v1.3.19: the completed journal is bound to its set-aside instance, whose record also survived.
+        self._sa_record().write_text(json.dumps({"version": 1, "id": "S1", "scope": {}, "transitionAt": "x"}))
+        self._op_path().write_text(json.dumps({"version": 1, "state": "completed", "action": "restore", "count": 2,
+                                               "setAsideId": "S1"}))
+        real_unlink = Path.unlink
+        denied = {self._op_path(), self._sa_record()}
+
+        def _unlink(self_path, *a, **kw):
+            if Path(self_path) in denied:
+                raise PermissionError(13, "Permission denied", str(self_path))
+            return real_unlink(self_path, *a, **kw)
+
+        with mock.patch.object(Path, "unlink", autospec=True, side_effect=_unlink):
             shown = self._main(["set-config"])
             self.assertTrue(shown["ok"], msg=shown)
             self.assertEqual((shown["setAsideIncomplete"], shown["setAsideToken"]), ("", ""))  # no Retry, no buttons
@@ -6949,6 +6961,141 @@ class V1318CompletedRecordTests(unittest.TestCase):
         api = FakeClockify()
         clockify.flush_pending(clockify.load_config(), api, self.ident, "api-key")  # lifts it once durable
         self.assertFalse(any(os.path.lexists(p) for p in clockify.clear_block_paths()))
+
+
+class V1319SetAsideIdentityTests(unittest.TestCase):
+    """v1.3.19: every set-aside has its own id; the decision journal and token are bound to it, so a
+    journal or token of an older set-aside never applies to (or hides) a newer one."""
+
+    setUp = V135RaceTests.setUp
+    tearDown = V135RaceTests.tearDown
+    _seed_cache = V135RaceTests._seed_cache
+    _pending = V135RaceTests._pending
+    _flush = V135RaceTests._flush
+    _enqueue = V1312ApprovedSetTests._enqueue
+    _queue_a_b_and_fail_clear = V1312ApprovedSetTests._queue_a_b_and_fail_clear
+    _clear = V1310QueueStoreTests._clear
+    _deny_unlink_of = staticmethod(V1310QueueStoreTests._deny_unlink_of)
+    _files = V1314TransitionArchiveTests._files
+    _leftovers = V1314TransitionArchiveTests._leftovers
+    _held_queue = V1314TransitionArchiveTests._held_queue
+    _transitions = V1314TransitionArchiveTests._transitions
+    _offline = V1314TransitionArchiveTests._offline
+    _crash_during = V1314TransitionArchiveTests._crash_during
+    _crash_before_commit = V1315DurabilityTests._crash_before_commit
+    _bounded = V1316SetAsideAndBoundedReadTests._bounded
+    _main = V1316SetAsideAndBoundedReadTests._main
+    _sa = staticmethod(V1316SetAsideAndBoundedReadTests._sa)
+    _v1_interrupted = V1316SetAsideAndBoundedReadTests._v1_interrupted
+    _set_aside = V1317JournaledDecisionTests._set_aside
+    _op_path = V1317JournaledDecisionTests._op_path
+    _sa_record = V1317JournaledDecisionTests._sa_record
+
+    def _new_set_aside(self, desc="C"):
+        """A fresh queue under the current account, set aside by another unprovable change."""
+        clockify.save_config({"apiKey": "k1", "workspaceId": "w1"})
+        self._seed_cache()
+        self._enqueue({"opId": desc, "kind": "add-manual", "localId": "local:" + desc, "queuedAt": "2026-12-04T09:00:00Z",
+                       "body": {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T08:30:00Z", "description": desc}})
+        queue = clockify.pending_path().read_bytes()
+        self._crash_during("switch", save_config=_Crash())
+        clockify.save_config({"apiKey": "k1", "workspaceId": "w1", "authEpoch": "third-" + desc})
+        return queue
+
+    def test_surviving_completed_journal_never_hides_or_blocks_a_newer_set_aside(self):
+        res, _ = self._set_aside(restorable=False)
+        old_token = res["setAsideToken"]
+        with self._deny_unlink_of(self._op_path()):  # the completed journal survives its cleanup
+            out = self._main(["set-aside-queue", "--action", "discard", "--token", old_token])
+            self.assertTrue(out["ok"], msg=out)
+            self.assertTrue(self._op_path().exists())
+            queue = self._new_set_aside()
+            shown = self._main(["set-config"])
+            self.assertTrue(shown["ok"], msg=shown)
+            self.assertEqual(self._sa(clockify.pending_path()).read_bytes(), queue)
+            # The banner shows the new set-aside with its own decision, not the old completion.
+            self.assertEqual((shown["setAsideCount"], shown["setAsideIncomplete"]), (1, ""))
+            self.assertTrue(shown["setAsideToken"])
+            self.assertNotEqual(shown["setAsideToken"], old_token)
+            self.assertNotIn("finished", shown["setAsideNote"])
+            refused = self._main(["set-aside-queue", "--action", "discard", "--token", old_token])
+            self.assertFalse(refused["ok"])
+            self.assertEqual(self._sa(clockify.pending_path()).read_bytes(), queue)
+            done = self._main(["set-aside-queue", "--action", "discard", "--token", shown["setAsideToken"]])
+            self.assertTrue(done["ok"], msg=done)
+            self.assertFalse(os.path.lexists(self._sa(clockify.pending_path())))
+        self._main(["set-config"])  # unlink works again: the leftover journal is removed
+        self.assertFalse(self._op_path().exists())
+
+    def test_resumable_journal_of_an_old_set_aside_is_stale_never_blocking_and_cleaned(self):
+        res, files = self._set_aside()
+        self._op_path().write_text(json.dumps({"version": 1, "action": "restore", "token": res["setAsideToken"],
+                                               "count": 2, "setAsideId": "an-older-set-aside"}))
+        with self._deny_unlink_of(self._op_path()):
+            shown = self._main(["set-config"])
+            self.assertEqual(shown["setAsideIncomplete"], "")  # not offered as a Retry of this set-aside
+            self.assertEqual(shown["setAsideToken"], res["setAsideToken"])
+            self.assertTrue(shown["setAsideRestorable"])
+            self._seed_cache()
+            # Not blocking: the current set-aside can be decided normally.
+            out = self._main(["set-aside-queue", "--action", "discard", "--token", shown["setAsideToken"]])
+            self.assertTrue(out["ok"], msg=out)
+        self._main(["set-config"])
+        self.assertFalse(self._op_path().exists())  # cleaned at the next command
+
+    def test_stale_resumable_journal_never_blocks_queue_writes_replay_or_transitions(self):
+        self._seed_cache()
+        self._op_path().write_text(json.dumps({"version": 1, "action": "restore", "token": "t" * 32,
+                                               "count": 1, "setAsideId": "gone"}))
+        with self._deny_unlink_of(self._op_path()):
+            self._enqueue({"opId": "N", "kind": "add-manual", "localId": "local:N", "queuedAt": "2026-12-04T09:00:00Z",
+                           "body": {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T08:30:00Z", "description": "N"}})
+            res = self._flush(FakeClockify())
+            self.assertEqual(res["remaining"], 0, msg=res)
+            transitions, ident = self._transitions()
+            with self._offline(ident):
+                transitions["switch"]()
+        self.assertEqual(clockify.load_config()["workspaceId"], "w2")
+
+    def test_token_of_an_old_set_aside_never_acts_on_a_new_one_with_identical_files(self):
+        res, files = self._set_aside(restorable=False)
+        record_raw = self._sa_record().read_bytes()
+        record = json.loads(record_raw)
+        out = self._main(["set-aside-queue", "--action", "discard", "--token", res["setAsideToken"]])
+        self.assertTrue(out["ok"], msg=out)
+        # A later set-aside with byte-identical files, scope, reason and timestamps (only a new
+        # instance): before v1.3.19 its token was identical, so the old token acted on it.
+        for path, data in files.items():
+            self._sa(path).write_bytes(data)
+        if "id" in record:
+            record_raw = record_raw.replace(record["id"].encode(), uuid.uuid4().hex.encode())
+        self._sa_record().write_bytes(record_raw)
+        shown = self._main(["set-config"])
+        self.assertEqual(shown["setAsideCount"], 2)
+        self.assertNotEqual(shown["setAsideToken"], res["setAsideToken"])
+        refused = self._main(["set-aside-queue", "--action", "discard", "--token", res["setAsideToken"]])
+        self.assertFalse(refused["ok"])
+        self.assertEqual(self._sa(clockify.pending_path()).read_bytes(), files[clockify.pending_path()])
+
+    def test_each_set_aside_gets_its_own_id_and_its_journal_records_it(self):
+        res, _ = self._set_aside()
+        set_aside_id = json.loads(self._sa_record().read_text())["id"]
+        self.assertRegex(set_aside_id, r"^[0-9a-f]{32}$")
+        real = clockify._fsync_dirs
+        with mock.patch.object(clockify, "_fsync_dirs", side_effect=OSError(5, "Input/output error")):
+            self._main(["set-aside-queue", "--action", "restore", "--token", res["setAsideToken"]])
+        self.assertEqual(json.loads(self._op_path().read_text())["setAsideId"], set_aside_id)
+        self.assertIs(clockify._fsync_dirs, real)
+
+    def test_failed_clear_marker_of_another_generation_holds_nothing(self):
+        self._queue_a_b_and_fail_clear()
+        self.assertTrue(clockify.clear_block_op_ids())
+        for path in clockify.clear_block_paths():
+            data = json.loads(path.read_text())
+            self.assertEqual(data["authEpoch"], str(clockify.load_config().get("authEpoch") or ""))
+        cfg = clockify.load_config()
+        clockify.save_config(dict(cfg, authEpoch="a-newer-generation"))
+        self.assertEqual(clockify.clear_block_op_ids(), set())
 
 if __name__ == "__main__":
     unittest.main()

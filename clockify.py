@@ -1182,7 +1182,7 @@ def _set_aside_archive(old_scope, reason, transition_at):
     to its set-aside name; 3. fsync. Resumes a set-aside of the same transition after a crash.
     Returns "" or why it could not be done (the transition manifest is then kept)."""
     manifest_path = set_aside_manifest_path()
-    record = {"version": 1, "scope": dict(old_scope), "reason": str(reason), "transitionAt": transition_at,
+    record = {"version": 1, "id": uuid.uuid4().hex, "scope": dict(old_scope), "reason": str(reason), "transitionAt": transition_at,
               "at": utc_stamp(now_utc())}
     if os.path.lexists(manifest_path):
         existing = _read_json_dict(manifest_path)
@@ -1227,6 +1227,41 @@ def _read_set_aside_op():
     return op
 
 
+def _set_aside_id(record):
+    """The identity of one set-aside instance (records from 1.3.16-1.3.18 have none: "legacy")."""
+    return str(record.get("id") or "legacy") if isinstance(record, dict) else ""
+
+
+def _journal_set_aside_id(op):
+    return str(op.get("setAsideId") or "legacy") if isinstance(op, dict) else ""
+
+
+def _current_set_aside_record():
+    """(raw bytes, parsed record) of the set-aside record on disk, or (None, None)."""
+    raw = _read_state_bytes(set_aside_manifest_path())
+    if raw is None:
+        return None, None
+    try:
+        record = json.loads(raw.decode("utf-8")) if raw else {}
+    except (UnicodeDecodeError, ValueError):
+        record = {}
+    return raw, (record if isinstance(record, dict) else {})
+
+
+def _bound_set_aside_op():
+    """The decision journal only if it belongs to the set-aside instance on disk now (same id);
+    otherwise None. A journal for another (older) set-aside is stale: never shown, never blocking,
+    and removed under the lock by _finish_completed_records. Raises StateFileError if the journal
+    exists but is damaged (then it is never treated as absent)."""
+    op = _read_set_aside_op()
+    if op is None:
+        return None
+    _, record = _current_set_aside_record()
+    if record is None or _journal_set_aside_id(op) != _set_aside_id(record):
+        return None
+    return op
+
+
 def set_aside_state():
     """What is set aside, for the panel and for validating a decision: None when nothing is.
     The token is the digest of the exact set-aside manifest and files, so a decision applies only
@@ -1234,7 +1269,7 @@ def set_aside_state():
     (positively read) and nothing else is queued or unsettled. While a journaled decision is
     incomplete, that decision (its action, token and count) is returned as "incomplete": its
     partially moved files are its own, never a foreign queue, and Retry resumes it."""
-    op = _read_set_aside_op()
+    op = _bound_set_aside_op()
     if op is not None and op.get("state") == "completed":
         # Finished; only its cleanup is unconfirmed (finished silently by the next command). No
         # decision or Retry is offered for it.
@@ -1252,7 +1287,9 @@ def set_aside_state():
     if not os.path.lexists(manifest_path):
         return None
     digest = hashlib.sha256()
-    manifest_raw = _read_state_bytes(manifest_path) or b""
+    manifest_raw, record = _current_set_aside_record()
+    manifest_raw = manifest_raw or b""
+    digest.update(_set_aside_id(record).encode("utf-8") + b"\0")  # a token never spans set-aside instances
     digest.update(manifest_raw)
     count = 0
     for path in _queue_state_paths():
@@ -1279,6 +1316,7 @@ def set_aside_state():
         and not os.path.lexists(transition_manifest_path())
     )
     return {
+        "id": _set_aside_id(record),
         "count": count,
         "token": digest.hexdigest()[:32],
         "restorable": restorable,
@@ -1332,7 +1370,7 @@ def _set_aside_op_incomplete():
     if not os.path.lexists(set_aside_op_path()):
         return False
     try:
-        op = _read_set_aside_op()
+        op = _bound_set_aside_op()
     except ApiError:
         return True
     return op is not None and op.get("state") != "completed"
@@ -1344,7 +1382,18 @@ def _finish_completed_records():
     silently once their outcome still holds. Nothing is ever re-applied."""
     try:
         op = _read_set_aside_op()
+        bound = _bound_set_aside_op()
     except ApiError:
+        op = bound = None
+    if op is not None and bound is None:
+        # Stale: belongs to a set-aside that no longer exists (any newer set-aside has its own id).
+        try:
+            set_aside_op_path().unlink()
+            _fsync_dirs([set_aside_op_path()])
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass  # ignored anyway (never shown, never blocking); removed by a later command
         op = None
     if op is not None and op.get("state") == "completed":
         if not any(os.path.lexists(_set_aside_path(p)) for p in _queue_state_paths()):
@@ -1380,6 +1429,7 @@ def commit_account_transition(new_config):
        config is still in force, delete them only once the new config is positively read and
        durable, otherwise keep them and refuse. A crash at any point is settled the same way on the
        next command."""
+    _finish_completed_records()  # stale / completed decision records never apply to what is archived next
     if _set_aside_op_incomplete():
         raise PendingStoreError("%s — nothing was changed" % SET_ASIDE_INCOMPLETE_MSG, 0)
     pending_left = resolve_transition_archive()  # never stack a second archive on an unsettled one
@@ -1472,6 +1522,7 @@ def write_clear_block(op_ids):
     record = {
         "version": 2,
         "opIds": sorted({str(x) for x in (op_ids or []) if x}),
+        "authEpoch": str(load_config().get("authEpoch") or ""),
         "pendingPath": str(pending_path()),
         "at": utc_stamp(now_utc()),
     }
@@ -1515,8 +1566,11 @@ def clear_block_op_ids():
     """opIds a failed Clear holds back: union over every valid copy (markers written for another
     config dir are ignored)."""
     blocked = set()
+    epoch = str(load_config().get("authEpoch") or "")
     for path in clear_block_paths():
         data = _read_json_dict(path)
+        if "authEpoch" in data and epoch and str(data.get("authEpoch") or "") != epoch:
+            continue  # written under another account generation: it never holds this one's queue
         if data.get("version") == 2 and not data.get("released") and str(data.get("pendingPath") or "") == str(pending_path()):
             blocked.update(str(x) for x in (data.get("opIds") or []) if x)
     return blocked
@@ -6603,7 +6657,8 @@ def cmd_set_aside_queue(args):
     action = str(args.action or "")
     token = str(args.token or "")
     with _account_transition_lock():
-        op = _read_set_aside_op()
+        _finish_completed_records()
+        op = _bound_set_aside_op()
         if op is not None and op.get("state") == "completed":
             raise ApiError("That %s already finished; only its cleanup is pending and completes automatically — "
                            "nothing was changed" % op["action"], 409)
@@ -6611,6 +6666,7 @@ def cmd_set_aside_queue(args):
             if token != op["token"] or action != op["action"]:
                 raise ApiError("%s — nothing was changed" % SET_ASIDE_INCOMPLETE_MSG, 409)
             count = int(op.get("count") or 0)
+            set_aside_id = _journal_set_aside_id(op)
         else:
             state = set_aside_state()
             if not state:
@@ -6624,8 +6680,10 @@ def cmd_set_aside_queue(args):
                     409,
                 )
             count = state["count"]
+            set_aside_id = state["id"]
             try:
                 _write_private_json(set_aside_op_path(), {"version": 1, "action": action, "token": token, "count": count,
+                                                          "setAsideId": set_aside_id,
                                                           "reason": state["reason"], "at": utc_stamp(now_utc())},
                                     indent=None, durable=True)
             except OSError as error:
@@ -6657,7 +6715,8 @@ def cmd_set_aside_queue(args):
         except OSError as error:
             # The journal is still resumable: Retry redoes the (idempotent) steps and this sync.
             raise PendingStoreError("%s incomplete: not yet durable (%s) — press Retry to finish" % (verb, error), 0) from error
-        completed = {"version": 1, "state": "completed", "action": action, "count": count, "at": utc_stamp(now_utc())}
+        completed = {"version": 1, "state": "completed", "action": action, "count": count, "setAsideId": set_aside_id,
+                     "at": utc_stamp(now_utc())}
         try:
             _write_private_json(set_aside_op_path(), completed, indent=None, durable=True)
         except WriteNotDurable:
