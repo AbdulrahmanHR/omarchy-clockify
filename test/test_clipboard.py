@@ -246,15 +246,45 @@ class BoundedFieldWiringTests(unittest.TestCase):
         for raw in ("TextField", "TextInput", "TextEdit", "TextArea", "SearchableDropdown", "MultiSelect",
                     "NumberField", "FilterInput", "SearchField", "SpinBox"):
             self.assertIsNone(re.search(r"(?<![\w.])%s\s*\{" % raw, panel), raw)
-        self.assertEqual(len(re.findall(r"\bBoundedTextField\s*\{", panel)), 13)
+        self.assertEqual(len(re.findall(r"\bBoundedTextField\s*\{", panel)), 11)
         self.assertEqual(len(re.findall(r"\bBoundedSearchableDropdown\s*\{", panel)), 9)
         self.assertEqual(len(re.findall(r"\bBoundedMultiSelect\s*\{", panel)), 3)
         self.assertEqual(len(re.findall(r"\bBoundedNumberField\s*\{", panel)), 12)
 
+    def test_api_key_fields_are_secret_edits_not_text_inputs(self):
+        panel = self.read("Panel.qml")
+        for field_id in ("keyField", "settingsKeyField"):
+            self.assertRegex(panel, r"\bBoundedSecretField \{\s*id: %s\n\s*maximumLength: \d+" % field_id)
+            self.assertNotRegex(panel, r"BoundedTextField \{\s*id: %s\b" % field_id)
+        self.assertEqual(len(re.findall(r"\bBoundedSecretField\s*\{", panel)), 2)
+        for expr in ("keyField.secret()", "settingsKeyField.secret()", "keyField.clear()",
+                     "settingsKeyField.clear()", "keyField.length > 0", "settingsKeyField.length > 0"):
+            self.assertIn(expr, panel)
+        self.assertNotRegex(panel, r"(?:keyField|settingsKeyField)\.text\b")
+
+    def test_no_masked_text_control_anywhere(self):
+        # A masked TextEdit/TextInput still holds the key for accessibility clients (AT-SPI).
+        for name in self.QML:
+            code = re.sub(r"//[^\n]*", "", self.read(name))
+            self.assertNotRegex(code, r"\bpassword\s*:", name)
+            self.assertNotRegex(code, r"\becho[Mm]ode\b", name)
+            self.assertNotRegex(code, r"\bpasswordCharacter\b", name)
+        secret = self.read("SecretEdit.qml")
+        self.assertRegex(secret, r"\nItem \{")
+        code = re.sub(r"//[^\n]*", "", secret)
+        for raw in ("TextEdit", "TextInput", "TextField", "TextArea"):
+            self.assertNotRegex(code, r"(?<![\w.])%s\b" % raw, raw)
+        # Top-level members only (the placeholder Text and menu items have their own `text`).
+        self.assertNotRegex(code, r"(?m)^  (?:(?:readonly )?property \w+ )?(?:text|displayText|inputMask)\s*:", "no text property")
+        self.assertIn("Accessible.passwordEdit: true", secret)
+        self.assertIn("Accessible.role: Accessible.EditableText", secret)
+        self.assertIn("paster.handleKey(event)", secret)
+        self.assertRegex(self.read("BoundedSecretField.qml"), r"\nSecretEdit \{")
+
     def test_every_panel_text_field_sets_a_length_cap(self):
         panel = self.read("Panel.qml")
         fields = list(re.finditer(r"\bBoundedTextField\s*\{", panel))
-        self.assertEqual(len(fields), 13)
+        self.assertEqual(len(fields), 11)
         for m in fields:
             head = panel[m.end():m.end() + 120]
             self.assertRegex(head, r"maximumLength: \d+", head)
@@ -338,6 +368,9 @@ class BoundedFieldWiringTests(unittest.TestCase):
     def test_qml_headless_single_line_inputs(self):
         self.run_qml_test("tst_single_line.qml")
 
+    def test_qml_headless_secret_edit(self):
+        self.run_qml_test("tst_secret_edit.qml")
+
 
 @unittest.skipUnless(os.environ.get("CLOCKIFY_WAYLAND_PROBE") == "1",
                      "set CLOCKIFY_WAYLAND_PROBE=1 (needs sway, wl-copy and Qt 6's qml tool)")
@@ -365,6 +398,26 @@ class WaylandClipboardProbeTests(unittest.TestCase):
         gap, reads = self.probe("probe_textinput.qml")
         self.assertGreaterEqual(reads, 1)
         self.assertGreater(gap, 3000)
+
+
+@unittest.skipUnless(os.environ.get("CLOCKIFY_WAYLAND_PROBE") == "1",
+                     "set CLOCKIFY_WAYLAND_PROBE=1 (needs sway, wtype, dbus-run-session, at-spi and python gi Atspi)")
+class AtspiLeakProbeTests(unittest.TestCase):
+    """On a private headless sway with a private D-Bus session and AT-SPI bus, the same kind of
+    secret is typed into v1.3.22's masked TextEdit (control) and into BoundedSecretField; every
+    node of the app's AT-SPI tree is then read. The control must leak (the probe works), the
+    new field must not."""
+
+    def test_secret_edit_is_not_readable_over_atspi_but_the_old_password_field_is(self):
+        proc = subprocess.run([str(PLUGIN_DIR / "test" / "wayland" / "run_atspi.sh")],
+                              capture_output=True, text=True, timeout=120, check=False)
+        out = proc.stdout
+        self.assertEqual(proc.returncode, 0, out + proc.stderr)
+        self.assertIn("typed control=16 fresh=16", out)
+        self.assertRegex(out, r"RESULT leaks=\d+ nodes=\d+")
+        leaked = {line.split()[1] for line in out.splitlines() if line.startswith("LEAK ")}
+        self.assertEqual(leaked, {"control"}, out)
+        self.assertRegex(out, r"NODE \S+ role=password text textIface=True chars=0")
 
 
 if __name__ == "__main__":

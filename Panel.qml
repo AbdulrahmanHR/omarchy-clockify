@@ -372,17 +372,17 @@ Panel {
   }
 
   function commitKey() {
-    var key = keyField.text
+    var key = keyField.secret()
     if (String(key).trim() === "") return
-    keyField.text = ""
+    keyField.clear()
     keyField.focus = false
     clockify.saveKey(key)
   }
 
   function commitSettingsKey() {
-    var key = settingsKeyField.text
+    var key = settingsKeyField.secret()
     if (String(key).trim() === "") return
-    settingsKeyField.text = ""
+    settingsKeyField.clear()
     settingsKeyField.focus = false
     clockify.saveKey(key)
   }
@@ -1133,14 +1133,12 @@ Panel {
               width: parent.width
               spacing: Style.space(8)
 
-              BoundedTextField {
+              BoundedSecretField {
                 id: keyField
                 maximumLength: 512
                 Layout.fillWidth: true
-                password: true
                 placeholderText: "Paste Clockify API key"
                 foreground: root.foreground
-                font.family: "monospace" // equal-width cells under the password dots
                 enabled: !clockify.actionBusy
                 onAccepted: root.commitKey()
                 Keys.onEscapePressed: focus = false
@@ -1150,7 +1148,7 @@ Panel {
                 text: "Connect"
                 iconText: "󰌆"
                 bordered: true
-                enabled: !clockify.actionBusy && keyField.text !== ""
+                enabled: !clockify.actionBusy && keyField.length > 0
                 foreground: root.accent
                 fontFamily: root.fontFamily
                 onClicked: root.commitKey()
@@ -3741,14 +3739,12 @@ Panel {
               width: parent.width
               spacing: Style.space(8)
 
-              BoundedTextField {
+              BoundedSecretField {
                 id: settingsKeyField
                 maximumLength: 512
                 Layout.fillWidth: true
-                password: true
                 placeholderText: "Switch to Personal API Key (always-on + full edit)"
                 foreground: root.foreground
-                font.family: "monospace" // equal-width cells under the password dots
                 enabled: !clockify.actionBusy
                 onAccepted: root.commitSettingsKey()
                 Keys.onEscapePressed: focus = false
@@ -3767,7 +3763,7 @@ Panel {
                 text: "Use API Key"
                 iconText: "󰌆"
                 bordered: true
-                enabled: !clockify.actionBusy && settingsKeyField.text !== ""
+                enabled: !clockify.actionBusy && settingsKeyField.length > 0
                 foreground: root.accent
                 fontFamily: root.fontFamily
                 onClicked: root.commitSettingsKey()

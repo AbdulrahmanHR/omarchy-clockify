@@ -5,7 +5,7 @@ import "../.."
 // Headless check of the TextEdit-based inputs (SingleLineEdit, BoundedTextField,
 // BoundedNumberField) with the shell's modules stubbed (test/qml/stubs): no
 // writable TextInput anywhere in their trees, single-line rules, maximumLength,
-// password masking, and the number field's filtering and commit.
+// and the number field's filtering and commit.
 // Run: QT_QPA_PLATFORM=offscreen qmltestrunner -import test/qml/stubs -input test/qml/tst_single_line.qml
 Item {
   id: top
@@ -22,14 +22,6 @@ Item {
     maximumLength: 10
     property int acceptedCount: 0
     onAccepted: acceptedCount++
-  }
-
-  BoundedTextField {
-    id: secret
-    y: 60
-    width: 200
-    password: true
-    maximumLength: 64
   }
 
   BoundedTextField {
@@ -69,7 +61,6 @@ Item {
 
     function init() {
       field.text = ""
-      secret.text = ""
       wide.text = ""
       field.acceptedCount = 0
       field.forceActiveFocus()
@@ -77,7 +68,6 @@ Item {
 
     function test_no_text_input_in_any_field_tree() {
       compare(textInputsIn(field), [])
-      compare(textInputsIn(secret), [])
       compare(textInputsIn(number), [])
       verify(!("passwordCharacter" in field))
       verify("textFormat" in field && field.textFormat === TextEdit.PlainText)
@@ -112,38 +102,8 @@ Item {
       compare(field.text.length, 10)
     }
 
-    function test_password_is_masked_and_never_selectable_or_copied() {
-      clip.text = "KEEP"
-      clip.selectAll()
-      clip.copy()
-      secret.forceActiveFocus()
-      keyClick(Qt.Key_S)
-      keyClick(Qt.Key_E)
-      keyClick(Qt.Key_C)
-      compare(secret.text, "sec")
-      compare(String(secret.color), String(Qt.rgba(0, 0, 0, 0)))
-      verify(secret.inputMethodHints & Qt.ImhHiddenText)
-      verify(secret.inputMethodHints & Qt.ImhSensitiveData)
-      verify(secret.inputMethodHints & Qt.ImhNoPredictiveText)
-      keySequence(StandardKey.SelectAll)
-      compare(secret.selectedText, "")
-      keyClick(Qt.Key_Left, Qt.ShiftModifier)
-      compare(secret.selectedText, "")
-      secret.selectAll()
-      compare(secret.selectedText, "")
-      keySequence(StandardKey.Copy)
-      keySequence(StandardKey.Cut)
-      compare(secret.text, "sec")
-      clip.text = ""
-      clip.paste()
-      compare(clip.text, "KEEP", "the secret never reached the clipboard")
-      // One dot per character.
-      var dots = 0
-      for (var i = 0; i < secret.children.length; i++) {
-        var c = secret.children[i]
-        if (c.radius !== undefined && c.radius > 0 && c.width === c.height && c.visible) dots++
-      }
-      compare(dots, 3)
+    function test_no_password_mode() {
+      verify(!("password" in field))
     }
 
     function test_long_text_scrolls_to_keep_the_cursor_visible() {

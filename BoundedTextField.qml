@@ -7,7 +7,7 @@ import qs.Ui
 // fill, placeholder, focus and hover states) on SingleLineEdit, which is a
 // TextEdit, so no writable TextInput exists in the panel. See
 // SingleLineEdit.qml for why, and for the bounded paste, the single-line
-// rules, maximumLength and password masking. Set maximumLength per field.
+// rules and maximumLength. Set maximumLength per field.
 SingleLineEdit {
   id: field
 

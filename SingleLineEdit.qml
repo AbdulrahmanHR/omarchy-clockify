@@ -22,15 +22,12 @@ import QtQuick.Controls as QQC
 // a space; maximumLength caps typed, input-method and pasted text; the view
 // scrolls horizontally to keep the cursor visible.
 //
-// password: the text is drawn transparent and a dot is drawn over each
-// character; selection is disabled, so nothing can be copied, cut or put on
-// the primary selection; input methods are told the text is hidden and
-// sensitive.
+// There is deliberately no password mode: a masked TextEdit still holds the
+// real text for accessibility clients. Secrets use SecretEdit.qml.
 TextEdit {
   id: field
 
   property int maximumLength: 256
-  property bool password: false
   property color foreground: "black"
   // Characters to drop from any input (e.g. /[^0-9-]/g for a number field).
   property var rejectPattern: null
@@ -47,13 +44,10 @@ TextEdit {
   wrapMode: TextEdit.NoWrap
   verticalAlignment: TextEdit.AlignVCenter
   activeFocusOnTab: true
-  selectByMouse: !password
+  selectByMouse: true
   persistentSelection: false
-  color: password ? "transparent" : foreground
-  selectedTextColor: password ? "transparent" : foreground
-  inputMethodHints: password
-    ? (Qt.ImhHiddenText | Qt.ImhSensitiveData | Qt.ImhNoPredictiveText | Qt.ImhNoAutoUppercase)
-    : Qt.ImhNone
+  color: foreground
+  selectedTextColor: foreground
   rightPadding: baseRightPadding
   // leftPadding is set (not bound) by _keepCursorVisible: baseLeftPadding - _scroll.
 
@@ -79,20 +73,6 @@ TextEdit {
       if (next && next !== field) next.forceActiveFocus(Qt.TabFocusReason)
       return
     }
-    if (field.password && (event.matches(StandardKey.Copy) || event.matches(StandardKey.Cut)
-                           || event.matches(StandardKey.SelectAll))) {
-      event.accepted = true
-    }
-  }
-
-  // A password field never holds a selection, so its text can never reach the
-  // clipboard or the primary selection. Runs before the edit control publishes
-  // a selection.
-  onSelectionStartChanged: field._dropPasswordSelection()
-  onSelectionEndChanged: field._dropPasswordSelection()
-  onPasswordChanged: field._dropPasswordSelection()
-  function _dropPasswordSelection() {
-    if (field.password && field.selectionStart !== field.selectionEnd) field.deselect()
   }
 
   onTextChanged: field._enforce()
@@ -150,22 +130,6 @@ TextEdit {
     if (field.leftPadding !== pad) field.leftPadding = pad
   }
 
-  // Password dots, one per character, centred on that character's cell.
-  Repeater {
-    model: field.password ? field.length : 0
-    delegate: Rectangle {
-      required property int index
-      readonly property rect cell: { field.text; field.leftPadding; field.width; return field.positionToRectangle(index) }
-      readonly property rect nextCell: { field.text; field.leftPadding; field.width; return field.positionToRectangle(index + 1) }
-      width: Math.max(4, Math.round(field.font.pixelSize * 0.42))
-      height: width
-      radius: width / 2
-      color: field.foreground
-      x: (cell.x + nextCell.x) / 2 - width / 2
-      y: cell.y + cell.height / 2 - height / 2
-    }
-  }
-
   readonly property alias editMenu: editMenu
   QQC.ContextMenu.menu: editMenu
 
@@ -186,12 +150,12 @@ TextEdit {
     QQC.MenuSeparator {}
     QQC.MenuItem {
       text: "Cut"
-      enabled: !field.readOnly && !field.password && field.selectedText.length > 0
+      enabled: !field.readOnly && field.selectedText.length > 0
       onTriggered: field.cut()
     }
     QQC.MenuItem {
       text: "Copy"
-      enabled: !field.password && field.selectedText.length > 0
+      enabled: field.selectedText.length > 0
       onTriggered: field.copy()
     }
     QQC.MenuItem {
@@ -207,7 +171,7 @@ TextEdit {
     QQC.MenuSeparator {}
     QQC.MenuItem {
       text: "Select All"
-      enabled: !field.password && field.length > 0
+      enabled: field.length > 0
       onTriggered: field.selectAll()
     }
   }
