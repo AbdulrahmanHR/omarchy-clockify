@@ -14,6 +14,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -5689,14 +5691,14 @@ class V1315DurabilityTests(unittest.TestCase):
 
     def test_unreadable_config_during_recovery_keeps_the_archive(self):
         before, archive, archived = self._crash_before_commit()
-        real_read = Path.read_bytes
+        real_read = clockify._read_state_bytes
 
-        def _read(path, *a, **kw):
+        def _read(path, *a, **kw):  # the helper's one state-file reader fails for this path
             if Path(path) == clockify.config_path():
-                raise PermissionError(13, "Permission denied", str(path))
+                raise clockify.StateFileError("%s cannot be opened (Permission denied)" % path, 0)
             return real_read(path, *a, **kw)
 
-        with mock.patch.object(Path, "read_bytes", _read):
+        with mock.patch.object(clockify, "_read_state_bytes", side_effect=_read):
             self._assert_kept(archive, archived, self._recover_via_next_command())
             self._assert_kept(archive, archived, self._recover_via_next_command())  # still refused, still kept
         self.assertTrue(self._recover_via_next_command()["ok"])  # readable again: settled from it
@@ -5712,34 +5714,44 @@ class V1315DurabilityTests(unittest.TestCase):
         self.assertTrue(self._recover_via_next_command()["ok"])
         self._assert_restored(before)
 
-    def test_missing_config_when_one_existed_keeps_the_archive(self):
+    def _assert_set_aside(self, archive, archived_bytes, result):
+        """v1.3.16: not provable either way -> moved to its set-aside name (never deleted), commands run."""
+        self.assertTrue(result["ok"], msg=result)
+        self.assertFalse(archive.exists())
+        self.assertFalse(clockify.transition_manifest_path().exists())
+        self.assertEqual(clockify._set_aside_path(clockify.pending_path()).read_bytes(), archived_bytes)
+        self.assertEqual(result["setAsideCount"], 2)
+        self.assertTrue(result["setAsideToken"])
+        return result
+
+    def test_missing_config_when_one_existed_sets_the_archive_aside(self):
         _, archive, archived = self._crash_before_commit("clear-key")
         clockify.config_path().unlink()
-        self._assert_kept(archive, archived, self._recover_via_next_command())
+        self._assert_set_aside(archive, archived, self._recover_via_next_command())
 
-    def test_config_with_neither_scope_keeps_the_archive(self):
+    def test_config_with_neither_scope_sets_the_archive_aside(self):
         _, archive, archived = self._crash_before_commit()
         clockify.save_config({"apiKey": "k1", "workspaceId": "w1", "authEpoch": "someone-else"})
-        self._assert_kept(archive, archived, self._recover_via_next_command())
+        self._assert_set_aside(archive, archived, self._recover_via_next_command())
 
     def test_transition_failing_while_unreadable_never_deletes_the_queue(self):
         self._held_queue()
         queue = clockify.pending_path().read_bytes()
-        real_save, real_read = clockify.save_config, Path.read_bytes
+        real_save, real_read = clockify.save_config, clockify._read_state_bytes
         broken = []
 
         def _save(cfg, durable=False):
             broken.append(True)  # from here on the config cannot be read back
             raise OSError(5, "Input/output error")
 
-        def _read(path, *a, **kw):
+        def _read(path, *a, **kw):  # the helper's one state-file reader fails for this path
             if broken and Path(path) == clockify.config_path():
-                raise OSError(5, "Input/output error", str(path))
+                raise clockify.StateFileError("%s cannot be read (Input/output error)" % path, 0)
             return real_read(path, *a, **kw)
 
         transitions, ident = self._transitions()
         with self._offline(ident), mock.patch.object(clockify, "save_config", side_effect=_save), \
-             mock.patch.object(Path, "read_bytes", _read):
+             mock.patch.object(clockify, "_read_state_bytes", side_effect=_read):
             with self.assertRaises(clockify.PendingStoreError):
                 transitions["switch"]()
         self.assertEqual(clockify._archive_path(clockify.pending_path()).read_bytes(), queue)
@@ -5971,8 +5983,8 @@ class V1315DurabilityTests(unittest.TestCase):
     def test_failed_write_removes_its_temp_file_and_keeps_the_old_file(self):
         path = clockify.config_path()
         old = path.read_bytes()
-        with mock.patch.object(clockify.json, "dump", side_effect=ValueError("boom")):
-            with self.assertRaises(ValueError):
+        with mock.patch.object(clockify.os, "replace", side_effect=OSError(5, "Input/output error")):
+            with self.assertRaises(OSError):
                 clockify._write_private_json(path, {"apiKey": "secret"})
         self.assertEqual(path.read_bytes(), old)
         self.assertEqual([p.name for p in path.parent.iterdir() if p.name.endswith(".tmp")], [])
@@ -5982,7 +5994,7 @@ class V1315DurabilityTests(unittest.TestCase):
         victim.write_text("unrelated data", encoding="utf-8")
         lock = clockify.config_path().with_name("clockify-sync.lock")
         lock.symlink_to(victim)
-        with self.assertRaises(OSError):
+        with self.assertRaises(clockify.StateFileError):
             with clockify._sync_lock():
                 pass
         self.assertEqual(victim.read_text(encoding="utf-8"), "unrelated data")
@@ -6010,14 +6022,14 @@ class V1315DurabilityTests(unittest.TestCase):
         self._enqueue({"opId": "A", "kind": "add-manual", "localId": "local:A", "queuedAt": "2026-12-04T09:00:00Z",
                        "body": {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T08:30:00Z", "description": "A"}})
         before = clockify.pending_path().read_bytes()
-        real_read = Path.read_bytes
+        real_read = clockify._read_state_bytes
 
-        def _read(path, *a, **kw):
+        def _read(path, *a, **kw):  # the helper's one state-file reader fails for this path
             if Path(path) == clockify.pending_path():
-                raise OSError(5, "Input/output error", str(path))
+                raise clockify.StateFileError("%s cannot be read (Input/output error)" % path, 0)
             return real_read(path, *a, **kw)
 
-        with mock.patch.object(Path, "read_bytes", _read):
+        with mock.patch.object(clockify, "_read_state_bytes", side_effect=_read):
             with self.assertRaises(clockify.PendingStoreError):
                 self._enqueue({"opId": "B", "kind": "add-manual", "localId": "local:B", "queuedAt": "2026-12-04T09:01:00Z",
                                "body": {"start": "2026-12-04T09:00:00Z", "end": "2026-12-04T09:30:00Z", "description": "B"}})
@@ -6099,10 +6111,7 @@ class V1315DurabilityTests(unittest.TestCase):
         clockify.transition_manifest_path().write_text(json.dumps(
             {"version": 1, "scope": {"authEpoch": "old-epoch", "workspaceId": "w1"}}))
         clockify.save_config({"apiKey": "k1"})  # parses, but carries no generation at all
-        self._assert_kept(archive, archived, self._recover_via_next_command())
-        clockify.save_config({"apiKey": "k1", "workspaceId": "w1", "authEpoch": "new-epoch"})
-        self.assertTrue(self._recover_via_next_command()["ok"])  # a real new generation: committed
-        self.assertFalse(archive.exists())
+        self._assert_set_aside(archive, archived, self._recover_via_next_command())
 
     def test_report_export_refuses_a_fifo_or_link_target(self):
         fifo = Path(self._tmp.name) / "report.csv"
@@ -6115,6 +6124,425 @@ class V1315DurabilityTests(unittest.TestCase):
             with self.assertRaises(clockify.ApiError) as ctx:
                 clockify.cmd_export_csv(args)
         self.assertIn("not a regular file", str(ctx.exception))
+
+
+class V1316SetAsideAndBoundedReadTests(unittest.TestCase):
+    """v1.3.16: a transition that cannot be proven committed never deletes the old queue (it is set
+    aside for an explicit, token-bound decision); every state file is read bounded, non-blocking and
+    without following links, and a refused file is reported by name and left as it is."""
+
+    setUp = V135RaceTests.setUp
+    tearDown = V135RaceTests.tearDown
+    _seed_cache = V135RaceTests._seed_cache
+    _pending = V135RaceTests._pending
+    _enqueue = V1312ApprovedSetTests._enqueue
+    _queue_a_b_and_fail_clear = V1312ApprovedSetTests._queue_a_b_and_fail_clear
+    _clear = V1310QueueStoreTests._clear
+    _deny_unlink_of = staticmethod(V1310QueueStoreTests._deny_unlink_of)
+    _files = V1314TransitionArchiveTests._files
+    _leftovers = V1314TransitionArchiveTests._leftovers
+    _held_queue = V1314TransitionArchiveTests._held_queue
+    _transitions = V1314TransitionArchiveTests._transitions
+    _offline = V1314TransitionArchiveTests._offline
+    _crash_during = V1314TransitionArchiveTests._crash_during
+    _crash_before_commit = V1315DurabilityTests._crash_before_commit
+
+    def _bounded(self, fn, what, timeout=10):
+        """Run fn; fail (instead of hanging the suite) if it does not return in time."""
+        box = {}
+
+        def _run():
+            try:
+                box["result"] = fn()
+            except BaseException as error:  # noqa: BLE001
+                box["error"] = error
+
+        worker = threading.Thread(target=_run, daemon=True)
+        worker.start()
+        worker.join(timeout)
+        self.assertFalse(worker.is_alive(), "helper hung on %s" % (what,))
+        if "error" in box:
+            raise box["error"]
+        return box.get("result")
+
+    def _main(self, argv, timeout=10):
+        out = io.StringIO()
+
+        def _run():
+            with contextlib.redirect_stdout(out):
+                clockify.main(argv)
+            return json.loads(out.getvalue())
+
+        return self._bounded(_run, argv, timeout)
+
+    @staticmethod
+    def _sa(path):
+        return path.with_name(path.name + ".set-aside")
+
+    @staticmethod
+    def _cap(path):
+        name = path.name.replace(".transition-archive", "").replace(".set-aside", "")
+        return {"clockify.json": 1 << 20, "clockify-pending.json": 16 << 20, "clockify-cache.json": 32 << 20}.get(name, 1 << 20)
+
+    def _copies_of(self, data):
+        """Every place under the state dir that still holds these exact queue bytes."""
+        found = []
+        for p in clockify.config_path().parent.iterdir():
+            if p.is_file() and not p.is_symlink() and p.read_bytes() == data:
+                found.append(p.name)
+        return found
+
+    def _v1_interrupted(self):
+        before, archive, archived = self._crash_before_commit("switch")
+        old_epoch = str(json.loads(before[str(clockify.config_path())]).get("authEpoch") or "")
+        clockify.transition_manifest_path().write_text(json.dumps(
+            {"version": 1, "scope": {"authEpoch": old_epoch, "workspaceId": "w1"}, "at": "2026-12-04T12:00:00Z"}))
+        return before, archive, archived
+
+    # ---- Finding 1: a v1 manifest can never prove the commit ------------------------------------
+
+    def test_v1_manifest_with_unrelated_valid_settings_never_deletes_the_queue(self):
+        before, archive, archived = self._v1_interrupted()
+        # Unrelated valid settings restored after the interruption: a different, non-empty epoch.
+        clockify.save_config({"apiKey": "k-other", "workspaceId": "w7", "authEpoch": "restored-backup"})
+        res = self._main(["set-config"])
+        self.assertTrue(res["ok"], msg=res)
+        self.assertTrue(self._copies_of(archived), "the only copy of the unsent queue was deleted")
+        set_aside = self._sa(clockify.pending_path())
+        self.assertEqual(set_aside.read_bytes(), archived)  # kept, byte for byte
+        self.assertFalse(archive.exists())
+        self.assertEqual((res["setAsideCount"], res["setAsideRestorable"]), (2, False))
+        self.assertIn("set aside", res["setAsideNote"])
+        # Later commands keep it, never delete it on their own.
+        self.assertEqual(self._main(["set-config"])["setAsideToken"], res["setAsideToken"])
+        self.assertEqual(set_aside.read_bytes(), archived)
+
+    def test_set_aside_discard_needs_the_token_of_what_was_shown(self):
+        _, _, archived = self._v1_interrupted()
+        clockify.save_config({"apiKey": "k-other", "workspaceId": "w7", "authEpoch": "restored-backup"})
+        res = self._main(["set-config"])
+        set_aside = self._sa(clockify.pending_path())
+        for bad in ("", "0" * 32):
+            out = self._main(["set-aside-queue", "--action", "discard", "--token", bad])
+            self.assertFalse(out["ok"])
+            self.assertEqual(out.get("httpStatus"), 409)
+            self.assertEqual(set_aside.read_bytes(), archived)
+        # Restore is refused while another account's settings are active.
+        out = self._main(["set-aside-queue", "--action", "restore", "--token", res["setAsideToken"]])
+        self.assertFalse(out["ok"])
+        self.assertEqual(set_aside.read_bytes(), archived)
+        out = self._main(["set-aside-queue", "--action", "discard", "--token", res["setAsideToken"]])
+        self.assertTrue(out["ok"], msg=out)
+        self.assertFalse(any(os.path.lexists(self._sa(p)) for p in clockify._queue_state_paths()))
+        self.assertFalse(clockify.config_path().with_name("clockify-set-aside.json").exists())
+        self.assertEqual(out["setAsideCount"], 0)
+
+    def test_set_aside_token_changes_with_its_contents(self):
+        self._v1_interrupted()
+        clockify.save_config({"apiKey": "k-other", "workspaceId": "w7", "authEpoch": "restored-backup"})
+        token = self._main(["set-config"])["setAsideToken"]
+        set_aside = self._sa(clockify.pending_path())
+        data = json.loads(set_aside.read_text())
+        data["ops"] = data["ops"][:1]
+        set_aside.write_text(json.dumps(data))
+        out = self._main(["set-aside-queue", "--action", "discard", "--token", token])
+        self.assertFalse(out["ok"])
+        self.assertTrue(set_aside.exists())
+
+    def test_set_aside_queue_is_restored_only_under_its_own_account(self):
+        before, _, archived = self._v1_interrupted()
+        old_config = before[str(clockify.config_path())]
+        clockify.save_config({"apiKey": "k-other", "workspaceId": "w7", "authEpoch": "restored-backup"})
+        self._main(["set-config"])
+        clockify.config_path().write_bytes(old_config)  # the previous account's settings are back
+        res = self._main(["set-config"])
+        self.assertTrue(res["setAsideRestorable"], msg=res)
+        out = self._main(["set-aside-queue", "--action", "restore", "--token", res["setAsideToken"]])
+        self.assertTrue(out["ok"], msg=out)
+        self.assertEqual(clockify.pending_path().read_bytes(), archived)
+        self.assertEqual([o["opId"] for o in self._pending()], ["A", "B"])
+        self.assertFalse(clockify.config_path().with_name("clockify-set-aside.json").exists())
+
+    def test_restore_refused_while_other_changes_are_queued(self):
+        before, _, archived = self._v1_interrupted()
+        clockify.save_config({"apiKey": "k-other", "workspaceId": "w7", "authEpoch": "restored-backup"})
+        self._main(["set-config"])
+        clockify.config_path().write_bytes(before[str(clockify.config_path())])
+        clockify.pending_path().write_text(json.dumps({"version": 1, "ops": [{"opId": "NEW"}]}))
+        res = self._main(["set-config"])
+        self.assertFalse(res["setAsideRestorable"])
+        out = self._main(["set-aside-queue", "--action", "restore", "--token", res["setAsideToken"]])
+        self.assertFalse(out["ok"])
+        self.assertEqual(json.loads(clockify.pending_path().read_text())["ops"], [{"opId": "NEW"}])
+        self.assertEqual(self._sa(clockify.pending_path()).read_bytes(), archived)
+
+    def test_v2_needs_an_exact_new_scope_and_a_third_scope_is_set_aside(self):
+        transitions, ident = self._transitions()
+        for name, cfg in (("same epoch, other workspace", lambda m: {"apiKey": "k1", "workspaceId": "w-x", "authEpoch": m["newScope"]["authEpoch"]}),
+                          ("other epoch, same workspace", lambda m: {"apiKey": "k1", "workspaceId": m["newScope"]["workspaceId"], "authEpoch": "x"})):
+            with self.subTest(name):
+                clockify.save_config({"apiKey": "k1", "workspaceId": "w1"})
+                for p in clockify._queue_state_paths():
+                    for q in (p, self._sa(p), clockify._archive_path(p)):
+                        if os.path.lexists(q):
+                            q.unlink()
+                for q in (clockify.config_path().with_name("clockify-set-aside.json"), clockify.transition_manifest_path()):
+                    if q.exists():
+                        q.unlink()
+                _, archive, archived = self._crash_before_commit("switch")
+                manifest = json.loads(clockify.transition_manifest_path().read_text())
+                self.assertEqual(manifest["version"], 2)
+                clockify.save_config(cfg(manifest))
+                res = self._main(["set-config"])
+                self.assertTrue(res["ok"], msg=res)
+                self.assertEqual(self._sa(clockify.pending_path()).read_bytes(), archived)
+
+    def test_set_aside_resumes_after_a_crash_part_way(self):
+        _, archive, archived = self._v1_interrupted()
+        clockify.save_config({"apiKey": "k-other", "workspaceId": "w7", "authEpoch": "restored-backup"})
+        real_replace = os.replace
+        marker = clockify._archive_path(clockify.clear_block_paths()[0])
+
+        def _replace(src, dst, *a, **kw):
+            if Path(src) == marker:
+                raise _Crash()
+            return real_replace(src, dst, *a, **kw)
+
+        with mock.patch.object(clockify.os, "replace", side_effect=_replace):
+            with self.assertRaises(_Crash):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    clockify.main(["set-config"])
+        self.assertTrue(clockify.transition_manifest_path().exists())
+        res = self._main(["set-config"])
+        self.assertTrue(res["ok"], msg=res)
+        self.assertEqual(self._sa(clockify.pending_path()).read_bytes(), archived)
+        self.assertTrue(self._sa(clockify.clear_block_paths()[0]).exists())
+        self.assertFalse(clockify.transition_manifest_path().exists())
+
+    # ---- Finding 2: bounded, non-blocking, non-following reads of every state file --------------
+
+    def _state_paths(self):
+        paths = {
+            "config": clockify.config_path(), "pending": clockify.pending_path(), "cache": clockify.cache_path(),
+            "quota": clockify.quota_path(), "confirmed": clockify.confirmed_ids_path(),
+            "transition-manifest": clockify.transition_manifest_path(), "set-aside-manifest": clockify.config_path().with_name("clockify-set-aside.json"),
+            "marker-state": clockify.clear_block_paths()[0], "marker-runtime": clockify.clear_block_paths()[1],
+            "pending-archive": clockify._archive_path(clockify.pending_path()),
+            "pending-set-aside": self._sa(clockify.pending_path()),
+        }
+        return paths
+
+    def _plant(self, kind, path):
+        if os.path.lexists(path):
+            if path.is_dir() and not path.is_symlink():
+                path.rmdir()
+            else:
+                path.unlink()
+        if kind == "fifo":
+            os.mkfifo(path)
+        elif kind == "directory":
+            path.mkdir()
+        elif kind == "symlink":
+            target = Path(self._tmp.name) / ("victim-" + path.name)
+            target.write_text('{"version": 1}')
+            path.symlink_to(target)
+        elif kind == "oversized":
+            with open(path, "wb") as handle:
+                handle.truncate(self._cap(path) + 1)  # sparse: no real disk use
+
+    def _assert_planted_intact(self, kind, path):
+        info = os.lstat(path)
+        expected = {"fifo": stat.S_ISFIFO, "directory": stat.S_ISDIR, "symlink": stat.S_ISLNK, "oversized": stat.S_ISREG}[kind]
+        self.assertTrue(expected(info.st_mode))
+        if kind == "oversized":
+            self.assertEqual(info.st_size, self._cap(path) + 1)
+
+    def test_every_state_path_refuses_fifo_directory_link_and_oversized_without_hanging(self):
+        good_config = clockify.config_path().read_bytes()
+        for label, path in self._state_paths().items():
+            for kind in ("fifo", "directory", "symlink", "oversized"):
+                with self.subTest(path=label, kind=kind):
+                    self._plant(kind, path)
+                    try:
+                        res = self._main(["set-config"])  # an ordinary command
+                        self.assertFalse(res["ok"], msg=res)
+                        self.assertIn(path.name, res["error"])
+                        self._assert_planted_intact(kind, path)
+                    finally:
+                        if path.is_dir() and not path.is_symlink():
+                            path.rmdir()
+                        elif os.path.lexists(path):
+                            path.unlink()
+                        clockify.config_path().write_bytes(good_config)
+
+    def test_refused_files_during_recovery_keep_the_archive(self):
+        for label in ("config", "pending", "pending-archive", "transition-manifest"):
+            for kind in ("fifo", "directory", "symlink", "oversized"):
+                with self.subTest(path=label, kind=kind):
+                    self.tearDown()
+                    self.setUp()
+                    before, archive, archived = self._crash_before_commit("switch")
+                    path = self._state_paths()[label]
+                    saved = archive.read_bytes()
+                    self._plant(kind, path)
+                    res = self._main(["set-config"])
+                    self.assertFalse(res["ok"], msg=res)
+                    self.assertIn(path.name, res["error"])
+                    self._assert_planted_intact(kind, path)
+                    if label != "pending-archive":
+                        self.assertEqual(archive.read_bytes(), saved)  # the old queue is untouched
+                    if label != "transition-manifest":
+                        self.assertTrue(clockify.transition_manifest_path().exists())
+
+    def test_direct_reads_are_bounded_and_never_treat_a_refused_file_as_missing(self):
+        path = clockify.pending_path()
+        os.mkfifo(path)
+        start = time.monotonic()
+        with self.assertRaises(clockify.PendingStoreError):
+            self._bounded(lambda: self._enqueue({"opId": "X", "kind": "add-manual", "localId": "local:X", "body": {}}), "enqueue")
+        self.assertTrue(stat.S_ISFIFO(os.lstat(path).st_mode))
+        with self.assertRaises(clockify.StateFileError):
+            clockify._read_state_bytes(path)
+        path.unlink()
+        clockify.config_path().unlink()
+        os.mkfifo(clockify.config_path())
+        digest, config, problem = self._bounded(clockify._read_config_state, "config read")
+        self.assertIsNone(digest)  # refused: not "missing" (which is digest "")
+        self.assertIn("not a regular file", problem)
+        self.assertEqual(self._bounded(clockify.load_config, "load_config"), {})
+        self.assertLess(time.monotonic() - start, 5)
+
+    def test_read_stops_at_the_cap_even_if_the_file_grows_after_fstat(self):
+        path = clockify.quota_path()
+        path.write_bytes(b"x" * 64)
+        real_fstat = os.fstat
+
+        def _small_fstat(fd, *a, **kw):
+            info = real_fstat(fd, *a, **kw)
+            return os.stat_result((info.st_mode, info.st_ino, info.st_dev, info.st_nlink, info.st_uid, info.st_gid,
+                                   10, info.st_atime, info.st_mtime, info.st_ctime))
+
+        reads = []
+        real_read = os.read
+
+        def _read(fd, n):
+            reads.append(n)
+            return real_read(fd, n)
+
+        with mock.patch.object(clockify.os, "fstat", side_effect=_small_fstat), \
+             mock.patch.object(clockify.os, "read", side_effect=_read):
+            with self.assertRaises(clockify.StateFileError):
+                clockify._read_state_bytes(path, cap=16)
+        self.assertLessEqual(sum(reads), 17)
+
+    def test_writer_never_produces_a_state_file_over_its_cap(self):
+        with self.assertRaises(OSError):
+            clockify._write_private_json(clockify.quota_path(), {"x": "y" * (clockify._state_cap(clockify.quota_path()) + 1)})
+        self.assertFalse(clockify.quota_path().exists())
+
+    def test_lock_file_fifo_is_refused_without_hanging(self):
+        lock = clockify.config_path().with_name("clockify-sync.lock")
+        os.mkfifo(lock)
+        res = self._main(["clear-pending", "--queue-token", ""])
+        self.assertFalse(res["ok"])
+        self.assertIn("clockify-sync.lock", res["error"])
+
+    def test_second_unsettled_change_waits_for_the_first_decision_which_stays_possible(self):
+        self._v1_interrupted()
+        clockify.save_config({"apiKey": "k-other", "workspaceId": "w7", "authEpoch": "restored-backup"})
+        first = self._main(["set-config"])
+        self.assertEqual(first["setAsideCount"], 2)
+        # A second interrupted change that cannot be settled either: it waits, nothing is deleted.
+        self._seed_cache()
+        clockify.save_config({"apiKey": "k1", "workspaceId": "w1"})
+        self._enqueue({"opId": "C", "kind": "add-manual", "localId": "local:C", "queuedAt": "2026-12-04T09:00:00Z",
+                       "body": {"start": "2026-12-04T08:00:00Z", "end": "2026-12-04T08:30:00Z", "description": "C"}})
+        self._crash_during("switch", save_config=_Crash())
+        second_archive = clockify._archive_path(clockify.pending_path()).read_bytes()
+        clockify.save_config({"apiKey": "k1", "workspaceId": "w1", "authEpoch": "third"})
+        blocked = self._main(["set-config"])
+        self.assertFalse(blocked["ok"])
+        self.assertIn("discard or restore them first", blocked["error"])
+        out = self._main(["set-aside-queue", "--action", "discard", "--token", blocked["setAsideToken"]])
+        self.assertTrue(out["ok"], msg=out)
+        res = self._main(["set-config"])  # now the second one is set aside in turn
+        self.assertTrue(res["ok"], msg=res)
+        self.assertEqual(self._sa(clockify.pending_path()).read_bytes(), second_archive)
+        self.assertEqual(res["setAsideCount"], 1)
+
+    def test_refused_state_lock_still_answers_with_an_error_payload(self):
+        for kind in ("fifo", "symlink"):
+            with self.subTest(kind=kind):
+                lock = clockify.config_path().with_name("clockify.lock")
+                if os.path.lexists(lock):
+                    lock.unlink()
+                self._plant(kind, lock)
+                res = self._main(["set-config"])
+                self.assertFalse(res["ok"])
+                self.assertIn("clockify.lock", res["error"])
+                lock.unlink()
+
+    def test_restore_refused_while_a_later_change_is_unsettled(self):
+        before, _, archived = self._v1_interrupted()
+        old_config = before[str(clockify.config_path())]
+        clockify.save_config({"apiKey": "k-other", "workspaceId": "w7", "authEpoch": "restored-backup"})
+        self._main(["set-config"])
+        clockify.config_path().write_bytes(old_config)
+        token = self._main(["set-config"])["setAsideToken"]
+        # A later transition crashes after archiving (nothing queued now, only its manifest + an archive).
+        manifest = clockify.transition_manifest_path()
+        archive = clockify._archive_path(clockify.clear_block_paths()[0])
+        for plant in ("manifest", "archive"):
+            with self.subTest(plant=plant):
+                if plant == "manifest":
+                    manifest.write_text(json.dumps({"version": 1, "scope": {"authEpoch": "", "workspaceId": "w1"}}))
+                else:
+                    manifest.unlink()
+                    archive.write_text("{}")
+                out = self._main(["set-aside-queue", "--action", "restore", "--token", token])
+                self.assertFalse(out["ok"], msg=out)
+                self.assertFalse(clockify.pending_path().exists())
+                self.assertEqual(self._sa(clockify.pending_path()).read_bytes(), archived)
+
+    def test_partial_restore_never_brings_the_queue_back_without_its_hold(self):
+        before, _, archived = self._v1_interrupted()
+        clockify.save_config({"apiKey": "k-other", "workspaceId": "w7", "authEpoch": "restored-backup"})
+        self._main(["set-config"])
+        clockify.config_path().write_bytes(before[str(clockify.config_path())])
+        token = self._main(["set-config"])["setAsideToken"]
+        real_replace = os.replace
+        runtime_marker = self._sa(clockify.clear_block_paths()[1])
+
+        def _replace(src, dst, *a, **kw):
+            if Path(src) == runtime_marker:
+                raise OSError(5, "Input/output error")
+            return real_replace(src, dst, *a, **kw)
+
+        with mock.patch.object(clockify.os, "replace", side_effect=_replace):
+            out = self._main(["set-aside-queue", "--action", "restore", "--token", token])
+        self.assertFalse(out["ok"])
+        self.assertFalse(clockify.pending_path().exists())  # the queue stays set aside
+        self.assertEqual(self._sa(clockify.pending_path()).read_bytes(), archived)
+
+    def test_no_phantom_set_aside_when_nothing_was_archived(self):
+        self._seed_cache()  # empty queue
+        self._crash_during("switch", save_config=_Crash())
+        self.assertTrue(clockify.transition_manifest_path().exists())
+        clockify.save_config({"apiKey": "k1", "workspaceId": "w1", "authEpoch": "third"})
+        res = self._main(["set-config"])
+        self.assertTrue(res["ok"], msg=res)
+        self.assertEqual((res["setAsideCount"], res["setAsideToken"], res["setAsideNote"]), (0, "", ""))
+        self.assertFalse(clockify.transition_manifest_path().exists())
+        self.assertFalse(clockify.config_path().with_name("clockify-set-aside.json").exists())
+
+    def test_disposable_cache_never_blocks_the_set_aside_decision(self):
+        self._v1_interrupted()
+        clockify.save_config({"apiKey": "k-other", "workspaceId": "w7", "authEpoch": "restored-backup"})
+        token = self._main(["set-config"])["setAsideToken"]
+        self._plant("fifo", clockify.cache_path())
+        out = self._main(["set-aside-queue", "--action", "discard", "--token", token])
+        self.assertTrue(out["ok"], msg=out)
+        self.assertTrue(stat.S_ISFIFO(os.lstat(clockify.cache_path()).st_mode))
 
 if __name__ == "__main__":
     unittest.main()

@@ -957,6 +957,61 @@ Panel {
             wrapMode: Text.WordWrap
           }
 
+          // Queued changes set aside by an interrupted account change: the user decides.
+          Rectangle {
+            visible: clockify.setAsideCount > 0 || clockify.setAsideNote !== ""
+            width: parent.width
+            implicitHeight: setAsideCol.implicitHeight + Style.space(10)
+            radius: Style.cornerRadius
+            color: Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.10)
+            border.width: 1
+            border.color: Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.45)
+
+            Column {
+              id: setAsideCol
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.top: parent.top
+              anchors.margins: Style.space(6)
+              spacing: Style.space(4)
+
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: "󰀦  " + clockify.setAsideNote
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.WordWrap
+              }
+
+              RowLayout {
+                spacing: Style.space(6)
+
+                Button {
+                  visible: clockify.setAsideRestorable
+                  text: "Restore"
+                  bordered: true
+                  enabled: !clockify.actionBusy && !clockify.refreshing && clockify.pendingActionArmed && clockify.setAsideToken !== ""
+                  foreground: root.accent
+                  fontFamily: root.fontFamily
+                  fontSize: Style.font.caption
+                  onClicked: clockify.decideSetAside("restore")
+                }
+
+                Button {
+                  text: "Discard"
+                  bordered: true
+                  enabled: !clockify.actionBusy && !clockify.refreshing && clockify.pendingActionArmed && clockify.setAsideToken !== ""
+                  foreground: root.dim
+                  fontFamily: root.fontFamily
+                  fontSize: Style.font.caption
+                  onClicked: clockify.decideSetAside("discard")
+                }
+              }
+            }
+          }
+
           // Pending Offline / Rate-Limited Queue Banner
           Rectangle {
             visible: clockify.configured && clockify.pendingCount > 0

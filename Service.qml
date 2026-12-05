@@ -84,6 +84,13 @@ Item {
   // queued, nothing is sent until an explicit Sync Now / Retry Sync or a successful Clear. Survives
   // a shell restart because it is re-derived from every payload.
   property bool pendingClearBlocked: false
+  // Queued changes an interrupted account change could not settle: never sent, never deleted on
+  // their own. The user discards or restores them; the decision carries the token of what was shown.
+  property int setAsideCount: 0
+  property string setAsideToken: ""
+  property bool setAsideRestorable: false
+  property string setAsideNote: ""
+  onSetAsideTokenChanged: _disarmPendingActions()
   onPendingConflictTokenChanged: _disarmPendingActions()
   onPendingQueueTokenChanged: _disarmPendingActions()
   onPendingCandidatesChanged: _disarmPendingActions()
@@ -239,6 +246,12 @@ Item {
   function clearPending() {
     if (!ready || !pendingActionArmed) return
     runAction([helperPath, "clear-pending", "--queue-token", pendingQueueToken], true)
+  }
+
+  function decideSetAside(action) {
+    if (!ready || !pendingActionArmed || setAsideToken === "") return
+    if (action !== "discard" && action !== "restore") return
+    runAction([helperPath, "set-aside-queue", "--action", action, "--token", setAsideToken], true)
   }
 
   function fetchRange(startDateIso, endDateIso) {
@@ -765,6 +778,10 @@ Item {
     if (payload.pendingConflictToken !== undefined) pendingConflictToken = String(payload.pendingConflictToken || "")
     if (payload.pendingQueueToken !== undefined) pendingQueueToken = String(payload.pendingQueueToken || "")
     if (payload.pendingClearBlocked !== undefined) pendingClearBlocked = payload.pendingClearBlocked === true
+    if (payload.setAsideCount !== undefined) setAsideCount = Number(payload.setAsideCount || 0)
+    if (payload.setAsideToken !== undefined) setAsideToken = String(payload.setAsideToken || "")
+    if (payload.setAsideRestorable !== undefined) setAsideRestorable = payload.setAsideRestorable === true
+    if (payload.setAsideNote !== undefined) setAsideNote = String(payload.setAsideNote || "")
   }
 
   function _engageRateLimitBackoff(payload, msgText) {

@@ -126,6 +126,11 @@ def transition_manifest_path():
 
 
 TRANSITION_ARCHIVE_SUFFIX = ".transition-archive"
+SET_ASIDE_SUFFIX = ".set-aside"
+
+
+def set_aside_manifest_path():
+    return _xdg_omarchy_dir() / "clockify-set-aside.json"
 
 
 CLEAR_BLOCK_NAME = "clockify-clear-blocked.json"
@@ -147,11 +152,103 @@ def clockify_desktop_leveldb_dir():
     return Path(base) / "Clockify" / "Local Storage" / "leveldb"
 
 
-def _read_json_dict(path):
+MIB = 1024 * 1024
+# Size caps for this helper's own state files (real files are a few hundred bytes to a few hundred
+# KiB; the cache holds the loaded entry range). A file above its cap is refused, never read whole.
+STATE_FILE_CAPS = {
+    "clockify.json": 1 * MIB,
+    "clockify-pending.json": 16 * MIB,
+    "clockify-cache.json": 32 * MIB,
+}
+DEFAULT_STATE_FILE_CAP = 1 * MIB
+DESKTOP_STORAGE_FILE_CAP = 64 * MIB
+
+
+class StateFileError(ApiError):
+    """A state file exists but is not a regular file, is too large, or cannot be opened. The file
+    is left exactly as it is, and it is never treated as missing."""
+
+
+def _state_cap(path):
+    name = Path(path).name
+    for suffix in (TRANSITION_ARCHIVE_SUFFIX, SET_ASIDE_SUFFIX):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+    return STATE_FILE_CAPS.get(name, DEFAULT_STATE_FILE_CAP)
+
+
+def _open_state_file(path, cap):
+    """Open path for a bounded read without blocking or following links (O_NOFOLLOW, O_NONBLOCK, so
+    a FIFO or device never hangs the helper), require a regular file within cap bytes. Returns the
+    descriptor, or None if the file does not exist. Raises StateFileError otherwise."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        with open(path, encoding="utf-8") as handle:
-            data = json.load(handle)
-    except (OSError, ValueError):
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        if error.errno == 40 or os.path.islink(path):
+            raise StateFileError("%s is a symbolic link; it was not read (replace it with a regular file)" % path, 0) from error
+        raise StateFileError("%s cannot be opened (%s); it was left as it is" % (path, error.strerror or error), 0) from error
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise StateFileError("%s is not a regular file; it was not read and was left as it is" % path, 0)
+        if info.st_size > cap:
+            raise StateFileError("%s is too large (%d bytes, limit %d); it was not read and was left as it is"
+                                 % (path, info.st_size, cap), 0)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_state_bytes(path, cap=None):
+    """The one reader of this helper's state files: bytes, or None if the file does not exist.
+    Reads at most cap + 1 bytes (the size can change after fstat) and refuses anything over cap,
+    not regular, a link, or unreadable with StateFileError. Never returns partial or empty data
+    for a file that exists but was refused."""
+    cap = _state_cap(path) if cap is None else int(cap)
+    fd = _open_state_file(path, cap)
+    if fd is None:
+        return None
+    try:
+        chunks, total = [], 0
+        while total <= cap:
+            try:
+                chunk = os.read(fd, min(1 * MIB, cap + 1 - total))
+            except OSError as error:
+                raise StateFileError("%s cannot be read (%s); it was left as it is" % (path, error.strerror or error), 0) from error
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    finally:
+        os.close(fd)
+    if total > cap:
+        raise StateFileError("%s is too large (over %d bytes); it was not read and was left as it is" % (path, cap), 0)
+    return b"".join(chunks)
+
+
+def _check_state_file(path):
+    """Type/size check without reading (raises StateFileError; a missing file is fine)."""
+    fd = _open_state_file(path, _state_cap(path))
+    if fd is not None:
+        os.close(fd)
+
+
+def _read_json_dict(path):
+    """Lenient read for display data and hints: {} if missing, refused, unparseable or not an
+    object. Decisions that may delete or overwrite data use the strict readers instead."""
+    try:
+        raw = _read_state_bytes(path)
+    except StateFileError:
+        return {}
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -190,14 +287,16 @@ def _write_private_json(path, data, indent=2, durable=False):
     link or not a regular file is refused. durable=True fsyncs the file and its directory; any
     failure raises OSError (the caller must not treat the write as committed)."""
     path = Path(path)
+    text = json.dumps(data, indent=indent, sort_keys=True) + "\n"
+    if len(text.encode("utf-8")) > _state_cap(path):
+        raise OSError(27, "Refusing to write %s: it would exceed its size limit of %d bytes" % (path, _state_cap(path)), str(path))
     path.parent.mkdir(parents=True, exist_ok=True)
     _refuse_unsafe_target(path)
     descriptor, temporary = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             os.fchmod(handle.fileno(), 0o600)
-            json.dump(data, handle, indent=indent, sort_keys=True)
-            handle.write("\n")
+            handle.write(text)
             handle.flush()
             if durable:
                 os.fsync(handle.fileno())
@@ -224,6 +323,21 @@ def save_config(config, durable=False):
     _write_private_json(config_path(), config, indent=2, durable=durable)
 
 
+def _open_lock_file(lock_path):
+    """Open (creating) a lock file without following a link or blocking on a FIFO; it must be a
+    regular file."""
+    flags = (os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+             | getattr(os, "O_CLOEXEC", 0))
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as error:
+        raise StateFileError("Lock file %s cannot be opened (%s)" % (lock_path, error.strerror or error), 0) from error
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise StateFileError("Lock file %s is not a regular file" % lock_path, 0)
+    return fd
+
+
 _STATE_LOCK_HELD = threading.local()
 
 
@@ -240,7 +354,7 @@ def _state_lock():
         return
     lock_path = config_path().with_name("clockify.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    fd = _open_lock_file(lock_path)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         _STATE_LOCK_HELD.depth = 1
@@ -278,7 +392,7 @@ def _sync_lock(timeout=None):
         return
     lock_path = config_path().with_name("clockify-sync.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    fd = _open_lock_file(lock_path)
     try:
         if timeout is None:
             fcntl.flock(fd, fcntl.LOCK_EX)
@@ -591,9 +705,11 @@ def quota_status(workspace_id, config, now_ts=None):
 
 
 def _read_pending_bytes():
+    """Display / replay read: a refused queue file reads as no ops (nothing is sent from it); every
+    command reports the refusal first (_preflight_state_files) and writers refuse to replace it."""
     try:
-        return pending_path().read_bytes()
-    except OSError:
+        return _read_state_bytes(pending_path()) or b""
+    except StateFileError:
         return b""
 
 
@@ -635,12 +751,10 @@ def _read_pending_for_write():
         # now would block restoring the archived one. The next command settles it first.
         raise PendingStoreError("An interrupted account change is not settled yet; nothing was saved — try again", 0)
     try:
-        raw = path.read_bytes()
-    except FileNotFoundError:
-        return {}
-    except OSError as error:
-        raise PendingStoreError("Could not read the local queue file %s (%s); it was not changed" % (path, error), 0) from error
-    if not raw.strip():
+        raw = _read_state_bytes(path)
+    except StateFileError as error:
+        raise PendingStoreError("Could not read the local queue file: %s" % (error,), 0) from error
+    if raw is None or not raw.strip():
         return {}
     try:
         data = json.loads(raw.decode("utf-8"))
@@ -865,11 +979,11 @@ def _read_config_state():
     Unlike load_config, a missing, unreadable or corrupt file is never mistaken for an empty one."""
     path = config_path()
     try:
-        raw = path.read_bytes()
-    except FileNotFoundError:
+        raw = _read_state_bytes(path)
+    except StateFileError as error:
+        return None, None, str(error)
+    if raw is None:
         return "", None, "%s is missing" % path
-    except OSError as error:
-        return None, None, "%s cannot be read (%s)" % (path, error)
     digest = hashlib.sha256(raw).hexdigest()
     try:
         data = json.loads(raw.decode("utf-8"))
@@ -894,7 +1008,12 @@ def _load_config_for_write():
 def _sync_committed_config():
     """Make the config currently on disk durable (file and directory). Raises OSError."""
     path = config_path()
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        fd = _open_state_file(path, _state_cap(path))
+    except StateFileError as error:
+        raise OSError(5, str(error)) from error
+    if fd is None:
+        raise OSError(2, "%s is missing" % path)
     try:
         os.fsync(fd)
     finally:
@@ -912,12 +1031,16 @@ def resolve_transition_archive():
     - its exact bytes are the ones recorded before the transition (including "missing" when there
       was no config), or it parses with the old scope: the new config was never committed, so the
       old queue is restored exactly;
-    - it parses with the new scope recorded by the transition (version 1 manifests: any other
-      scope): the commit happened; the config is first fsynced (file and directory) and only then
-      is the archive (the queue the transition discards) deleted. It is never replayed.
-    Anything else (config unreadable, corrupt, missing when one existed, an unknown scope, or the
-    fsync failing) settles nothing: the archive and manifest are kept and the reason is returned.
-    Returns "" once settled (or nothing to do)."""
+    - it parses with exactly the new scope (authEpoch and workspaceId, a fresh non-empty epoch)
+      recorded by a version 2 manifest: the commit happened; the config is first fsynced (file and
+      directory) and only then is the archive (the queue the transition discards) deleted. It is
+      never replayed. A version 1 manifest (1.3.14) records no new scope, so it can never prove a
+      commit and never deletes anything.
+    - the config is readable (or missing) but proves neither (another scope, a version 1 manifest):
+      the archive is set aside, never deleted: kept under its own name for the user to discard or
+      restore explicitly (set-aside-queue, bound to a token of what was shown).
+    A config that exists but cannot be read or parsed, or a failing fsync, settles nothing: the
+    archive and manifest are kept and the reason is returned. Returns "" once settled."""
     manifest_path = transition_manifest_path()
     if not os.path.lexists(manifest_path):
         return ""
@@ -939,21 +1062,32 @@ def resolve_transition_archive():
     kept = "the previous account's queued changes are kept in %s until it is settled" % _archive_names()
     if digest is not None and old_digest is not None and digest == old_digest:
         decision = "restore"  # byte-identical to the config the transition started from
+    elif current is None and digest != "":
+        # Exists but cannot be read or parsed: it may hold either account; decide nothing yet.
+        return "Cannot settle an interrupted account change: %s; %s" % (problem, kept)
     elif current is None:
-        if version == 1 and digest == "" and old_scope == {"authEpoch": "", "workspaceId": ""}:
+        if version == 1 and old_scope == {"authEpoch": "", "workspaceId": ""}:
             decision = "restore"  # 1.3.14 manifest: there was no scoped config before either
         else:
-            return "Cannot settle an interrupted account change: %s; %s" % (problem, kept)
+            decision = "set-aside"
+            reason = "%s is missing" % config_path()
     elif _scope_of(current) == old_scope:
         decision = "restore"
-    elif (new_scope is not None and _scope_of(current) == new_scope) or (
-        new_scope is None and _scope_of(current)["authEpoch"] not in ("", old_scope["authEpoch"])
-    ):
+    elif new_scope is not None and new_scope["authEpoch"] and _scope_of(current) == new_scope:
         decision = "discard"
     else:
-        return ("Cannot settle an interrupted account change: %s holds neither the previous nor the new "
-                "account; %s" % (config_path(), kept))
-    if decision == "restore":
+        decision = "set-aside"
+        reason = (
+            "the active settings are not the ones this account change wrote" if new_scope is not None
+            else "an account change from an older version was interrupted, and it cannot be proven which settings it wrote"
+        )
+    if decision == "set-aside" and not any(os.path.lexists(_archive_path(p)) for p in _queue_state_paths()):
+        pass  # nothing was archived (empty queue, or already decided): there is nothing to set aside
+    elif decision == "set-aside":
+        failed = _set_aside_archive(old_scope, reason, str(manifest.get("id") or manifest.get("at") or ""))
+        if failed:
+            return "%s; %s" % (failed, kept)
+    elif decision == "restore":
         failed = _restore_archived_queue()
         if failed:
             return failed  # manifest kept: the old queue must come back before anything else runs
@@ -974,6 +1108,112 @@ def resolve_transition_archive():
     # The manifest's removal need not be durable: if it reappears after a crash it is settled again
     # with the same outcome (the queue is already restored durably, or the config already durable).
     return ""
+
+
+def _set_aside_path(path):
+    return path.with_name(path.name + SET_ASIDE_SUFFIX)
+
+
+def _set_aside_archive(old_scope, reason, transition_at):
+    """Move an archive that cannot be settled automatically to set-aside names (never deleted):
+    1. durably record the set-aside (old scope, reason, which transition); 2. rename each archive
+    to its set-aside name; 3. fsync. Resumes a set-aside of the same transition after a crash.
+    Returns "" or why it could not be done (the transition manifest is then kept)."""
+    manifest_path = set_aside_manifest_path()
+    record = {"version": 1, "scope": dict(old_scope), "reason": str(reason), "transitionAt": transition_at,
+              "at": utc_stamp(now_utc())}
+    if os.path.lexists(manifest_path):
+        existing = _read_json_dict(manifest_path)
+        if existing.get("transitionAt") != transition_at or existing.get("scope") != record["scope"]:
+            return ("queued changes from an earlier interrupted account change are already set aside; discard or "
+                    "restore them first")
+    else:
+        try:
+            _write_private_json(manifest_path, record, indent=None, durable=True)
+        except OSError as error:
+            return "Could not set aside the previous queue (%s)" % (error,)
+    for path in _queue_state_paths():
+        archived, target = _archive_path(path), _set_aside_path(path)
+        if not os.path.lexists(archived):
+            continue
+        if os.path.lexists(target):
+            return "Could not set aside %s (%s already exists)" % (archived, target.name)
+        try:
+            os.replace(archived, target)
+        except OSError as error:
+            return "Could not set aside %s (%s)" % (archived, error)
+    try:
+        _fsync_dirs([_set_aside_path(p) for p in _queue_state_paths()] + [manifest_path])
+    except OSError as error:
+        return "Setting aside the previous queue is not durable yet (%s)" % (error,)
+    return ""
+
+
+def set_aside_state():
+    """What is set aside, for the panel and for validating a decision: None when nothing is.
+    The token is the digest of the exact set-aside manifest and files, so a decision applies only
+    to what was shown. restorable: the settings of the account it was queued for are active again
+    (positively read) and nothing else is queued."""
+    manifest_path = set_aside_manifest_path()
+    if not os.path.lexists(manifest_path):
+        return None
+    digest = hashlib.sha256()
+    manifest_raw = _read_state_bytes(manifest_path) or b""
+    digest.update(manifest_raw)
+    count = 0
+    for path in _queue_state_paths():
+        raw = _read_state_bytes(_set_aside_path(path))
+        digest.update(b"\0" + (b"-" if raw is None else (b"+" + raw)))
+        if path == pending_path() and raw:
+            try:
+                data = json.loads(raw.decode("utf-8"))
+                ops = data.get("ops") if isinstance(data, dict) else None
+                count = len(ops) if isinstance(ops, list) else 0
+            except (UnicodeDecodeError, ValueError):
+                count = 0
+    try:
+        manifest = json.loads(manifest_raw.decode("utf-8")) if manifest_raw else {}
+    except (UnicodeDecodeError, ValueError):
+        manifest = {}
+    scope = manifest.get("scope") if isinstance(manifest, dict) and isinstance(manifest.get("scope"), dict) else None
+    _, current, _ = _read_config_state()
+    restorable = bool(
+        scope is not None
+        and current is not None
+        and _scope_of(current) == {k: str(scope.get(k) or "") for k in ("authEpoch", "workspaceId")}
+        and not any(os.path.lexists(p) or os.path.lexists(_archive_path(p)) for p in _queue_state_paths())
+        and not os.path.lexists(transition_manifest_path())
+    )
+    return {
+        "count": count,
+        "token": digest.hexdigest()[:32],
+        "restorable": restorable,
+        "reason": str(manifest.get("reason") or "") if isinstance(manifest, dict) else "",
+    }
+
+
+def _attach_set_aside(payload):
+    try:
+        state = set_aside_state()
+    except ApiError as error:
+        payload["setAsideCount"], payload["setAsideToken"], payload["setAsideRestorable"] = 0, "", False
+        payload["setAsideNote"] = "Queued changes were set aside but cannot be read: %s" % (error,)
+        return
+    if not state:
+        payload.update({"setAsideCount": 0, "setAsideToken": "", "setAsideRestorable": False, "setAsideNote": ""})
+        return
+    payload.update({
+        "setAsideCount": state["count"],
+        "setAsideToken": state["token"],
+        "setAsideRestorable": state["restorable"],
+        "setAsideNote": "%d queued change%s from an interrupted account change %s set aside (%s); they are not "
+                        "sent. %s" % (
+                            state["count"], "" if state["count"] == 1 else "s", "was" if state["count"] == 1 else "were",
+                            state["reason"] or "it could not be settled automatically",
+                            "Restore them, or discard them." if state["restorable"] else
+                            "They can be restored only while that account's settings are active; otherwise discard them.",
+                        ),
+    })
 
 
 def recover_interrupted_transition():
@@ -1015,8 +1255,8 @@ def commit_account_transition(new_config):
     try:
         _write_private_json(
             manifest_path,
-            {"version": 2, "scope": old_scope, "newScope": new_scope, "oldConfigDigest": old_digest,
-             "at": utc_stamp(now_utc())},
+            {"version": 2, "id": uuid.uuid4().hex, "scope": old_scope, "newScope": new_scope,
+             "oldConfigDigest": old_digest, "at": utc_stamp(now_utc())},
             indent=None,
             durable=True,
         )
@@ -1357,8 +1597,10 @@ def _discover_desktop_access_token():
         if not (fn.endswith(".ldb") or fn.endswith(".log")):
             continue
         try:
-            raw = Path(fn).read_bytes()
-        except OSError:
+            raw = _read_state_bytes(fn, DESKTOP_STORAGE_FILE_CAP)  # never hangs on a FIFO, never unbounded
+        except StateFileError:
+            continue
+        if raw is None:
             continue
         blobs = [raw]
         if fn.endswith(".ldb"):
@@ -4580,8 +4822,7 @@ def cmd_export_csv(args):
     except OSError as error:
         raise ApiError("Cannot write the report to %s: %s" % (out_path, error.strerror or error), 0) from error
     flags = os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if overwrite else os.O_EXCL)
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
+    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         fd = os.open(out_path, flags, 0o600)
     except FileExistsError:
@@ -4601,6 +4842,8 @@ def cmd_export_csv(args):
         return payload
 
     try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):  # swapped in after the check above
+            raise ApiError("Cannot write the report to %s: it is not a regular file" % out_path, 0)
         os.fchmod(fd, 0o600)
     except Exception:
         os.close(fd)
@@ -6153,6 +6396,83 @@ def cmd_sync_pending(args):
     return payload
 
 
+def _local_state_payload(config):
+    """A payload from local state only (no request): cached view if any, plus queue and quota."""
+    cred, _, source = resolve_auth(config)
+    if not cred:
+        payload = unconfigured(config)
+        _attach_quota_and_pending(payload, config)
+        return payload
+    fp = _credential_fingerprint(cred, source)
+    payload = _payload_from_cache(config, source, fp)
+    if payload is not None:
+        _attach_quota_and_pending(payload, config, payload.get("workspaceId"), payload.get("userId"), fp)
+        return payload
+    payload = base_payload()
+    _apply_prefs_to_payload(payload, config)
+    payload["configured"] = True
+    payload["authSource"] = source
+    payload["workspaceId"] = str(config.get("workspaceId") or "")
+    _attach_quota_and_pending(payload, config)
+    return payload
+
+
+def cmd_set_aside_queue(args):
+    """The user's explicit decision on a set-aside queue, bound to the token of what was shown:
+    discard deletes it; restore moves it back as the current queue only while the settings of the
+    account it was queued for are active and nothing else is queued. Anything else changes nothing."""
+    action = str(args.action or "")
+    token = str(args.token or "")
+    with _account_transition_lock():
+        state = set_aside_state()
+        if not state:
+            raise ApiError("No queued changes are set aside — nothing was changed", 409)
+        if not token or token != state["token"]:
+            raise ApiError("The set-aside changes are not the ones shown — nothing was changed; review them again", 409)
+        if action == "restore" and not state["restorable"]:
+            raise ApiError(
+                "These changes can be restored only while the settings of the account they were queued for are "
+                "active and no other changes are queued — nothing was changed",
+                409,
+            )
+        failed = []
+        # Restore moves the marker copies back before the queue and stops at the first failure, so a
+        # live queue never comes back without the failed-Clear hold that came with it.
+        for path in (reversed(_queue_state_paths()) if action == "restore" else _queue_state_paths()):
+            source = _set_aside_path(path)
+            if not os.path.lexists(source):
+                continue
+            try:
+                if action == "restore":
+                    os.replace(source, path)
+                else:
+                    source.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                failed.append("%s (%s)" % (source, error))
+                if action == "restore":
+                    break
+        try:
+            _fsync_dirs(_queue_state_paths())
+        except OSError as error:
+            failed.append("not durable yet (%s)" % (error,))
+        if failed:
+            raise PendingStoreError(
+                "Could not %s the set-aside changes: %s — the rest stay set aside" % (action, "; ".join(failed)), 0
+            )
+        try:
+            set_aside_manifest_path().unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            raise PendingStoreError("Could not finish: %s (%s)" % (set_aside_manifest_path(), error), 0) from error
+    payload = _local_state_payload(load_config())
+    payload["note"] = ("Restored %d set-aside change%s" if action == "restore" else "Discarded %d set-aside change%s") % (
+        state["count"], "" if state["count"] == 1 else "s")
+    return payload
+
+
 def cmd_clear_pending(args):
     config = load_config()
     expected_queue = getattr(args, "queue_token", None)
@@ -6507,6 +6827,11 @@ def build_parser():
     clr_pend.add_argument("--queue-token", default=None, help="token of the queue the user saw (pendingQueueToken); refuse if it changed")
     clr_pend.set_defaults(handler=cmd_clear_pending)
 
+    set_aside = commands.add_parser("set-aside-queue", help="discard or restore queued changes set aside by an interrupted account change")
+    set_aside.add_argument("--action", choices=("discard", "restore"), required=True)
+    set_aside.add_argument("--token", default="", help="token of the set-aside changes the user saw (setAsideToken)")
+    set_aside.set_defaults(handler=cmd_set_aside_queue)
+
     set_cfg = commands.add_parser("set-config", help="update local preferences")
     set_cfg.add_argument("--project", default=None)
     set_cfg.add_argument("--task", default=None)
@@ -6539,10 +6864,34 @@ def build_parser():
     return parser
 
 
+def _state_file_paths():
+    paths = [config_path(), cache_path(), quota_path(), confirmed_ids_path(), transition_manifest_path(),
+             set_aside_manifest_path()]
+    for path in _queue_state_paths():
+        paths += [path, _archive_path(path), _set_aside_path(path)]
+    return paths
+
+
+def _preflight_state_files(queue_only=False):
+    """Before every command: each state file that exists must be a regular file within its size cap
+    (checked with a non-blocking, non-following open and fstat; nothing is read). A refused file is
+    reported by name and left as it is; it is never treated as missing. queue_only (the set-aside
+    decision) skips the disposable cache and quota files so that decision is never blocked by them."""
+    disposable = {cache_path(), quota_path()}
+    for path in _state_file_paths():
+        if queue_only and path in disposable:
+            continue
+        _check_state_file(path)
+
+
 def main(argv):
     args = build_parser().parse_args(argv)
     try:
-        recover_interrupted_transition()
+        _preflight_state_files(queue_only=args.handler is cmd_set_aside_queue)
+        if args.handler is not cmd_set_aside_queue:
+            # The decision on an earlier set-aside queue must stay possible even while a later
+            # interrupted change waits for it ("discard or restore them first").
+            recover_interrupted_transition()
         payload = args.handler(args)
     except ApiError as error:
         config = load_config()
@@ -6561,13 +6910,21 @@ def main(argv):
         payload["authSource"] = source
         fp = _credential_fingerprint(cred, source) if cred else ""
         cache = load_cache(auth_fingerprint=fp) if fp else {}
-        _attach_quota_and_pending(payload, config, cache.get("workspaceId") or config.get("workspaceId") or "", cache.get("userId") or "", fp)
+        try:
+            _attach_quota_and_pending(payload, config, cache.get("workspaceId") or config.get("workspaceId") or "", cache.get("userId") or "", fp)
+        except ApiError:
+            pass  # e.g. a refused lock or state file: the error above already names it
     except Exception as error:
         config = load_config()
         payload = base_payload()
         _apply_prefs_to_payload(payload, config)
         payload["ok"] = False
         payload["error"] = "Clockify helper failed: %s" % (error,)
+    if isinstance(payload, dict):
+        try:
+            _attach_set_aside(payload)
+        except Exception:
+            pass
     json.dump(payload, sys.stdout)
     sys.stdout.write("\n")
     return 0
