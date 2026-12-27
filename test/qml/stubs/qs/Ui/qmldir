@@ -1,3 +1,5 @@
 module qs.Ui
 PanelToolTip 1.0 PanelToolTip.qml
 BorderSurface 1.0 BorderSurface.qml
+PointerMoveGate 1.0 PointerMoveGate.qml
+WheelScroll 1.0 WheelScroll.qml

@@ -15,6 +15,8 @@ Item {
   property bool configured: false
   property bool desktopSessionExpired: false
   property string authSource: ""
+  // A Clockify Desktop session is only read from; every Clockify write needs an API key.
+  readonly property bool readOnly: authSource === "desktop-app"
   property string userId: ""
   property string userName: ""
   property string userEmail: ""
@@ -51,7 +53,9 @@ Item {
   property real dailyTargetHours: 8
   property real weeklyTargetHours: 40
 
-  property bool pomodoroEnabled: false
+  property bool pomodoroEnabled: true
+  // Covers every way it can turn off: the Settings checkbox, a payload, a restored preference.
+  onPomodoroEnabledChanged: if (!pomodoroEnabled) stopPomodoro()
   property bool pomodoroAutoTimer: true
   property int pomodoroWorkMin: 25
   property int pomodoroBreakMin: 5
@@ -69,7 +73,6 @@ Item {
   property int quotaResetSec: 0
   property bool quotaExhausted: false
   property int pendingCount: 0
-  property string pendingSummary: ""
   property string pendingConflict: ""
   // Entries that may be an unconfirmed create (shown with the conflict); the user decides.
   property var pendingCandidates: []
@@ -113,6 +116,9 @@ Item {
   property bool pomodoroRunning: false
   property string pomodoroPhase: "work" // "work" | "break"
   property int pomodoroSecondsLeft: 0
+  // Timer change the current phase still has to make: { phase, stopId, seq }, or null.
+  // See _applyPomodoroSync.
+  property var _pomodoroSync: null
 
   // Refresh & cache tracking
   property double lastFullRefreshMs: 0
@@ -131,6 +137,13 @@ Item {
 
   property string lastError: ""
   property string note: ""
+  // Preferences as last confirmed by the helper: what a failed set-config goes back to.
+  property var _savedPrefs: Model.configPrefs({
+    refreshRequestsPerHour: 10, refreshRequestsPerHourConfigured: false, hourlyRequestLimit: 30
+  })
+  property string _configError: ""
+  property int _configErrorSeq: 0 // _mutationSeq when _configError was shown
+  property bool _automated: false // the action being issued is not the user's
   property string fetchedAt: ""
   property string pendingExportOverwritePath: ""
   property var pendingExportRequest: null
@@ -173,7 +186,7 @@ Item {
   }
 
   function refresh(full, isAuto) {
-    if (!ready || statusProcess.running || actionProcess.running) return
+    if (!ready || statusProcess.running || _helperBusy()) return
     if (isAuto === true && isRateLimited()) return
     _nextIsCacheOnly = false
     var command = [helperPath, "status"]
@@ -181,15 +194,17 @@ Item {
     lastRefreshMs = Date.now()
     statusProcess.seqAtStart = root._mutationSeq
     statusProcess.accountSeqAtStart = root._accountSeq
+    statusProcess.byUser = isAuto !== true
     statusProcess.command = pythonCommand(command)
     statusProcess.running = true
   }
 
   function refreshFromCache() {
-    if (!ready || statusProcess.running || actionProcess.running) return
+    if (!ready || statusProcess.running || _helperBusy()) return
     _nextIsCacheOnly = true
     statusProcess.seqAtStart = root._mutationSeq
     statusProcess.accountSeqAtStart = root._accountSeq
+    statusProcess.byUser = false
     statusProcess.command = pythonCommand([helperPath, "status", "--from-cache"])
     statusProcess.running = true
   }
@@ -314,7 +329,16 @@ Item {
     )
   }
 
+  // First line of every function that writes to Clockify: true (and an error shown) in a read-only
+  // session, before any optimistic change. Automation checks readOnly itself and stays silent.
+  function _refuseReadOnly() {
+    if (!readOnly) return false
+    lastError = "Read-only Clockify Desktop session: add an API key in Settings to make changes"
+    return true
+  }
+
   function start(description, projectId, taskId, tagIds, billable) {
+    if (_refuseReadOnly()) return
     var expectedId = (running && running.id) ? String(running.id) : ""
     var cmd = [
       helperPath, "start",
@@ -339,13 +363,14 @@ Item {
     if (boundId === undefined || boundId === null || String(boundId) === "") return { ok: true, id: currentId }
     var wanted = String(boundId)
     if (wanted !== currentId) {
-      lastError = "Running timer changed since you confirmed — action cancelled, nothing was changed"
+      lastError = "The timer you acted on is no longer running — action cancelled, the running timer was not changed"
       return { ok: false, id: wanted }
     }
     return { ok: true, id: wanted }
   }
 
   function stopAt(minutesAgo, atTime, boundId) {
+    if (_refuseReadOnly()) return
     if (!ready || actionProcess.running) return
     var bound = _boundRunningId(boundId)
     if (!bound.ok) return
@@ -363,6 +388,7 @@ Item {
   }
 
   function discard(boundId) {
+    if (_refuseReadOnly()) return
     if (!ready || actionProcess.running) return
     var bound = _boundRunningId(boundId)
     if (!bound.ok) return
@@ -376,6 +402,7 @@ Item {
   }
 
   function splitRunning(minutesAgo, atTime) {
+    if (_refuseReadOnly()) return
     var expectedId = (running && running.id) ? String(running.id) : ""
     var cmd = [helperPath, "split-running"]
     if (minutesAgo && minutesAgo > 0) cmd.push("--minutes-ago", String(minutesAgo))
@@ -385,6 +412,7 @@ Item {
   }
 
   function updateRunning(description, projectId, taskId, tagIds, billable, adjustMinutes, startTime, boundId) {
+    if (_refuseReadOnly()) return
     var bound = _boundRunningId(boundId)
     if (!bound.ok) return
     var prev = running
@@ -427,6 +455,7 @@ Item {
   }
 
   function addManual(description, projectId, taskId, tagIds, billable, dateStr, startTime, endTime) {
+    if (_refuseReadOnly()) return
     var cmd = [
       helperPath, "add-manual",
       "--description", String(description || ""),
@@ -442,6 +471,7 @@ Item {
   }
 
   function continueEntry(entryId) {
+    if (_refuseReadOnly()) return
     if (!entryId) return
     var expectedRunningId = (running && running.id) ? String(running.id) : ""
     var cmd = [helperPath, "continue-entry", "--id", String(entryId)]
@@ -450,11 +480,13 @@ Item {
   }
 
   function duplicateEntry(entryId) {
+    if (_refuseReadOnly()) return
     if (!entryId) return
     runAction([helperPath, "duplicate-entry", "--id", String(entryId)], true)
   }
 
   function updateEntry(entryId, description, projectId, taskId, tagIds, billable, dateStr, startTime, endTime) {
+    if (_refuseReadOnly()) return
     if (!entryId) return
     var cmd = [
       helperPath, "update-entry",
@@ -478,11 +510,13 @@ Item {
   }
 
   function deleteEntry(entryId) {
+    if (_refuseReadOnly()) return
     if (!entryId) return
     runAction([helperPath, "delete-entry", "--id", String(entryId)], true)
   }
 
   function createProject(name, clientId, color, billable, isPublic) {
+    if (_refuseReadOnly()) return
     var cmd = [
       helperPath, "create-project",
       "--name", String(name || "").trim(),
@@ -495,6 +529,7 @@ Item {
   }
 
   function archiveProject(projectId, archived) {
+    if (_refuseReadOnly()) return
     if (!projectId) return
     runAction([
       helperPath, "archive-project",
@@ -504,11 +539,13 @@ Item {
   }
 
   function deleteProject(projectId) {
+    if (_refuseReadOnly()) return
     if (!projectId) return
     runAction([helperPath, "delete-project", "--id", String(projectId)], true)
   }
 
   function createTask(projectId, name) {
+    if (_refuseReadOnly()) return
     runAction([
       helperPath, "create-task",
       "--project", String(projectId || ""),
@@ -517,6 +554,7 @@ Item {
   }
 
   function updateTaskStatus(projectId, taskId, status) {
+    if (_refuseReadOnly()) return
     if (!projectId || !taskId) return
     runAction([
       helperPath, "update-task-status",
@@ -527,6 +565,7 @@ Item {
   }
 
   function deleteTask(projectId, taskId) {
+    if (_refuseReadOnly()) return
     if (!projectId || !taskId) return
     runAction([
       helperPath, "delete-task",
@@ -536,19 +575,23 @@ Item {
   }
 
   function createTag(name) {
+    if (_refuseReadOnly()) return
     runAction([helperPath, "create-tag", "--name", String(name || "").trim()], true)
   }
 
   function deleteTag(tagId) {
+    if (_refuseReadOnly()) return
     if (!tagId) return
     runAction([helperPath, "delete-tag", "--id", String(tagId)], true)
   }
 
   function createClient(name) {
+    if (_refuseReadOnly()) return
     runAction([helperPath, "create-client", "--name", String(name || "").trim()], true)
   }
 
   function deleteClient(clientId) {
+    if (_refuseReadOnly()) return
     if (!clientId) return
     runAction([helperPath, "delete-client", "--id", String(clientId)], true)
   }
@@ -600,7 +643,7 @@ Item {
     if (!ready || trimmed === "" || keyProcess.running) return
     _mutationSeq += 1
     _accountSeq += 1
-    _actionQueue = []
+    _dropQueuedActions()
     rateLimitedUntilMs = 0
     _rateLimitStrikes = 0
     if (statusProcess.running) statusProcess.running = false
@@ -608,13 +651,14 @@ Item {
     keyProcess.accountSeqAtStart = root._accountSeq
     keyProcess.secret = trimmed
     keyProcess.command = pythonCommand([helperPath, "set-key"])
+    keyProcess.stdinEnabled = true // closed after the previous key was written
     keyProcess.running = true
   }
 
   function connectDesktop() {
     if (!ready) return
     _accountSeq += 1
-    _actionQueue = []
+    _dropQueuedActions()
     rateLimitedUntilMs = 0
     _rateLimitStrikes = 0
     runAction([helperPath, "connect-desktop"], true, false, false, root._accountSeq)
@@ -623,7 +667,7 @@ Item {
   function clearKey() {
     if (!ready) return
     _accountSeq += 1
-    _actionQueue = []
+    _dropQueuedActions()
     rateLimitedUntilMs = 0
     _rateLimitStrikes = 0
     note = "Disconnecting…"
@@ -647,39 +691,98 @@ Item {
   }
 
   function startPomodoro() {
-    pomodoroPhase = "work"
-    pomodoroSecondsLeft = Math.max(60, pomodoroWorkMin * 60)
+    if (!pomodoroEnabled) return
     pomodoroRunning = true
-    notify("Pomodoro started", "Focus session: " + pomodoroWorkMin + " min")
-    if (pomodoroAutoTimer && configured && !timing && !actionBusy) {
-      start("", defaultProjectId, defaultTaskId, defaultTagIds, defaultBillable)
-    }
+    _beginPomodoroWork("Pomodoro started", "Focus session: " + pomodoroWorkMin + " min")
   }
 
   function stopPomodoro() {
     pomodoroRunning = false
     pomodoroPhase = "work"
     pomodoroSecondsLeft = 0
+    _pomodoroSync = null
   }
 
-  function skipPomodoroPhase() {
+  function _beginPomodoroWork(title, body) {
+    pomodoroPhase = "work"
+    pomodoroSecondsLeft = Math.max(60, pomodoroWorkMin * 60)
+    notify(title, body)
+    _pomodoroSync = { phase: "work", stopId: "", seq: _mutationSeq }
+    _applyPomodoroSync()
+  }
+
+  // The one way from a phase to the next: the countdown reaching zero and Skip both use it.
+  function _advancePomodoroPhase() {
     if (!pomodoroRunning) return
     if (pomodoroPhase === "work") {
       pomodoroPhase = "break"
       pomodoroSecondsLeft = Math.max(60, pomodoroBreakMin * 60)
       notify("Pomodoro: Break time", "Take a " + pomodoroBreakMin + " minute break!")
-      if (pomodoroAutoTimer && timing) stop()
+      _pomodoroSync = { phase: "break", stopId: timing ? String(running.id || "") : "", seq: _mutationSeq }
+      _applyPomodoroSync()
     } else {
-      pomodoroPhase = "work"
-      pomodoroSecondsLeft = Math.max(60, pomodoroWorkMin * 60)
-      notify("Pomodoro: Focus session", "Starting " + pomodoroWorkMin + " min focus.")
-      if (pomodoroAutoTimer && configured && !timing && !actionBusy) {
-        start("", defaultProjectId, defaultTaskId, defaultTagIds, defaultBillable)
-      }
+      _beginPomodoroWork("Pomodoro: Focus session", "Starting " + pomodoroWorkMin + " min focus.")
     }
   }
 
+  // Focus starts the timer, a break stops the entry that was running when focus ended. While the
+  // helper is busy the wish waits; _startNextAction calls this again once the queue is empty. It is
+  // tried once, whatever the outcome, and dropped if it no longer applies.
+  function _applyPomodoroSync() {
+    var sync = _pomodoroSync
+    if (!sync || _helperBusy() || _actionQueue.length > 0) return
+    _pomodoroSync = null
+    if (!pomodoroRunning || pomodoroPhase !== sync.phase || !pomodoroAutoTimer || readOnly || !configured) return
+    _automated = true
+    if (sync.phase === "work") {
+      if (running === null) start("", defaultProjectId, defaultTaskId, defaultTagIds, defaultBillable)
+    } else if (sync.stopId !== "" && running !== null && String(running.id || "") === sync.stopId) {
+      stopAt(0, "", sync.stopId)
+    }
+    _automated = false
+  }
+
+  // Focus ended while an earlier start/continue/split was still on its way: the entry it made is
+  // the one that was running then.
+  function _bindPomodoroStop(action, issuedSeq) {
+    var sync = _pomodoroSync
+    if (!sync || sync.phase !== "break" || issuedSeq > sync.seq) return
+    if (action !== "start" && action !== "continue-entry" && action !== "split-running") return
+    _pomodoroSync = { phase: "break", stopId: running !== null ? String(running.id || "") : "", seq: sync.seq }
+  }
+
+  function _pomodoroTick() {
+    if (pomodoroSecondsLeft > 1) pomodoroSecondsLeft -= 1
+    else _advancePomodoroPhase()
+  }
+
+  function skipPomodoroPhase() {
+    _advancePomodoroPhase()
+  }
+
+  // Live process state (the actionBusy binding may lag inside an exit handler). The key check and
+  // the action queue take turns, so results arrive in the order the changes were made.
+  function _helperBusy() {
+    return actionProcess.running || keyProcess.running
+  }
+
+  // A preference save that is queued or running: the values on screen are newer than any payload.
+  function _configSavePending() {
+    return (actionProcess.running && actionProcess.isConfigOnly)
+      || _actionQueue.some(function(item) { return item.isConfigOnly })
+  }
+
+  // An account change drops what was queued; preferences that will now not be saved go back. With a
+  // save still running, its exit does that.
+  function _dropQueuedActions() {
+    var hadConfig = _configSavePending()
+    _actionQueue = []
+    if (hadConfig && !_configSavePending()) _showSavedPrefs()
+  }
+
   function _startActionItem(item) {
+    actionProcess.issuedSeq = item.seq
+    actionProcess.automated = item.automated
     actionProcess.expectsSnapshot = item.expectsSnapshot
     actionProcess.isConfigOnly = item.isConfigOnly
     actionProcess.preOptimisticRunning = item.rollbackRunning
@@ -689,7 +792,11 @@ Item {
   }
 
   function _startNextAction() {
-    if (actionProcess.running || _actionQueue.length === 0) return
+    if (_helperBusy()) return
+    if (_actionQueue.length === 0) {
+      _applyPomodoroSync()
+      return
+    }
     var q = _actionQueue.slice()
     var nextItem = q.shift()
     _actionQueue = q
@@ -711,9 +818,11 @@ Item {
       expectsSnapshot: expectSnap,
       isConfigOnly: cfgOnly,
       rollbackRunning: rollback,
-      accountSeq: acctSeq
+      accountSeq: acctSeq,
+      seq: _mutationSeq,
+      automated: _automated
     }
-    if (actionProcess.running) {
+    if (_helperBusy()) {
       var q = _actionQueue.slice()
       q.push(item)
       _actionQueue = q
@@ -728,8 +837,21 @@ Item {
 
   // -------------------------------------------------------------- payloads
 
+  // Records the confirmed preferences. They are shown only when no newer save is on its way; the
+  // last save's result shows them otherwise.
   function applyConfigPayload(payload) {
     if (!payload || payload.ok === false) return
+    _savedPrefs = Model.configPrefs(payload)
+    if (!_configSavePending()) _showSavedPrefs()
+    _applyQuotaAndPending(payload)
+    if (payload.note) {
+      note = String(payload.note)
+      noteTimer.restart()
+    }
+  }
+
+  function _showSavedPrefs() {
+    var payload = _savedPrefs
     defaultProjectId = String(payload.defaultProjectId || "")
     defaultTaskId = String(payload.defaultTaskId || "")
     defaultTagIds = Model.toArray(payload.defaultTagIds)
@@ -743,7 +865,7 @@ Item {
     quickStepMinutes = Number(payload.quickStepMinutes || fallbackQuick)
     durationFormat = String(payload.durationFormat || "compact")
     groupSimilarEntries = payload.groupSimilarEntries !== false
-    pomodoroEnabled = payload.pomodoroEnabled === true
+    pomodoroEnabled = payload.pomodoroEnabled !== false
     pomodoroAutoTimer = payload.pomodoroAutoTimer !== false
     pomodoroWorkMin = Number(payload.pomodoroWorkMin || 25)
     pomodoroBreakMin = Number(payload.pomodoroBreakMin || 5)
@@ -757,11 +879,45 @@ Item {
     if (payload.refreshRequestsPerHourConfigured !== undefined) refreshRequestsPerHourConfigured = payload.refreshRequestsPerHourConfigured === true
     if (payload.hourlyRequestLimit !== undefined) hourlyRequestLimit = Number(payload.hourlyRequestLimit)
     showQuotaInFooter = payload.showQuotaInFooter !== false
-    _applyQuotaAndPending(payload)
-    if (payload.note) {
-      note = String(payload.note)
-      noteTimer.restart()
+  }
+
+  // Result of a set-config. On failure the unsaved value the panel already shows goes back to the
+  // last confirmed preferences (once no newer save is queued); only preferences and the error
+  // change (the failure payload's account, quota and pending fields may be placeholders). The error
+  // stays until a save issued after it was shown succeeds.
+  function _finishConfigSave(exitCode, stdoutText, stderrText, issuedSeq) {
+    var payload = exitCode === 0
+      ? Model.parsePayload(stdoutText)
+      : { ok: false, error: helperFailure(stderrText, exitCode) }
+    if (payload.ok !== true) {
+      if (!_configSavePending()) _showSavedPrefs()
+      _configErrorSeq = _mutationSeq
+      _configError = "Settings not saved: " + String(payload.error || "the Clockify helper gave no reason")
+      lastError = _configError
+      return
     }
+    if (issuedSeq > _configErrorSeq) {
+      if (_configError !== "" && lastError === _configError) lastError = ""
+      _configError = ""
+    }
+    applyConfigPayload(payload)
+  }
+
+  // A set-config overtaken by an account change: its own error is no longer interesting, but what
+  // it saved is (_configSavePending kept the unsaved values on screen until now).
+  function _finishOvertakenConfigSave(exitCode, stdoutText) {
+    var payload = exitCode === 0 ? Model.parsePayload(stdoutText) : null
+    if (payload && payload.ok === true) _savedPrefs = Model.configPrefs(payload)
+    if (!_configSavePending()) _showSavedPrefs()
+  }
+
+  // applyPayload, except that a result the user did not ask for after a "Settings not saved" error
+  // (a background refresh, an action issued before it) does not wipe that error.
+  function _applyResult(raw, supersedesConfigError) {
+    var kept = (!supersedesConfigError && _configError !== "" && lastError === _configError) ? _configError : ""
+    var payload = applyPayload(raw)
+    if (kept !== "" && lastError === "") lastError = kept
+    return payload
   }
 
   function _applyQuotaAndPending(payload) {
@@ -772,7 +928,6 @@ Item {
     if (payload.quotaResetSec !== undefined) quotaResetSec = Number(payload.quotaResetSec)
     if (payload.quotaExhausted !== undefined) quotaExhausted = payload.quotaExhausted === true
     if (payload.pendingCount !== undefined) pendingCount = Number(payload.pendingCount)
-    if (payload.pendingSummary !== undefined) pendingSummary = String(payload.pendingSummary || "")
     if (payload.pendingConflict !== undefined) pendingConflict = String(payload.pendingConflict || "")
     if (payload.pendingCandidates !== undefined) pendingCandidates = Array.isArray(payload.pendingCandidates) ? payload.pendingCandidates : []
     if (payload.pendingCandidatesMore !== undefined) pendingCandidatesMore = Number(payload.pendingCandidatesMore || 0)
@@ -826,7 +981,6 @@ Item {
     rateLimitedUntilMs = 0
     _rateLimitStrikes = 0
     pendingCount = 0
-    pendingSummary = ""
     pendingConflict = ""
     pendingCandidates = []
     pendingCandidatesMore = 0
@@ -1055,7 +1209,9 @@ Item {
     running: root.ready && root.isPrimaryMonitor && root.configured && root.pendingCount > 0 && root.pendingConflict === "" && !root.pendingClearBlocked
     onTriggered: {
       if (!root.isRateLimited() && !root.refreshing && !root.actionBusy) {
+        root._automated = true
         root.syncPending()
+        root._automated = false
       }
     }
   }
@@ -1119,22 +1275,7 @@ Item {
     interval: 1000
     repeat: true
     running: root.pomodoroRunning
-    onTriggered: {
-      if (root.pomodoroSecondsLeft > 1) {
-        root.pomodoroSecondsLeft -= 1
-        return
-      }
-      if (root.pomodoroPhase === "work") {
-        root.pomodoroPhase = "break"
-        root.pomodoroSecondsLeft = Math.max(60, root.pomodoroBreakMin * 60)
-        root.notify("Pomodoro: Break time", "Take a " + root.pomodoroBreakMin + " minute break!")
-        if (root.pomodoroAutoTimer && root.timing) root.stop()
-      } else {
-        root.pomodoroPhase = "work"
-        root.pomodoroSecondsLeft = Math.max(60, root.pomodoroWorkMin * 60)
-        root.notify("Pomodoro: Back to focus", "Break ended — ready for " + root.pomodoroWorkMin + " min focus.")
-      }
-    }
+    onTriggered: root._pomodoroTick()
   }
 
   Timer {
@@ -1155,12 +1296,14 @@ Item {
         root.lastIdleNoticeMs = nowMs
       }
 
-      if (root.timing && root.stopOnIdle && root.running && root.running.start) {
+      if (!root.readOnly && root.timing && root.stopOnIdle && root.running && root.running.start) {
         var elapsed = Model.elapsedSeconds(root.running.start, new Date(nowMs))
         if (elapsed >= root.idleStopMin * 60 && root.lastAutoStoppedId !== String(root.running.id || "")) {
           root.lastAutoStoppedId = String(root.running.id || "")
           root.notify("Clockify Auto-Stop", "Stopped running timer after " + root.idleStopMin + " minutes.")
+          root._automated = true
           root.stop()
+          root._automated = false
         }
       }
     }
@@ -1170,6 +1313,7 @@ Item {
     id: statusProcess
     property int seqAtStart: 0
     property int accountSeqAtStart: 0
+    property bool byUser: false
     running: false
     command: []
     stdout: StdioCollector { id: statusOut; waitForEnd: true }
@@ -1180,7 +1324,7 @@ Item {
       var stale = (seqAtStart !== root._mutationSeq) || (accountSeqAtStart !== root._accountSeq) || actionProcess.running
       if (!stale) {
         if (exitCode === 0) {
-          root.applyPayload(statusOut.text)
+          root._applyResult(statusOut.text, byUser)
         } else if (!wasCacheBoot) {
           root.lastError = root.helperFailure(statusErr.text, exitCode)
         }
@@ -1197,6 +1341,8 @@ Item {
     property bool expectsSnapshot: true
     property bool isConfigOnly: false
     property var preOptimisticRunning: null
+    property int issuedSeq: 0
+    property bool automated: false
     property int accountSeqAtStart: 0
     running: false
     command: []
@@ -1206,6 +1352,12 @@ Item {
       var rollback = preOptimisticRunning
       preOptimisticRunning = null
       if (accountSeqAtStart !== root._accountSeq) {
+        if (isConfigOnly) root._finishOvertakenConfigSave(exitCode, actionOut.text)
+        root._startNextAction()
+        return
+      }
+      if (isConfigOnly) {
+        root._finishConfigSave(exitCode, actionOut.text, actionErr.text, issuedSeq)
         root._startNextAction()
         return
       }
@@ -1215,19 +1367,15 @@ Item {
         root._startNextAction()
         return
       }
-      if (isConfigOnly) {
-        root.applyConfigPayload(Model.parsePayload(actionOut.text))
-        root._startNextAction()
-        return
-      }
       if (!expectsSnapshot) {
         root._startNextAction()
         return
       }
-      var parsed = root.applyPayload(actionOut.text)
+      var parsed = root._applyResult(actionOut.text, !automated && issuedSeq > root._configErrorSeq)
       if (parsed && parsed.ok === false && rollback !== null && root.configured) {
         root.running = rollback
       }
+      if (parsed && parsed.ok !== false) root._bindPomodoroStop(String(command[2] || ""), issuedSeq)
       root._startNextAction()
     }
   }
@@ -1247,16 +1395,21 @@ Item {
       stdinEnabled = false
     }
     onExited: function(exitCode) {
-      if (accountSeqAtStart !== root._accountSeq) return
+      if (accountSeqAtStart !== root._accountSeq) {
+        root._startNextAction()
+        return
+      }
       if (exitCode !== 0) {
         root.lastError = root.helperFailure(keyErr.text, exitCode)
         root.keyRejected(root.lastError)
+        root._startNextAction()
         return
       }
       var payload = root.applyPayload(keyOut.text)
       if (payload.ok === false || payload.configured !== true) {
         root.keyRejected(String(payload.error || "Clockify rejected the API key"))
       }
+      root._startNextAction()
     }
   }
 

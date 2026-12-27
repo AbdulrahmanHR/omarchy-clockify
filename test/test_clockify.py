@@ -769,7 +769,7 @@ class AuthIsolationTests(unittest.TestCase):
           rateLimitedUntilMs: 0, _rateLimitStrikes: 0, _nextIsCacheOnly: false,
           refreshRequestsPerHour: 10, refreshRequestsPerHourConfigured: false, hourlyRequestLimit: 30, showQuotaInFooter: true,
           quotaLimit: 30, quotaUsed: 0, quotaRemaining: 30, quotaResetSec: 0, quotaExhausted: false,
-          pendingCount: 0, pendingSummary: '',
+          pendingCount: 0,
           lastError: '', note: '', lastAutoStoppedId: '', pendingExportOverwritePath: '',
           pendingExportRequest: null,
           defaultProjectId: '', defaultTaskId: '', defaultTagIds: [], defaultBillable: false,
@@ -780,12 +780,15 @@ class AuthIsolationTests(unittest.TestCase):
           stopOnIdle: false, idleStopMin: 240, remindWhenIdle: false, idleRemindMin: 30,
           refresh(full) {{ refreshCalls.push(Boolean(full)); }},
           runAction(cmd) {{ actionCalls.push(cmd); }},
+          actionProcess: {{ running: false }}, _actionQueue: [],
         }};
         ctx.root = ctx;
         vm.createContext(ctx);
         vm.runInContext(
           [
             extractFn('applyConfigPayload'),
+            extractFn('_showSavedPrefs'),
+            extractFn('_configSavePending'),
             extractFn('_applyQuotaAndPending'),
             extractFn('_engageRateLimitBackoff'),
             extractFn('clearAccountData'),
@@ -1092,7 +1095,7 @@ class AuthIsolationTests(unittest.TestCase):
           rateLimitedUntilMs: 0, _rateLimitStrikes: 0, _nextIsCacheOnly: false,
           refreshRequestsPerHour: 10, refreshRequestsPerHourConfigured: false, hourlyRequestLimit: 30, showQuotaInFooter: true,
           quotaLimit: 30, quotaUsed: 0, quotaRemaining: 30, quotaResetSec: 0, quotaExhausted: false,
-          pendingCount: 0, pendingSummary: '',
+          pendingCount: 0,
           _mutationSeq: 0, _accountSeq: 0, refreshIntervalSec: 360,
           lastError: '', note: '', lastAutoStoppedId: '', pendingExportOverwritePath: '',
           pendingExportRequest: null,
@@ -1103,7 +1106,7 @@ class AuthIsolationTests(unittest.TestCase):
           pomodoroWorkMin: 25, pomodoroBreakMin: 5, dailyTargetHours: 8, weeklyTargetHours: 40,
           stopOnIdle: false, idleStopMin: 240, remindWhenIdle: false, idleRemindMin: 30,
           statusProcess: {{ running: false, seqAtStart: 0, accountSeqAtStart: 0, command: [] }},
-          actionProcess: {{ running: false }},
+          actionProcess: {{ running: false }}, keyProcess: {{ running: false }}, _actionQueue: [],
           pythonCommand(parts) {{ return ['python3'].concat(parts); }},
         }};
         ctx.root = ctx;
@@ -1111,12 +1114,15 @@ class AuthIsolationTests(unittest.TestCase):
         vm.runInContext(
           [
             extractFn('applyConfigPayload'),
+            extractFn('_showSavedPrefs'),
+            extractFn('_configSavePending'),
             extractFn('_applyQuotaAndPending'),
             extractFn('_engageRateLimitBackoff'),
             extractFn('clearAccountData'),
             extractFn('_identityChanged'),
             extractFn('applyPayload'),
             extractFn('isRateLimited'),
+            extractFn('_helperBusy'),
             extractFn('refresh'),
             extractFn('refreshIfStale'),
           ].join('\\n'),
@@ -1178,7 +1184,7 @@ class AuthIsolationTests(unittest.TestCase):
           userId: 'u1', userName: 'Tester', workspaceId: 'w1',
           fullLoaded: false, recentEntries: [],
           quotaLimit: 30, quotaUsed: 5, quotaRemaining: 25, quotaResetSec: 1200, quotaExhausted: false,
-          pendingCount: 0, pendingSummary: '',
+          pendingCount: 0,
         }}));
         if (ctx.isRateLimited() || ctx._rateLimitStrikes !== 0 || ctx.lastError !== '') {{
           throw new Error('Live success did not clear rate limit state');
@@ -1194,7 +1200,7 @@ class AuthIsolationTests(unittest.TestCase):
           userId: 'u1', userName: 'Tester', workspaceId: 'w1',
           note: 'Timer started locally (Clockify quota reached) — will sync automatically',
           quotaLimit: 30, quotaUsed: 30, quotaRemaining: 0, quotaResetSec: 1800, quotaExhausted: true,
-          pendingCount: 1, pendingSummary: '1 change saved locally',
+          pendingCount: 1,
           fullLoaded: false, recentEntries: [],
         }}));
         if (!ctx.isRateLimited() || ctx.lastError !== '' || ctx.pendingCount !== 1 || ctx.quotaRemaining !== 0) {{
@@ -1995,7 +2001,6 @@ class AuthIsolationTests(unittest.TestCase):
                         entry=running_plain,
                         require_running=True,
                         clamp_end=True,
-                        verified=True,
                     )
 
                 # main() surfaces 409 + pendingConflict in JSON when _flush_before_mutation hits conflict
@@ -2055,11 +2060,11 @@ class AuthIsolationTests(unittest.TestCase):
               Model,
               helperPath: '/tmp/clockify.py',
               ready: true,
-              configured: true, authSource: 'api-key',
+              configured: true, authSource: 'api-key', readOnly: false,
               running: {{ id: 'srv-run-1', description: 'Work' }},
               tags: [], defaultTagIds: [],
               actionProcess: {{ running: false }},
-              pendingCount: 0, pendingSummary: '', pendingConflict: '',
+              pendingCount: 0, pendingConflict: '',
               workspaces: [], projects: [], clients: [], recentEntries: [],
               todaySeconds: 0, weekSeconds: 0, monthSeconds: 0,
               todayBillableSeconds: 0, weekBillableSeconds: 0, monthBillableSeconds: 0,
@@ -2075,6 +2080,7 @@ class AuthIsolationTests(unittest.TestCase):
             vm.createContext(ctx);
             vm.runInContext([
               extractFn('_boundRunningId'),
+              extractFn('_refuseReadOnly'),
               extractFn('start'),
               extractFn('stopAt'),
               extractFn('discard'),
@@ -2109,7 +2115,7 @@ class AuthIsolationTests(unittest.TestCase):
             ctx.updateRunning('T3', '', '', [], false, 0, '', 'srv-run-1');
             if (calls.length !== 0) throw new Error('Bound action ran against replaced timer: ' + JSON.stringify(calls));
             if (!ctx.running || ctx.running.id !== 'srv-run-2' || ctx.running.description !== 'Replacement') throw new Error('Optimistic state touched on refusal');
-            if (ctx.lastError.indexOf('Running timer changed') === -1) throw new Error('Refusal not surfaced');
+            if (ctx.lastError.indexOf('the running timer was not changed') === -1) throw new Error('Refusal not surfaced');
             ctx.discard('srv-run-2');
             if (calls.length !== 1 || calls[0][calls[0].indexOf('--expected-id') + 1] !== 'srv-run-2') throw new Error('Bound discard did not send armed ID: ' + JSON.stringify(calls));
             ctx._applyQuotaAndPending({{ pendingCount: 1, pendingConflict: 'Conflict details' }});
@@ -2140,7 +2146,7 @@ class AuthIsolationTests(unittest.TestCase):
         # 1. GET the same entry immediately before, then one PUT addressed to that ID only.
         api = mock.MagicMock()
         api.call.side_effect = [dict(orig_entry), dict(stopped)]
-        res = clockify.stop_running(ident, api, end_dt=end_dt, entry={"id": "srv-run-1"}, verified=True)
+        res = clockify.stop_running(ident, api, end_dt=end_dt, entry={"id": "srv-run-1"})
         self.assertEqual(res["id"], "srv-run-1")
         self.assertEqual(
             api.call.call_args_list,
@@ -5069,7 +5075,8 @@ class V1313TransitionTests(unittest.TestCase):
     def test_replay_captured_before_a_completed_transition_sends_nothing(self):
         self._seed_cache()
         stale_config = clockify.load_config()  # captured by a replay process before it took the lock
-        self._switch("w1")  # same workspace re-selected: new generation, old queue dropped
+        self._switch("w2")
+        self._switch("w1")  # back in the same workspace: new generation, old queue dropped
         self._enqueue({"opId": "A", "kind": "add-manual", "localId": "local:A", "queuedAt": "2026-12-04T09:20:00Z",
                        "body": {"start": "2026-12-04T10:00:00Z", "end": "2026-12-04T10:30:00Z", "description": "A"}})
         api = FakeClockify()
@@ -5940,7 +5947,7 @@ class V1315DurabilityTests(unittest.TestCase):
                    "timeInterval": {"start": "2026-12-04T11:00:00Z", "end": None}}
         api = FakeClockify([running])
         orig, api.call = self._junk_after_commit(api)
-        res = clockify.stop_running(self.ident, api, entry=dict(running), verified=True)
+        res = clockify.stop_running(self.ident, api, entry=dict(running))
         self.assertEqual(res["id"], "r1")
         self.assertTrue(res["timeInterval"]["end"])
         self.assertEqual(len(api.writes("PUT")), 1)

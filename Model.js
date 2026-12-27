@@ -4,6 +4,9 @@
 var MONTHS_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 var MONTHS_FULL = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
 var DAYS_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+// History caps, as in clockify.py (MAX_ENTRY_DAYS, MAX_RECENT_ENTRIES).
+var HISTORY_MAX_DAYS = 365
+var HISTORY_MAX_ENTRIES = 500
 var FALLBACK_COLORS = ["#039BE5", "#009688", "#4CAF50", "#FF9800", "#E91E63", "#9C27B0", "#673AB7", "#607D8B"]
 
 function neutralizeMarkup(value) {
@@ -33,6 +36,24 @@ function parsePayload(raw) {
   } catch (e) {
     return { ok: false, error: "Could not read the Clockify helper output" }
   }
+}
+
+// The preference fields of a helper payload, as Service.applyConfigPayload reads them.
+var CONFIG_PREF_KEYS = [
+  "defaultProjectId", "defaultTaskId", "defaultTagIds", "defaultBillable", "weekStart", "panelWidth", "panelHeight",
+  "wrapText", "timeStepMinutes", "quickStepMinutes", "durationFormat", "groupSimilarEntries", "pomodoroEnabled",
+  "pomodoroAutoTimer", "pomodoroWorkMin", "pomodoroBreakMin", "dailyTargetHours", "weeklyTargetHours", "stopOnIdle",
+  "idleStopMin", "remindWhenIdle", "idleRemindMin", "refreshRequestsPerHour", "refreshRequestsPerHourConfigured",
+  "hourlyRequestLimit", "showQuotaInFooter"
+]
+
+function configPrefs(payload) {
+  var prefs = {}
+  for (var i = 0; i < CONFIG_PREF_KEYS.length; i++) {
+    var key = CONFIG_PREF_KEYS[i]
+    if (payload && payload[key] !== undefined) prefs[key] = payload[key]
+  }
+  return prefs
 }
 
 function pad2(value) {
@@ -311,26 +332,6 @@ function workspaceOptions(workspaces) {
   return options
 }
 
-function filterEntries(entries, query) {
-  var list = Array.isArray(entries) ? entries : []
-  var q = String(query || "").trim().toLowerCase()
-  if (q === "") return list
-  var out = []
-  for (var i = 0; i < list.length; i++) {
-    var e = list[i] || {}
-    var hay = [
-      e.description || "",
-      e.projectName || "",
-      e.clientName || "",
-      e.taskName || "",
-      Array.isArray(e.tagNames) ? e.tagNames.join(" ") : "",
-      e.dateLabel || ""
-    ].join(" ").toLowerCase()
-    if (hay.indexOf(q) !== -1) out.push(e)
-  }
-  return out
-}
-
 function statusLine(error, note, configured) {
   if (String(error || "") !== "") return String(error)
   if (String(note || "") !== "") return String(note)
@@ -461,7 +462,9 @@ function computePeriodBounds(periodMode, offset, weekStart, customFrom, customTo
     endIso: "",
     todayIso: todayIso,
     title: "All Loaded History",
-    subtitle: "Past 365 days"
+    subtitle: "Up to " + HISTORY_MAX_DAYS + " days or " + HISTORY_MAX_ENTRIES + " entries",
+    maxDays: HISTORY_MAX_DAYS,
+    maxEntries: HISTORY_MAX_ENTRIES
   }
 }
 

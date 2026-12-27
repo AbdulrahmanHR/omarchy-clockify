@@ -2,10 +2,12 @@
 """Clockify Control backend bridge for the io.github.abdulrahmanhr.clockify Omarchy plugin.
 
 Every subcommand prints exactly one JSON object on stdout and exits 0 so the
-QML layer has a single structured shape to parse. Credentials are never passed
-via argv; they are read from ~/.config/omarchy/clockify.json (mode 0600),
-$CLOCKIFY_API_KEY, stdin (for set-key), or read-only from Clockify Desktop's
-active access session only after explicit user opt-in via connect-desktop.
+QML layer has a single structured shape to parse; only a command line that
+cannot be parsed exits 2, with the usual usage message on stderr as well.
+Credentials are never passed via argv; they are read from
+~/.config/omarchy/clockify.json (mode 0600), $CLOCKIFY_API_KEY, stdin (for
+set-key), or read-only from Clockify Desktop's active access session only after
+explicit user opt-in via connect-desktop.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ import glob
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import socket
@@ -38,7 +41,7 @@ from time import monotonic
 
 HOST = "api.clockify.me"
 API_PATH = "/api/v1"
-USER_AGENT = "omarchy-clockify/1.0"
+USER_AGENT_PRODUCT = "omarchy-clockify"
 TIMEOUT = 6
 DEADLINE = 26
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -76,6 +79,14 @@ class ApiError(Exception):
         self.code = code
         self.retry_after = int(retry_after or 0)
         self.ambiguous = bool(ambiguous)
+
+
+class UsageError(ApiError):
+    """The command line could not be parsed (unknown option, bad number, value not allowed)."""
+
+    def __init__(self, message, exit_status=2):
+        super().__init__(message)
+        self.exit_status = exit_status
 
 
 class PendingStoreError(ApiError):
@@ -243,6 +254,68 @@ def _check_state_file(path):
         os.close(fd)
 
 
+MANIFEST_READ_CAP = 64 * 1024
+_VERSION_RE = re.compile(r"[0-9]{1,6}(?:\.[0-9]{1,6}){1,3}(?:-[0-9A-Za-z][0-9A-Za-z.]{0,30})?")
+
+
+@functools.lru_cache(maxsize=None)
+def user_agent():
+    """The User-Agent header: omarchy-clockify/<version>. The version is read once, on the first
+    request, from manifest.json beside this file (resolved, as it can be linked as clockify-ctl);
+    without a readable manifest and a plain version string only the product name is sent."""
+    try:
+        raw = _read_state_bytes(Path(__file__).resolve().parent / "manifest.json", MANIFEST_READ_CAP)
+        version = json.loads((raw or b"").decode("utf-8")).get("version")
+        if isinstance(version, str) and _VERSION_RE.fullmatch(version):
+            return "%s/%s" % (USER_AGENT_PRODUCT, version)
+    except (ApiError, OSError, ValueError, AttributeError, RecursionError):
+        pass
+    return USER_AGENT_PRODUCT
+
+
+USER_DIRS_READ_CAP = 64 * 1024
+_USER_DIRS_DOWNLOAD_RE = re.compile(r'[ \t]*XDG_DOWNLOAD_DIR[ \t]*=[ \t]*"((?:[^"\\]|\\.)*)"(?:[ \t]+#.*|[ \t]*)')
+
+
+def _user_dirs_download():
+    """XDG_DOWNLOAD_DIR from user-dirs.dirs, or None. The file is read as data, never evaluated: only
+    "$HOME", "$HOME/..." or an absolute path counts, with backslash escapes as xdg-user-dirs writes
+    them; anything else (relative, another expansion, control characters) is ignored. As in
+    xdg-user-dirs, the last valid line wins."""
+    try:
+        path = os.path.realpath(_xdg_omarchy_dir().parent / "user-dirs.dirs")  # may be a dotfiles link
+        text = (_read_state_bytes(path, USER_DIRS_READ_CAP) or b"").decode("utf-8")
+    except (ApiError, OSError, ValueError):
+        return None
+    found = None
+    for line in text.split("\n"):
+        match = _USER_DIRS_DOWNLOAD_RE.fullmatch(line.rstrip("\r"))
+        if not match:
+            continue
+        value, home = match.group(1), ""
+        if re.search(r"[\x00-\x1f\x7f]", value):
+            continue
+        if value == "$HOME" or value.startswith("$HOME/"):
+            value, home = value[len("$HOME"):], str(Path.home())
+        elif not value.startswith("/"):
+            continue
+        if re.search(r"[$`]", re.sub(r"\\.", "", value)):
+            continue  # an unescaped expansion
+        found = Path(home + "/" + re.sub(r"\\(.)", r"\1", value).lstrip("/"))
+    return found
+
+
+def default_download_dir():
+    """Where an export without --output goes: $XDG_DOWNLOAD_DIR, else user-dirs.dirs, else
+    ~/Downloads. The home directory itself is how xdg-user-dirs marks a disabled folder."""
+    fallback = Path.home() / "Downloads"
+    env = os.environ.get("XDG_DOWNLOAD_DIR") or ""
+    chosen = Path(env) if os.path.isabs(env) else _user_dirs_download()
+    if chosen is None or os.path.normpath(chosen) == os.path.normpath(Path.home()):
+        return fallback
+    return chosen
+
+
 def _read_json_dict(path):
     """Lenient read for display data and hints: {} if missing, refused, unparseable or not an
     object. Decisions that may delete or overwrite data use the strict readers instead."""
@@ -319,6 +392,60 @@ def _write_private_json(path, data, indent=2, durable=False):
             _fsync_dir(path.parent)
         except OSError as error:
             raise WriteNotDurable(error.errno, "%s was replaced but not flushed to disk (%s)" % (path, error.strerror or error)) from error
+
+
+ORPHAN_TEMP_MAX_AGE_SEC = 3600
+_MKSTEMP_TAIL_RE = re.compile(r"[a-z0-9_]{8}\.tmp")
+
+
+def _private_json_paths():
+    """Every path _write_private_json is called with."""
+    return [config_path(), cache_path(), quota_path(), pending_path(), confirmed_ids_path(), transition_manifest_path(),
+            set_aside_manifest_path(), set_aside_op_path()] + list(clear_block_paths())
+
+
+def _orphan_temp_files():
+    """Temporary files a killed _write_private_json left behind: exactly "." + a state file's name +
+    "." + mkstemp's 8 characters + ".tmp" in that state file's own directory, a regular file (never a
+    link, one name only) owned by this user, last written over an hour ago."""
+    names = {}
+    for path in _private_json_paths():
+        names.setdefault(str(path.parent), []).append("." + path.name + ".")
+    cutoff = time.time() - ORPHAN_TEMP_MAX_AGE_SEC
+    found = []
+    for directory, prefixes in names.items():
+        try:
+            entries = os.listdir(directory)
+        except OSError:
+            continue
+        for entry in entries:
+            if not any(entry.startswith(p) and _MKSTEMP_TAIL_RE.fullmatch(entry[len(p):]) for p in prefixes):
+                continue
+            target = os.path.join(directory, entry)
+            try:
+                info = os.lstat(target)
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid() and info.st_mtime < cutoff:
+                found.append(target)
+    return found
+
+
+def sweep_orphan_temp_files():
+    """Best effort, never raises: delete temporary files left by a crash (they can hold the API key).
+    Without any this costs one directory listing per state directory and takes no lock; otherwise the
+    files are listed again under the state lock, so no config or queue write is in progress."""
+    try:
+        if not _orphan_temp_files():
+            return
+        with _state_lock():
+            for target in _orphan_temp_files():
+                try:
+                    os.unlink(target)
+                except OSError:
+                    pass
+    except Exception:
+        pass
 
 
 def load_config():
@@ -536,7 +663,7 @@ def _credential_fingerprint(cred, auth_source):
         material = ("desktop-app:user:%s" % uid) if uid else ("desktop-app:tok:%s" % raw)
     else:
         material = "%s:%s" % (source, raw)
-    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+    return hashlib.sha256(material.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def _active_auth_fingerprint(config=None):
@@ -632,6 +759,22 @@ def _workspace_id_from_path(path):
     return m.group(1) if m else ""
 
 
+def _is_epoch(value):
+    """A plausible Unix time from a state file (not a bool, NaN, infinity or an absurd number)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value < 1e11
+
+
+def _read_quota(ws_id, cutoff):
+    """(all workspaces, this workspace's request times after cutoff, exhausted-until time) from the
+    quota file. It only feeds a counter, so anything of a wrong type counts as absent."""
+    data = _read_json_dict(quota_path())
+    workspaces = data.get("workspaces") if isinstance(data.get("workspaces"), dict) else {}
+    entry = workspaces.get(ws_id) if isinstance(workspaces.get(ws_id), dict) else {}
+    stamps = entry.get("timestamps") if isinstance(entry.get("timestamps"), list) else []
+    until = entry.get("exhaustedUntil")
+    return workspaces, sorted(int(t) for t in stamps if _is_epoch(t) and t > cutoff), int(until) if _is_epoch(until) else 0
+
+
 def record_workspace_request(workspace_id, status_code, retry_after=0, now_ts=None):
     ws_id = str(workspace_id or "").strip()
     if not ws_id:
@@ -639,15 +782,7 @@ def record_workspace_request(workspace_id, status_code, retry_after=0, now_ts=No
     now = int(time.time() if now_ts is None else now_ts)
     cutoff = now - QUOTA_WINDOW_SEC
     with _state_lock():
-        data = _read_json_dict(quota_path())
-        workspaces = data.get("workspaces") if isinstance(data.get("workspaces"), dict) else {}
-        entry = workspaces.get(ws_id) if isinstance(workspaces.get(ws_id), dict) else {}
-        timestamps = [
-            int(t)
-            for t in (entry.get("timestamps") or [])
-            if isinstance(t, (int, float)) and t > cutoff
-        ]
-        exhausted_until = int(entry.get("exhaustedUntil") or 0)
+        workspaces, timestamps, exhausted_until = _read_quota(ws_id, cutoff)
         if int(status_code) == 429:
             wait_sec = max(60, int(retry_after or 300))
             exhausted_until = max(exhausted_until, now + wait_sec)
@@ -673,15 +808,7 @@ def quota_status(workspace_id, config, now_ts=None):
     timestamps = []
     exhausted_until = 0
     if ws_id:
-        data = _read_json_dict(quota_path())
-        workspaces = data.get("workspaces") if isinstance(data.get("workspaces"), dict) else {}
-        entry = workspaces.get(ws_id) if isinstance(workspaces.get(ws_id), dict) else {}
-        timestamps = sorted(
-            int(t)
-            for t in (entry.get("timestamps") or [])
-            if isinstance(t, (int, float)) and t > cutoff
-        )
-        exhausted_until = int(entry.get("exhaustedUntil") or 0)
+        _, timestamps, exhausted_until = _read_quota(ws_id, cutoff)
 
     used = len(timestamps)
     if limit <= 0:
@@ -816,30 +943,6 @@ def _scope_pending_data(data, workspace_id="", user_id="", auth_fingerprint=""):
     return list(ops) if isinstance(ops, list) else []
 
 
-def save_pending(ops, workspace_id, user_id, auth_fingerprint, expected_auth_sig=None):
-    ws_id = str(workspace_id or "").strip()
-    uid = str(user_id or "").strip()
-    fp = str(auth_fingerprint or "").strip()
-    if not ws_id or not uid or not fp:
-        return
-    with _state_lock():
-        latest_config = load_config()
-        if expected_auth_sig is not None and _auth_signature(latest_config) != expected_auth_sig:
-            return
-        prev_meta = _hold_meta(_load_pending_for_write(ws_id, uid, fp))
-        if not ops:
-            clear_pending()
-            return
-        safe_pending = {
-            "version": CACHE_VERSION,
-            "authFingerprint": fp,
-            "userId": uid,
-            "workspaceId": ws_id,
-            "ops": list(ops),
-        }
-        _write_pending_file(safe_pending, prev_meta)
-
-
 def _hold_meta(ops):
     """(opId, clearHeld flag) of each op, captured before a mutation (ops may be edited in place)."""
     return [(str(o.get("opId") or ""), bool(o.get("clearHeld"))) for o in (ops or []) if isinstance(o, dict)]
@@ -849,12 +952,12 @@ def held_op_ids(ops):
     """Queued ops held back by a failed Clear: those flagged clearHeld in pending.json (source of
     truth, carried through every rewrite) plus those listed in a marker copy (backup for when the
     flag could not be written because pending.json itself was unwritable)."""
-    marker = clear_block_op_ids()
+    marker, damaged = _clear_block()
     out = set()
     for op in ops or []:
         if isinstance(op, dict):
             oid = str(op.get("opId") or "")
-            if op.get("clearHeld") or (oid and oid in marker):
+            if damaged or op.get("clearHeld") or (oid and oid in marker):
                 out.add(oid)
     return out
 
@@ -864,10 +967,9 @@ def _carry_clear_hold(prev_meta, new_ops):
     with a new ID written while the queue holds any held op inherits it (folds of a stop/split into
     a queued start, coalescing, conversions, and new changes queued behind held ones). A pure
     removal (e.g. the user discarded that local timer) introduces nothing and inherits nothing."""
-    marker = clear_block_op_ids()
+    marker, damaged = _clear_block()
     prev_ids = {oid for oid, _ in prev_meta}
-    held_prev = {oid for oid, flag in prev_meta if flag or oid in marker}
-    new_ids = {str(o.get("opId") or "") for o in new_ops if isinstance(o, dict)}
+    held_prev = {oid for oid, flag in prev_meta if flag or damaged or oid in marker}
     # Any op that appears in a queue that is held (a fold/coalesce/conversion of a held op, or a new
     # change queued behind held ops) is held too: it is only sent after the user approves it.
     inherit = bool(held_prev)
@@ -1530,7 +1632,7 @@ def _finish_completed_records(migrate=True):
         except OSError:
             pass
     for path in clear_block_paths():
-        if os.path.lexists(path) and _read_json_dict(path).get("released"):
+        if os.path.lexists(path) and _read_json_dict(path).get("released") is True:
             _note_cleanup(_retire_record(path, _read_json_dict(path)))
 
 
@@ -1687,18 +1789,50 @@ def remove_clear_block():
     return "; ".join(failed)
 
 
-def clear_block_op_ids():
-    """opIds a failed Clear holds back: union over every valid copy (markers written for another
-    config dir are ignored)."""
-    blocked = set()
+def _clear_block():
+    """(op ids a failed Clear holds back, damaged): the union over every copy. A copy positively
+    written for another config dir or account generation, or marked released, holds nothing here. One
+    that exists but cannot be read as a marker is damaged: it may name any op, so it holds them all
+    until the user sends or clears the queue (both replace the marker)."""
+    blocked, damaged = set(), False
     epoch = str(load_config().get("authEpoch") or "")
     for path in clear_block_paths():
-        data = _read_json_dict(path)
-        if "authEpoch" in data and str(data.get("authEpoch") or "") != epoch:
+        try:
+            raw = _read_state_bytes(path)
+            data = json.loads(raw.decode("utf-8")) if raw is not None else None
+        except (StateFileError, ValueError, RecursionError):
+            damaged = True
+            continue
+        if raw is None:
+            continue
+        if not isinstance(data, dict) or data.get("version") != 2:
+            damaged = True
+            continue
+        if data.get("released") is True:
+            continue
+        target, stamp = data.get("pendingPath"), data.get("authEpoch", epoch)
+        if isinstance(target, str) and target and target != str(pending_path()):
+            continue
+        if isinstance(stamp, str) and stamp != epoch:
             continue  # written under another account generation: it never holds this one's queue
-        if data.get("version") == 2 and not data.get("released") and str(data.get("pendingPath") or "") == str(pending_path()):
-            blocked.update(str(x) for x in (data.get("opIds") or []) if x)
-    return blocked
+        ids = data.get("opIds")
+        if not target or not isinstance(target, str) or not isinstance(stamp, str) \
+                or not isinstance(ids, list) or not all(isinstance(x, str) for x in ids):
+            damaged = True
+            continue
+        blocked.update(x for x in ids if x)
+    return blocked, damaged
+
+
+def clear_block_op_ids():
+    """The op ids named by valid failed-Clear markers (see _clear_block for damaged ones)."""
+    return _clear_block()[0]
+
+
+def clear_block_active():
+    """True while a marker copy names an op or is damaged."""
+    blocked, damaged = _clear_block()
+    return bool(blocked) or damaged
 
 
 def hold_queue_after_failed_clear():
@@ -1738,7 +1872,7 @@ def clear_block_state(ops):
     Once none remain, leftover markers are removed; if a copy cannot be removed the hold stays."""
     if held_op_ids(ops):
         return CLEAR_BLOCKED_MSG, True
-    if not clear_block_op_ids():
+    if not clear_block_active():
         return "", False
     failed = remove_clear_block()
     if failed.startswith(QUEUE_NOT_DURABLE_PREFIX):
@@ -1959,6 +2093,14 @@ def _discover_desktop_access_token():
     return access_candidates[-1][2]
 
 
+def _check_credential(credential):
+    """Refuse a key that cannot be a header value before anything uses it: http.client would put the
+    whole key in its error. The message never contains any of it."""
+    if re.search(r"[^\x20-\x7e]", str(credential or "")):
+        raise ApiError("The Clockify API key contains control or non-ASCII characters, so it was not used; "
+                       "copy it again from Clockify")
+
+
 def resolve_auth(config):
     """Return (credential, header_name, auth_source) or ('', '', '')."""
     key = str(config.get("apiKey") or os.environ.get("CLOCKIFY_API_KEY") or "").strip()
@@ -1988,6 +2130,7 @@ class Api:
     """Resilient HTTP/1.1 client with CloudFront IP failover for api.clockify.me."""
 
     def __init__(self, credential, header_name="X-Api-Key", preferred="", auth_source="", config=None, addresses=None, ssl_context=None):
+        _check_credential(credential)
         self.credential = credential
         self.header_name = header_name
         self.auth_source = auth_source
@@ -2074,7 +2217,7 @@ class Api:
             self.header_name: self.credential,
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "User-Agent": USER_AGENT,
+            "User-Agent": user_agent(),
         }
 
         candidates = []
@@ -2515,7 +2658,7 @@ def _bool_pref(config, key, default=False):
 def _int_pref(config, key, default, lo, hi):
     try:
         val = int(config.get(key, default))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         val = default
     return max(lo, min(hi, val))
 
@@ -2523,7 +2666,9 @@ def _int_pref(config, key, default, lo, hi):
 def _float_pref(config, key, default, lo, hi):
     try:
         val = float(config.get(key, default))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        val = default
+    if not math.isfinite(val):
         val = default
     return round(max(lo, min(hi, val)), 2)
 
@@ -2531,6 +2676,11 @@ def _float_pref(config, key, default, lo, hi):
 def _choice_pref(config, key, allowed, default):
     val = str(config.get(key) or default).strip().lower()
     return val if val in allowed else default
+
+
+def _default_tag_ids(config):
+    tags = config.get("defaultTagIds")
+    return [str(t) for t in tags if t] if isinstance(tags, list) else []
 
 
 def base_payload():
@@ -2559,7 +2709,7 @@ def base_payload():
         "quickStepMinutes": 1,
         "durationFormat": "compact",
         "groupSimilarEntries": True,
-        "pomodoroEnabled": False,
+        "pomodoroEnabled": True,
         "pomodoroAutoTimer": True,
         "pomodoroWorkMin": 25,
         "pomodoroBreakMin": 5,
@@ -2579,7 +2729,6 @@ def base_payload():
         "quotaResetSec": 0,
         "quotaExhausted": False,
         "pendingCount": 0,
-        "pendingSummary": "",
         "pendingConflict": "",
         "pendingCandidates": [],
         "pendingCandidatesMore": 0,
@@ -2616,7 +2765,7 @@ def _apply_prefs_to_payload(payload, config):
     payload.update({
         "defaultProjectId": str(config.get("defaultProjectId") or ""),
         "defaultTaskId": str(config.get("defaultTaskId") or ""),
-        "defaultTagIds": [str(t) for t in (config.get("defaultTagIds") or []) if t],
+        "defaultTagIds": _default_tag_ids(config),
         "defaultBillable": _bool_pref(config, "defaultBillable", False),
         "weekStart": _choice_pref(config, "weekStart", ("monday", "sunday"), "monday"),
         "panelWidth": _int_pref(config, "panelWidth", 560, 380, 1000),
@@ -2626,7 +2775,7 @@ def _apply_prefs_to_payload(payload, config):
         "quickStepMinutes": quick_step,
         "durationFormat": _choice_pref(config, "durationFormat", ("compact", "full", "decimal"), "compact"),
         "groupSimilarEntries": _bool_pref(config, "groupSimilarEntries", True),
-        "pomodoroEnabled": _bool_pref(config, "pomodoroEnabled", False),
+        "pomodoroEnabled": _bool_pref(config, "pomodoroEnabled", True),
         "pomodoroAutoTimer": _bool_pref(config, "pomodoroAutoTimer", True),
         "pomodoroWorkMin": _int_pref(config, "pomodoroWorkMin", 25, 1, 180),
         "pomodoroBreakMin": _int_pref(config, "pomodoroBreakMin", 5, 1, 60),
@@ -3241,12 +3390,6 @@ def _view_to_raw(view):
     }
 
 
-def _pending_summary_text(count):
-    if count <= 0:
-        return ""
-    return "%d change%s saved locally" % (count, "" if count == 1 else "s")
-
-
 def _pending_conflict_text(ops):
     for op in (ops or []):
         if isinstance(op, dict):
@@ -3308,7 +3451,6 @@ def _apply_pending_fields(payload, ops, queue_token):
     """All pending fields of a payload, from one snapshot (see pending_snapshot)."""
     payload["pendingClearBlocked"] = bool(ops) and bool(held_op_ids(ops))
     payload["pendingCount"] = len(ops)
-    payload["pendingSummary"] = _pending_summary_text(len(ops))
     payload["pendingConflict"] = _pending_conflict_text(ops)
     payload.update(_pending_conflict_fields(ops, queue_token))
 
@@ -3421,7 +3563,6 @@ def _attach_quota_and_pending(payload, config, workspace_id="", user_id="", auth
         _apply_pending_fields(payload, ops, queue_token)
     else:
         payload["pendingCount"] = int(payload.get("pendingCount") or 0)
-        payload["pendingSummary"] = str(payload.get("pendingSummary") or "")
         payload["pendingConflict"] = str(payload.get("pendingConflict") or "")
         payload["pendingCandidates"] = list(payload.get("pendingCandidates") or [])
         payload.setdefault("pendingConflictOpId", "")
@@ -4343,7 +4484,7 @@ def _replay_single_op(ident, api, op, checkpoint=None, user_retry=False, adopt_e
                     return None
             raise
         end_dt = parse_stamp(op.get("end")) or now_utc()
-        stopped = stop_running(ident, api, end_dt=end_dt, entry=existing, require_running=True, clamp_end=True, verified=True)
+        stopped = stop_running(ident, api, end_dt=end_dt, entry=existing, require_running=True, clamp_end=True)
         if stopped is None:
             raise ApiError(
                 "Queued stop timer paused: timer %s disappeared on Clockify before it could be stopped"
@@ -4371,7 +4512,7 @@ def _replay_single_op(ident, api, op, checkpoint=None, user_retry=False, adopt_e
             )
             if matched is not None:
                 stop_dt = parse_stamp(body.get("start")) or now_utc()
-                stop_running(ident, api, end_dt=stop_dt, entry=matched, require_running=False, clamp_end=True, verified=True)
+                stop_running(ident, api, end_dt=stop_dt, entry=matched, require_running=False, clamp_end=True)
             op["stopBeforeStart"] = False
             op.pop("stopTargetEntryId", None)
             op.pop("stopTargetDescription", None)
@@ -4393,7 +4534,7 @@ def _replay_single_op(ident, api, op, checkpoint=None, user_retry=False, adopt_e
         split_dt = parse_stamp(split_at) or now_utc()
         try:
             existing = _require_matching_running_entry(ident, api, op, "split timer")
-            stopped = stop_running(ident, api, end_dt=split_dt, entry=existing, require_running=True, clamp_end=False, verified=True)
+            stopped = stop_running(ident, api, end_dt=split_dt, entry=existing, require_running=True, clamp_end=False)
         except ApiError as err:
             stopped = None
             if err.code == 409:
@@ -4562,7 +4703,7 @@ def flush_pending(
                 # approved op is released only as it is replayed below, so any op added or rewritten
                 # later (new ID or different content) stays queued and keeps its hold.
                 approved = [json.loads(json.dumps(op)) for op in ops if isinstance(op, dict)]
-        elif clear_block_op_ids():
+        elif clear_block_active():
             remove_clear_block()  # queue empty: nothing left to hold
         if not ops:
             return {"synced": 0, "remaining": 0, "rateLimited": False, "conflict": False, "retryAfter": 0, "error": ""}
@@ -4661,7 +4802,7 @@ def flush_pending(
             synced += 1
             if approved is not None and rebind:
                 _rebind_local_refs(approved, rebind[0], rebind[1])  # same rewrite the queue just got
-        if approved is not None and clear_block_op_ids():
+        if approved is not None and clear_block_active():
             remove_clear_block()  # every approved (held) op was sent; leftover markers are stale
         return {"synced": synced, "remaining": 0, "rateLimited": False, "conflict": False, "retryAfter": 0, "error": ""}
 
@@ -4879,7 +5020,7 @@ def _stop_already_applied(ident, api, entry_id, end_stamp):
     return None
 
 
-def stop_running(ident, api, end_dt=None, entry=None, require_running=False, clamp_end=None, verified=False):
+def stop_running(ident, api, end_dt=None, entry=None, require_running=False, clamp_end=None):
     """Stop the target timer with a PUT addressed to its entry ID only.
 
     Clockify has no conditional write and its only end-only call (the user-scoped stop PATCH)
@@ -4887,7 +5028,6 @@ def stop_running(ident, api, end_dt=None, entry=None, require_running=False, cla
     compensating write. The PUT body is built from a GET of the same entry issued immediately
     before it, and the PUT is never re-sent with that body after it may have reached Clockify;
     after an uncertain outcome the entry is re-read first (at most one rebuilt re-attempt).
-    `verified` is accepted for call-site compatibility; the per-entry GET always runs.
     """
     if clamp_end is None:
         clamp_end = end_dt is None
@@ -5155,8 +5295,11 @@ def cmd_export_csv(args):
     if out_raw:
         out_path = Path(out_raw).expanduser()
     else:
-        out_path = Path.home() / "Downloads" / ("clockify-report-%s_to_%s.csv" % (s_lbl, e_lbl))
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path = default_download_dir() / ("clockify-report-%s_to_%s.csv" % (s_lbl, e_lbl))
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise ApiError("Cannot write the report to %s: %s" % (out_path, error.strerror or error), 0) from error
 
     overwrite = bool(getattr(args, "overwrite", False))
     try:
@@ -5182,6 +5325,8 @@ def cmd_export_csv(args):
         })
         remember_host(config, api)
         return payload
+    except OSError as error:
+        raise ApiError("Cannot write the report to %s: %s" % (out_path, error.strerror or error), 0) from error
 
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):  # swapped in after the check above
@@ -5290,7 +5435,7 @@ def cmd_start(args):
 
     tag_ids = _parse_tag_csv(args.tags)
     if tag_ids is None:
-        tag_ids = [str(t) for t in (config.get("defaultTagIds") or []) if t]
+        tag_ids = _default_tag_ids(config)
     if tag_ids:
         body["tagIds"] = tag_ids
 
@@ -5320,7 +5465,7 @@ def cmd_start(args):
             if fetched_running is not None:
                 if expected_id and str(fetched_running.get("id") or "") != expected_id:
                     _raise_running_mismatch("start timer", expected_id, fetched_running)
-                stopped_raw = stop_running(ident, api, entry=fetched_running, verified=True)
+                stopped_raw = stop_running(ident, api, entry=fetched_running)
                 stopped_on_server = True
             else:
                 checked_no_server_running = True
@@ -5462,7 +5607,6 @@ def cmd_stop(args):
             entry=fetched_running,
             require_running=True,
             clamp_end=(not (at_val or mins_ago > 0)),
-            verified=True,
         )
         if stopped_raw is None:
             missing_id = expected_id or str((fetched_running or {}).get("id") or "")
@@ -5660,7 +5804,7 @@ def cmd_split_running(args):
             _raise_running_mismatch("split timer", expected_id, existing)
         orig_start = parse_stamp((existing.get("timeInterval") or {}).get("start"))
         split_dt = _compute_split_dt(orig_start)
-        stopped_raw = stop_running(ident, api, end_dt=split_dt, entry=existing, require_running=True, clamp_end=False, verified=True)
+        stopped_raw = stop_running(ident, api, end_dt=split_dt, entry=existing, require_running=True, clamp_end=False)
         if not isinstance(stopped_raw, dict) or not str(stopped_raw.get("id") or "").strip():
             raise ApiError(
                 "Cannot split timer: original entry %s disappeared on Clockify before it could be stopped"
@@ -6049,7 +6193,7 @@ def cmd_continue_entry(args):
             if fetched_running is not None and expected_running_id and str(fetched_running.get("id") or "") != expected_running_id:
                 _raise_running_mismatch("continue timer", expected_running_id, fetched_running)
             if fetched_running is not None:
-                stopped_raw = stop_running(ident, api, entry=fetched_running, verified=True)
+                stopped_raw = stop_running(ident, api, entry=fetched_running)
                 stopped_on_server = True
             else:
                 checked_no_server_running = True
@@ -6558,7 +6702,7 @@ def cmd_delete_tag(args):
         return unconfigured(config)
     tag_id = str(args.id or "").strip()
     api.call("DELETE", "/workspaces/%s/tags/%s" % (ident.workspace_id, tag_id))
-    default_tags = [str(t) for t in (config.get("defaultTagIds") or []) if str(t) != tag_id]
+    default_tags = [t for t in _default_tag_ids(config) if t != tag_id]
     if default_tags != (config.get("defaultTagIds") or []):
         config["defaultTagIds"] = default_tags
         update_config_guarded(_auth_signature(config), {"defaultTagIds": default_tags})
@@ -6604,29 +6748,33 @@ def cmd_switch_workspace(args):
         raise ApiError("Workspace id cannot be empty")
     with _account_transition_lock():  # waits for (never overlaps) a replay; fails visibly on timeout
         config = _load_config_for_write()  # a switch keeps the credential: never rebuilt from an unread file
-        config["workspaceId"] = ws_id
-        config["defaultProjectId"] = ""
-        config["defaultTaskId"] = ""
-        config["defaultTagIds"] = []
-        config["authEpoch"] = uuid.uuid4().hex
-        commit_account_transition(config)  # old queue stays recoverable until the new config is committed
+        # Choosing the workspace in use keeps its unsent queue. A queue it cannot send (left by another
+        # account) is discarded, as the message about such a queue says.
+        switching = _is_workspace_switch(config, ws_id) or _queue_is_stranded(ws_id, config)
+        if switching:
+            _enter_workspace(config, ws_id)
+            commit_account_transition(config)  # old queue stays recoverable until the new config is committed
+        elif ws_id != _stored_workspace(config):
+            config["workspaceId"] = ws_id
+            save_config(config)
 
     api, ident, source = open_client(config, force_identity=True)
     if not api:
         return unconfigured(config)
     payload = snapshot(config, api, ident, full=True, auth_source=source)
-    payload["note"] = "Workspace switched"
+    payload["note"] = "Workspace switched" if switching else "This workspace is already in use"
     remember_host(config, api)
     return payload
 
 
 def cmd_set_key(args):
-    key = sys.stdin.readline().strip()
+    try:
+        key = sys.stdin.readline().strip()
+    except UnicodeDecodeError:
+        key = "\ufffd"  # not text: refused below like any other unusable key
     if not key:
-        payload = base_payload()
-        payload["ok"] = False
-        payload["error"] = "No API key received"
-        return payload
+        raise ApiError("No API key received")
+    _check_credential(key)
 
     initial_cfg = load_config()
     api = Api(key, "X-Api-Key", str(initial_cfg.get("apiHost") or ""), auth_source="api-key", config=initial_cfg)
@@ -6757,15 +6905,6 @@ def _local_state_payload(config):
     payload["workspaceId"] = str(config.get("workspaceId") or "")
     _attach_quota_and_pending(payload, config)
     return payload
-
-
-def _unlink_durably(path):
-    """Remove a record file, then fsync its directory. Raises OSError (a missing file is fine)."""
-    try:
-        path.unlink()
-    except FileNotFoundError:
-        pass
-    _fsync_dirs([path])
 
 
 def cmd_set_aside_queue(args):
@@ -6976,68 +7115,138 @@ def _parse_bool_arg(val):
     raise ApiError("Expected boolean value, got: %s" % val)
 
 
-def cmd_set_config(args):
-    with _state_lock():
-        config = _load_config_for_write()
-        if args.project is not None:
-            config["defaultProjectId"] = str(args.project).strip()
-            if not config["defaultProjectId"]:
-                config["defaultTaskId"] = ""
-        if args.task is not None:
-            config["defaultTaskId"] = str(args.task).strip()
-        if args.tags is not None:
-            config["defaultTagIds"] = _parse_tag_csv(args.tags) or []
-        if args.billable is not None:
-            config["defaultBillable"] = _parse_bool_arg(args.billable)
-        if args.workspace is not None:
-            config["workspaceId"] = str(args.workspace).strip()
-        if args.week_start is not None:
-            config["weekStart"] = str(args.week_start).strip().lower()
-        if args.panel_width is not None:
-            config["panelWidth"] = max(380, min(1000, int(args.panel_width)))
-        if args.panel_height is not None:
-            config["panelHeight"] = max(420, min(1200, int(args.panel_height)))
-        if args.wrap_text is not None:
-            config["wrapText"] = _parse_bool_arg(args.wrap_text)
-        if args.time_step_min is not None:
-            config["timeStepMinutes"] = max(1, min(60, int(args.time_step_min)))
-        if args.quick_step_min is not None:
-            config["quickStepMinutes"] = max(1, min(60, int(args.quick_step_min)))
-        if args.duration_format is not None:
-            config["durationFormat"] = str(args.duration_format).strip().lower()
-        if args.group_similar is not None:
-            config["groupSimilarEntries"] = _parse_bool_arg(args.group_similar)
-        if args.pomodoro is not None:
-            config["pomodoroEnabled"] = _parse_bool_arg(args.pomodoro)
-        if args.pomodoro_auto_timer is not None:
-            config["pomodoroAutoTimer"] = _parse_bool_arg(args.pomodoro_auto_timer)
-        if args.pomodoro_work is not None:
-            config["pomodoroWorkMin"] = max(1, min(180, int(args.pomodoro_work)))
-        if args.pomodoro_break is not None:
-            config["pomodoroBreakMin"] = max(1, min(60, int(args.pomodoro_break)))
-        if args.daily_target_hours is not None:
-            config["dailyTargetHours"] = round(max(0.0, min(24.0, float(args.daily_target_hours))), 2)
-        if args.weekly_target_hours is not None:
-            config["weeklyTargetHours"] = round(max(0.0, min(168.0, float(args.weekly_target_hours))), 2)
-        if args.stop_on_idle is not None:
-            config["stopOnIdle"] = _parse_bool_arg(args.stop_on_idle)
-        if args.idle_stop_min is not None:
-            config["idleStopMin"] = max(5, min(1440, int(args.idle_stop_min)))
-        if args.remind_when_idle is not None:
-            config["remindWhenIdle"] = _parse_bool_arg(args.remind_when_idle)
-        if args.idle_remind_min is not None:
-            config["idleRemindMin"] = max(5, min(480, int(args.idle_remind_min)))
-        if getattr(args, "refresh_per_hour", None) is not None:
-            config["refreshRequestsPerHour"] = max(0, min(60, int(args.refresh_per_hour)))
-        if getattr(args, "hourly_limit", None) is not None:
-            config["hourlyRequestLimit"] = max(0, min(5000, int(args.hourly_limit)))
-        if getattr(args, "show_quota_footer", None) is not None:
-            config["showQuotaInFooter"] = _parse_bool_arg(args.show_quota_footer)
+def _target_hours(value, label, hi):
+    if not math.isfinite(value):
+        raise ApiError("%s must be a number of hours from 0 to %d" % (label, hi))
+    return round(max(0.0, min(float(hi), value)), 2)
 
-        save_config(config)
+
+def _set_config_updates(args):
+    """The settings a set-config command asks for, all validated before anything is locked or read:
+    one bad value refuses the whole command. --workspace is not included (see cmd_set_config)."""
+    updates = {}
+    if args.project is not None:
+        updates["defaultProjectId"] = str(args.project).strip()
+        if not updates["defaultProjectId"]:
+            updates["defaultTaskId"] = ""
+    if args.task is not None:
+        updates["defaultTaskId"] = str(args.task).strip()
+    if args.tags is not None:
+        updates["defaultTagIds"] = _parse_tag_csv(args.tags) or []
+    if args.week_start is not None:
+        updates["weekStart"] = str(args.week_start).strip().lower()
+    if args.duration_format is not None:
+        updates["durationFormat"] = str(args.duration_format).strip().lower()
+    for key, value in (
+        ("defaultBillable", args.billable),
+        ("wrapText", args.wrap_text),
+        ("groupSimilarEntries", args.group_similar),
+        ("pomodoroEnabled", args.pomodoro),
+        ("pomodoroAutoTimer", args.pomodoro_auto_timer),
+        ("stopOnIdle", args.stop_on_idle),
+        ("remindWhenIdle", args.remind_when_idle),
+        ("showQuotaInFooter", args.show_quota_footer),
+    ):
+        if value is not None:
+            updates[key] = _parse_bool_arg(value)
+    for key, value, lo, hi in (
+        ("panelWidth", args.panel_width, 380, 1000),
+        ("panelHeight", args.panel_height, 420, 1200),
+        ("timeStepMinutes", args.time_step_min, 1, 60),
+        ("quickStepMinutes", args.quick_step_min, 1, 60),
+        ("pomodoroWorkMin", args.pomodoro_work, 1, 180),
+        ("pomodoroBreakMin", args.pomodoro_break, 1, 60),
+        ("idleStopMin", args.idle_stop_min, 5, 1440),
+        ("idleRemindMin", args.idle_remind_min, 5, 480),
+        ("refreshRequestsPerHour", args.refresh_per_hour, 0, 60),
+        ("hourlyRequestLimit", args.hourly_limit, 0, 5000),
+    ):
+        if value is not None:
+            updates[key] = max(lo, min(hi, int(value)))
+    if args.daily_target_hours is not None:
+        updates["dailyTargetHours"] = _target_hours(args.daily_target_hours, "Daily target", 24)
+    if args.weekly_target_hours is not None:
+        updates["weeklyTargetHours"] = _target_hours(args.weekly_target_hours, "Weekly target", 168)
+    return updates
+
+
+def _stored_workspace(config):
+    return str(config.get("workspaceId") or "").strip()
+
+
+def _workspace_in_use(config):
+    """The workspace the local state belongs to: the saved one, else (a key from $CLOCKIFY_API_KEY
+    with nothing saved) the one the unsent queue, or without a queue the cache, was written under for
+    this credential. "" if unknown."""
+    if _stored_workspace(config):
+        return _stored_workspace(config)
+    fp = _active_auth_fingerprint(config)
+    queue = _read_json_dict(pending_path())
+    if _scope_pending_data(queue, auth_fingerprint=fp) and str(queue.get("workspaceId") or ""):
+        return str(queue["workspaceId"])
+    return str(load_cache(auth_fingerprint=fp).get("workspaceId") or "")
+
+
+def _is_workspace_switch(config, ws_id):
+    """The one decision whether choosing ws_id leaves the current workspace, which discards the unsent
+    queue. An unknown current workspace counts as another one."""
+    return ws_id != _workspace_in_use(config)
+
+
+def _queue_is_stranded(ws_id, config):
+    """True if the queue file holds changes that ws_id with the current credential can never send."""
+    data = _read_json_dict(pending_path())
+    return bool(data.get("ops")) and not _scope_pending_data(data, ws_id, auth_fingerprint=_active_auth_fingerprint(config))
+
+
+def _enter_workspace(config, ws_id):
+    """Point config at another workspace as a new account generation: the old workspace's default
+    project, task and tags do not exist there. The caller commits it (commit_account_transition)."""
+    config["workspaceId"] = ws_id
+    config["defaultProjectId"] = ""
+    config["defaultTaskId"] = ""
+    config["defaultTagIds"] = []
+    config["authEpoch"] = uuid.uuid4().hex
+
+
+def cmd_set_config(args):
+    """Save local preferences. A --workspace other than the one in use is a workspace switch and is
+    committed as one (transition lock, new account generation, old queue and cache dropped); the one in
+    use is only written down. An empty one is refused, as by switch-workspace."""
+    updates = _set_config_updates(args)
+    ws_id = None if args.workspace is None else str(args.workspace).strip()
+    if ws_id == "":
+        raise ApiError("Workspace id cannot be empty")
+
+    def _changes_stored(config):
+        return ws_id is not None and ws_id != _stored_workspace(config)
+
+    try:
+        locked = _changes_stored(_load_config_for_write())
+        while True:
+            # The sync lock (waiting for a replay, which is bound to the saved workspace) is needed to
+            # change that and always taken before the state lock: decided first, checked again inside.
+            with (_account_transition_lock() if locked else _state_lock()):
+                config = _load_config_for_write()
+                if _changes_stored(config) and not locked:
+                    locked = True  # the workspace changed meanwhile: start over with both locks
+                    continue
+                switching = ws_id is not None and _is_workspace_switch(config, ws_id)
+                if switching:
+                    _enter_workspace(config, ws_id)
+                    config.update(updates)
+                    commit_account_transition(config)
+                else:
+                    if ws_id is not None:
+                        config["workspaceId"] = ws_id
+                    config.update(updates)
+                    save_config(config)
+                break
+    except OSError as error:
+        raise ApiError("Could not save the preferences (%s) — nothing was changed" % (error,)) from error
     payload = base_payload()
     _apply_prefs_to_payload(payload, config)
-    payload["note"] = "Preferences saved"
+    payload["note"] = "Preferences saved; workspace switched" if switching else "Preferences saved"
     payload["workspaceId"] = str(config.get("workspaceId") or "")
     cred, _, source = resolve_auth(config)
     payload["configured"] = bool(cred)
@@ -7052,8 +7261,19 @@ def cmd_set_config(args):
     return payload
 
 
+class _Parser(argparse.ArgumentParser):
+    """argparse, except that after a bad command line is reported as usual (usage and message on
+    stderr, exit status 2) main() can still print its JSON. Subcommand parsers use the same class."""
+
+    def error(self, message):
+        try:
+            super().error(message)
+        except SystemExit as stop:
+            raise UsageError(message, exit_status=stop.code) from None
+
+
 def build_parser():
-    parser = argparse.ArgumentParser(description="Clockify Control CLI & Omarchy shell bridge")
+    parser = _Parser(description="Clockify Control CLI & Omarchy shell bridge")
     commands = parser.add_subparsers(dest="command", required=True)
 
     status = commands.add_parser("status", help="current timer, totals, recent entries, and optional workspace metadata")
@@ -7298,10 +7518,46 @@ def _preflight_state_files(queue_only=False):
         _check_state_file(path)
 
 
-def main(argv):
-    args = build_parser().parse_args(argv)
-    del _CLEANUP_NOTES[:]  # notes belong to this command only
+def _error_payload(message):
+    """An ok:false payload with the saved preferences, connection, quota and queue as they are now, so
+    a failed command never looks like a disconnected account. Never raises, as any of these may be
+    what failed: a part that cannot be determined is left out, so the panel keeps what it shows."""
+    payload = base_payload()
+    payload["ok"] = False
+    payload["error"] = message
+
+    def _leave_out(*prefixes):
+        for key in [k for k in payload if k.startswith(prefixes)]:
+            del payload[key]
+
+    config, fp = {}, ""
     try:
+        config = load_config()
+        _apply_prefs_to_payload(payload, config)
+    except Exception:
+        pass  # the panel takes no preferences from a failed command
+    try:
+        cred, _, source = resolve_auth(config)
+        fp = _credential_fingerprint(cred, source) if cred else ""
+        payload["configured"] = bool(cred)
+        payload["authSource"] = source
+        payload["desktopSessionExpired"] = not cred and _is_desktop_session_expired(config)
+    except Exception:
+        _leave_out("configured", "authSource", "desktopSessionExpired")
+    try:
+        cache = load_cache(auth_fingerprint=fp) if fp else {}
+        _attach_quota_and_pending(payload, config, cache.get("workspaceId") or config.get("workspaceId") or "", cache.get("userId") or "", fp)
+    except Exception:
+        _leave_out("quota", "pending")
+    return payload
+
+
+def main(argv):
+    del _CLEANUP_NOTES[:]  # notes belong to this command only
+    status = 0
+    try:
+        args = build_parser().parse_args(argv)
+        sweep_orphan_temp_files()
         _preflight_state_files(queue_only=args.handler is cmd_set_aside_queue)
         if any(os.path.lexists(p) for p in [set_aside_op_path()] + list(clear_block_paths())) or _set_aside_record_unsettled():
             with _account_transition_lock():
@@ -7312,32 +7568,17 @@ def main(argv):
             recover_interrupted_transition()
         payload = args.handler(args)
     except ApiError as error:
-        config = load_config()
-        payload = base_payload()
-        _apply_prefs_to_payload(payload, config)
-        payload["ok"] = False
-        payload["error"] = str(error)
+        payload = _error_payload(str(error))
+        if isinstance(error, UsageError):
+            status = error.exit_status
         if error.code is not None:
             payload["httpStatus"] = int(error.code)
         if error.code == 429:
             payload["rateLimited"] = True
             if getattr(error, "retry_after", 0) > 0:
                 payload["retryAfterSec"] = int(error.retry_after)
-        cred, _, source = resolve_auth(config)
-        payload["configured"] = bool(cred)
-        payload["authSource"] = source
-        fp = _credential_fingerprint(cred, source) if cred else ""
-        cache = load_cache(auth_fingerprint=fp) if fp else {}
-        try:
-            _attach_quota_and_pending(payload, config, cache.get("workspaceId") or config.get("workspaceId") or "", cache.get("userId") or "", fp)
-        except ApiError:
-            pass  # e.g. a refused lock or state file: the error above already names it
     except Exception as error:
-        config = load_config()
-        payload = base_payload()
-        _apply_prefs_to_payload(payload, config)
-        payload["ok"] = False
-        payload["error"] = "Clockify helper failed: %s" % (error,)
+        payload = _error_payload("Clockify helper failed: %s" % (error,))
     if isinstance(payload, dict):
         try:
             _attach_set_aside(payload)
@@ -7349,7 +7590,7 @@ def main(argv):
             payload["note"] = ("%s — %s" % (payload["note"], notes)) if payload.get("note") else notes
     json.dump(payload, sys.stdout)
     sys.stdout.write("\n")
-    return 0
+    return status
 
 
 if __name__ == "__main__":

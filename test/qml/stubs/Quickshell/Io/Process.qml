@@ -7,6 +7,9 @@ QtObject {
   property var command: []
   property bool running: false
   property QtObject stdout: null
+  property QtObject stderr: null
+  property bool stdinEnabled: false
+  signal started()
   signal exited(int exitCode, int exitStatus)
 
   onRunningChanged: {
@@ -17,8 +20,11 @@ QtObject {
     }
   }
 
-  function finish(stdoutText, exitCode) {
+  function write(text) {}
+
+  function finish(stdoutText, exitCode, stderrText) {
     if (stdout) stdout.text = stdoutText
+    if (stderr) stderr.text = stderrText || ""
     running = false
     exited(exitCode, 0)
   }

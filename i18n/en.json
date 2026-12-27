@@ -1,9 +1,16 @@
 {
-  "plugin.title": "Clockify Control",
   "status.notConnected": "Not connected",
   "status.noTimer": "No timer running",
   "tabs.tracker": "Tracker",
-  "tabs.history": "History",
+  "tabs.history": "Dashboard",
   "tabs.manage": "Manage",
-  "tabs.settings": "Settings"
+  "tabs.settings": "Settings",
+  "readOnly.notice": "Read-only Clockify Desktop session. You can browse, filter and export, but not change anything.",
+  "readOnly.addKey": "Add API key",
+  "timesheet.cellTip": "%3 · %1 %2",
+  "timesheet.cellLogTip": "%3 · %1 %2 (click to log)",
+  "history.allSubtitle": "At most the last %1 days, up to the %2 most recent entries",
+  "total.ofTarget": "%1% of %2h",
+  "settings.pomodoroEnable": "Enable Pomodoro",
+  "settings.pomodoroEnableHint": "Focus and break sessions with notifications"
 }

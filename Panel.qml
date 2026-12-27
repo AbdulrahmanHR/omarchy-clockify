@@ -15,7 +15,8 @@ Panel {
   ipcTarget: "io.github.abdulrahmanhr.clockify"
   manageIpc: false
 
-  readonly property string iconGlyph: "󱎫"
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
   readonly property bool active: clockify.timing || root.opened
   readonly property string barTooltip: button.tooltipText
 
@@ -70,11 +71,25 @@ Panel {
   property int historyDayLimit: 14
   property string expandedGroupKey: ""
 
+  // What the history rows are built from. New data rebuilds every row, and with them an open
+  // editor and the field being typed in, so it waits until the editor closes.
+  property var historyEntries: []
+  property var historyToday: root.todayMidnightDate
+  // Editors on screen: 0 while the edited entry is filtered out of the rows.
+  property int entryEditors: 0
+  Component.onCompleted: historyToday = todayMidnightDate // from here on only syncHistory() moves it
+  onTodayMidnightDateChanged: Qt.callLater(syncHistory)
+  onEntryEditorsChanged: Qt.callLater(syncHistory)
+
   readonly property var periodBounds: Model.computePeriodBounds(
-    root.periodMode, root.periodOffset, clockify.weekStart, root.customFrom, root.customTo, root.todayMidnightDate
+    root.periodMode, root.periodOffset, clockify.weekStart, root.customFrom, root.customTo, root.historyToday
   )
+  // "All" is what the helper can load, not the whole account.
+  readonly property string periodSubtitle: root.periodMode === "all"
+    ? strings.t("history.allSubtitle").arg(root.periodBounds.maxDays).arg(root.periodBounds.maxEntries)
+    : root.periodBounds.subtitle
   readonly property var filteredHistoryEntries: Model.filterDashboardEntries(
-    clockify.recentEntries,
+    root.historyEntries,
     root.periodBounds,
     {
       projectId: root.filterProjectId,
@@ -85,7 +100,7 @@ Panel {
     }
   )
   readonly property var dashboardData: Model.buildDashboard(
-    root.filteredHistoryEntries, root.periodBounds, root.periodMode, clockify.weekStart, root.todayMidnightDate, clockify.groupSimilarEntries
+    root.filteredHistoryEntries, root.periodBounds, root.periodMode, clockify.weekStart, root.historyToday
   )
   readonly property var weeklyTimesheet: Model.buildWeeklyTimesheet(
     clockify.recentEntries, clockify.projects, clockify.weekStart, root.timesheetOffset, root.todayMidnightDate
@@ -108,6 +123,8 @@ Panel {
   property string draftProjectId: ""
   property string draftTaskId: ""
   property var draftTagIds: []
+  // The running entry the tracker's tag list was opened for; "" when it only edits the draft.
+  property string tagsBoundId: ""
   property bool draftBillable: false
   property string manualDate: "today"
   property string manualStart: ""
@@ -117,6 +134,7 @@ Panel {
   property bool editRunningOpen: false
   // Entry ID the live editor was opened for; saves are bound to it (--expected-id).
   property string editRunningId: ""
+  // Everything the live editor changes stays in these runEdit* drafts until Save.
   property string runEditDesc: ""
   property string runEditProjectId: ""
   property string runEditTaskId: ""
@@ -156,6 +174,8 @@ Panel {
   onFilterBillableChanged: invalidatePendingExportOverwrite()
   onHistoryQueryChanged: invalidatePendingExportOverwrite()
   property string editingEntryId: ""
+  // Set by the open entry editor while one of its inputs or lists has the keyboard.
+  property bool entryEditorFocused: false
   property string entryEditDesc: ""
   property string entryEditProjectId: ""
   property string entryEditTaskId: ""
@@ -216,11 +236,90 @@ Panel {
     newProjectClientDropdown.popupOpen ||
     newTaskProjectDropdown.popupOpen ||
     workspaceDropdown.popupOpen ||
-    editingEntryId !== ""
+    entryEditorFocused ||
+    panelWidthField.inputFocused ||
+    panelHeightField.inputFocused ||
+    timeStepField.inputFocused ||
+    quickStepField.inputFocused ||
+    dailyTargetField.inputFocused ||
+    weeklyTargetField.inputFocused ||
+    pomodoroWorkField.inputFocused ||
+    pomodoroBreakField.inputFocused ||
+    idleRemindField.inputFocused ||
+    idleStopField.inputFocused ||
+    refreshPerHourField.inputFocused ||
+    hourlyLimitField.inputFocused
   )
 
+  function syncHistory() {
+    if (entryEditors > 0 && opened) return
+    historyEntries = clockify.recentEntries
+    // Only a real change: a new period drops the pending "replace the CSV?" question.
+    if (historyToday.getTime() !== todayMidnightDate.getTime()) historyToday = todayMidnightDate
+  }
+
+  function selectTab(tab) {
+    activeTab = tab
+    if (tab === "history") clockify.refreshIfStale(false, 1800000)
+    else if (tab === "manage") clockify.refreshIfStale(true, 1800000)
+  }
+
+  // Hands the keyboard back to the panel, so hotkeys and the next Esc work again.
+  function releaseInput() {
+    keyCatcher.forceActiveFocus()
+  }
+
+  // A focused field that disappears (another tab or mode, a read-only session) would keep the
+  // keyboard: Qt leaves it the focus, unseen. A closing list can hand it back to a hidden one too.
+  function dropHiddenFocus() {
+    var item = keyCatcher.Window.activeFocusItem
+    if (item && !item.visible && holdsFocus(column)) releaseInput()
+  }
+
+  function holdsFocus(item) {
+    var focused = keyCatcher.Window.activeFocusItem
+    while (focused) {
+      if (focused === item) return true
+      focused = focused.parent
+    }
+    return false
+  }
+
+  function scrollTo(item) {
+    // A tab that was just shown has not been placed yet.
+    settingsColumn.forceLayout()
+    column.forceLayout()
+    var top = item.mapToItem(column, 0, 0).y
+    if (top >= panelFlick.contentY && top + item.height <= panelFlick.contentY + panelFlick.height) return
+    panelFlick.contentY = Math.max(0, Math.min(top - Style.space(24), panelFlick.contentHeight - panelFlick.height))
+  }
+
+  // Settings has its own key field while a Desktop session is connected; the other one is on
+  // the connect screen. Neither is there after moving to another tab.
+  function focusKeyField() {
+    if (settingsKeyField.visible) {
+      scrollTo(settingsKeyField)
+      settingsKeyField.forceActiveFocus()
+    } else if (keyField.visible) {
+      keyField.forceActiveFocus()
+    }
+  }
+
+  function openKeySettings() {
+    selectTab("settings")
+    Qt.callLater(focusKeyField)
+  }
+
+  function closeEditorsForReadOnly() {
+    closeRunningEditor()
+    if (editingEntryId !== "") closeEntryEditor()
+    confirmDiscardId = ""
+    confirmDeleteId = ""
+    confirmManageActionKey = ""
+  }
+
   function openTimesheetCellLog(row, day) {
-    if (!day) return
+    if (!day || clockify.readOnly) return
     draftProjectId = String((row && row.projectId) || "")
     draftTaskId = String((row && row.taskId) || "")
     if (row) draftBillable = row.billable === true
@@ -299,7 +398,7 @@ Panel {
   }
 
   function toggleTimer() {
-    if (clockify.actionBusy) return
+    if (clockify.readOnly || clockify.actionBusy) return
     if (clockify.timing) {
       clockify.stop()
     } else {
@@ -309,7 +408,7 @@ Panel {
   }
 
   function openRunningEditor() {
-    if (!clockify.running) return
+    if (!clockify.running || clockify.readOnly) return
     var r = clockify.running
     runEditDesc = String(r.description || "")
     runEditDescField.text = runEditDesc
@@ -328,6 +427,13 @@ Panel {
     editRunningOpen = true
   }
 
+  // The one way out of the live editor (Cancel, Close, Esc, a changed timer): drops the draft
+  // and the entry it was bound to. openRunningEditor() starts again from the running entry.
+  function closeRunningEditor() {
+    editRunningOpen = false
+    editRunningId = ""
+  }
+
   function adjustRunningMinutes(delta) {
     runEditAdjustMin += delta
     _updatingRunEditStartFromAdjust = true
@@ -343,6 +449,15 @@ Panel {
   }
 
   function saveRunningEdits() {
+    if (clockify.readOnly) return
+    var running = clockify.running || ({})
+    var savedTags = Model.toArray(runEditTagIds)
+    if (String(running.id || "") === editRunningId && savedTags.join(",") !== Model.toArray(running.tagIds).join(",")) {
+      // The tracker's tag list edits this entry too, so it has to follow what was saved.
+      draftTagIds = savedTags
+      tagsMulti.values = savedTags.slice()
+      clockify.saveConfig({ tags: savedTags })
+    }
     var origStart = String((clockify.running && clockify.running.startLocal) || "")
     var explicitStart = (runEditStartManual && runEditStart !== origStart) ? runEditStart : ""
     clockify.updateRunning(
@@ -355,12 +470,44 @@ Panel {
       explicitStart,
       editRunningId
     )
-    editRunningOpen = false
-    editRunningId = ""
+    closeRunningEditor()
+  }
+
+  // The running entry a change in the tracker's tag list applies to, or "" when the list only
+  // describes the next timer.
+  function liveTagTargetId() {
+    var running = clockify.running
+    if (!clockify.timing || !running || clockify.readOnly) return ""
+    if (trackerMode !== "timer" || draftDescription !== "") return ""
+    if (String(running.projectId || "") !== draftProjectId || String(running.taskId || "") !== draftTaskId) return ""
+    return String(running.id || "")
+  }
+
+  function applyTrackerTags(vals) {
+    var clean = Model.toArray(vals)
+    // While the list is open the change belongs to the timer it was opened for, whatever a poll
+    // put in its place meanwhile.
+    var boundId = tagsMulti.popupOpen ? tagsBoundId : liveTagTargetId()
+    var running = clockify.running || ({})
+    var stillRunning = boundId !== "" && String(running.id || "") === boundId
+    var applies = boundId !== "" && !(stillRunning && liveTagTargetId() === "")
+    draftTagIds = clean
+    clockify.saveConfig({ tags: clean })
+    if (!applies || clockify.readOnly) return
+    clockify.updateRunning(
+      String(running.description || ""),
+      String(running.projectId || ""),
+      String(running.taskId || ""),
+      clean,
+      running.billable === true,
+      0,
+      "",
+      boundId
+    )
   }
 
   function openEntryEditor(entry) {
-    if (!entry) return
+    if (!entry || clockify.readOnly) return
     editingEntryId = String(entry.id || "")
     entryEditDesc = String(entry.description || "")
     entryEditProjectId = String(entry.projectId || "")
@@ -372,11 +519,34 @@ Panel {
     entryEditEnd = String(entry.endLocal || "")
   }
 
+  function closeEntryEditor() {
+    editingEntryId = ""
+    entryEditorFocused = false
+    if (opened) releaseInput()
+  }
+
+  function saveEntryEdits() {
+    if (clockify.readOnly) return
+    var eid = editingEntryId
+    closeEntryEditor()
+    clockify.updateEntry(
+      eid,
+      entryEditDesc,
+      entryEditProjectId,
+      entryEditTaskId,
+      entryEditTagIds,
+      entryEditBillable,
+      entryEditDate,
+      entryEditStart,
+      entryEditEnd
+    )
+  }
+
   function commitKey() {
     var key = keyField.secret()
     if (String(key).trim() === "") return
     keyField.clear()
-    keyField.focus = false
+    releaseInput()
     clockify.saveKey(key)
   }
 
@@ -384,11 +554,12 @@ Panel {
     var key = settingsKeyField.secret()
     if (String(key).trim() === "") return
     settingsKeyField.clear()
-    settingsKeyField.focus = false
+    releaseInput()
     clockify.saveKey(key)
   }
 
   function submitManualEntry() {
+    if (clockify.readOnly) return
     clockify.addManual(
       draftDescription,
       draftProjectId,
@@ -434,9 +605,10 @@ Panel {
       clockify.refreshIfStale(false, 1800000)
       Qt.callLater(function() { keyCatcher.forceActiveFocus() })
     } else {
-      editRunningOpen = false
-      editRunningId = ""
-      editingEntryId = ""
+      closeRunningEditor()
+      // Closed from another tab, the history editor and its draft are still there next time.
+      if (activeTab === "history") editingEntryId = ""
+      syncHistory()
       confirmDiscardId = ""
       confirmDeleteId = ""
       confirmManageActionKey = ""
@@ -449,12 +621,23 @@ Panel {
     settings: root.settings
     helperPath: root.helperPath
     isPrimaryMonitor: root.isPrimaryMonitor
-    onKeyRejected: function(message) { Qt.callLater(function() { keyField.forceActiveFocus() }) }
+    onKeyRejected: function(message) { Qt.callLater(root.focusKeyField) }
   }
 
   SystemClock {
     id: clock
     precision: (clockify.timing && (root.opened || root.showTimerInBar)) ? SystemClock.Seconds : SystemClock.Minutes
+  }
+
+  Connections {
+    target: keyCatcher.Window.activeFocusItem
+    function onVisibleChanged() { root.dropHiddenFocus() }
+  }
+
+  // Keys typed into a field that a poll took away must not act as hotkeys.
+  Timer {
+    id: hotkeyPause
+    interval: 1000
   }
 
   Connections {
@@ -464,19 +647,32 @@ Panel {
     function onDefaultTagIdsChanged() { root.syncDraftDefaults() }
     function onDefaultBillableChanged() { root.syncDraftDefaults() }
     function onProjectsChanged() { root.syncDraftDefaults() }
+    function onRecentEntriesChanged() { root.syncHistory() }
+    function onReadOnlyChanged() { if (clockify.readOnly) root.closeEditorsForReadOnly() }
+    // Cleared for every change of account or workspace. An open editor holds the rows still, so it
+    // has to go, or the old account's entries would stay and could be saved into the new one.
+    function onWorkspaceIdChanged() {
+      // Only an editor being typed in gives up the keyboard, and its next letters are no hotkeys.
+      if (root.entryEditorFocused) {
+        hotkeyPause.restart()
+        root.closeEntryEditor()
+      } else root.editingEntryId = ""
+      root.confirmDeleteId = ""
+      root.confirmManageActionKey = ""
+      Qt.callLater(root.syncHistory)
+    }
     function onRunningChanged() {
       var rid = clockify.running ? String(clockify.running.id || "") : ""
       // A poll that replaces the running timer disarms any confirmation and closes the live
       // editor, so neither can be applied to a timer the user did not see when acting.
       if (root.confirmDiscardId !== "" && root.confirmDiscardId !== rid) root.confirmDiscardId = ""
+      if (root.editRunningOpen && root.editRunningId !== rid && root.holdsFocus(runEditCard)) hotkeyPause.restart()
       if (root.editRunningOpen && root.editRunningId !== "" && root.editRunningId !== rid) {
-        root.editRunningOpen = false
-        root.editRunningId = ""
+        root.closeRunningEditor()
         if (clockify.timing) clockify.note = "Running timer changed — live edit closed"
       }
       if (!clockify.timing) {
-        root.editRunningOpen = false
-        root.editRunningId = ""
+        root.closeRunningEditor()
         root.confirmDiscardId = ""
       } else if (!root.editRunningOpen && clockify.running) {
         var rTags = Model.toArray(clockify.running.tagIds)
@@ -500,17 +696,30 @@ Panel {
       if (next !== "tracker" && next !== "history" && next !== "manage" && next !== "settings") {
         return "invalid tab"
       }
-      root.activeTab = next
+      root.selectTab(next)
       return "ok"
     }
     function refresh(): string { clockify.refresh(true); return "ok" }
     function startTimer(description: string, projectId: string): string {
+      if (clockify.readOnly) return "read-only"
       clockify.start(description, projectId, "", clockify.defaultTagIds, clockify.defaultBillable)
       return "ok"
     }
-    function stopTimer(): string { clockify.stop(); return "ok" }
-    function toggleTimer(): string { root.toggleTimer(); return "ok" }
-    function discardTimer(): string { clockify.discard(); return "ok" }
+    function stopTimer(): string {
+      if (clockify.readOnly) return "read-only"
+      clockify.stop()
+      return "ok"
+    }
+    function toggleTimer(): string {
+      if (clockify.readOnly) return "read-only"
+      root.toggleTimer()
+      return "ok"
+    }
+    function discardTimer(): string {
+      if (clockify.readOnly) return "read-only"
+      clockify.discard()
+      return "ok"
+    }
     function status(): string {
       if (!clockify.configured) return clockify.desktopSessionExpired ? "desktop session expired" : "not configured"
       if (!clockify.timing) return "idle, today " + Model.formatDuration(root.todaySeconds)
@@ -569,19 +778,21 @@ Panel {
       id: keyCatcher
       anchors.fill: parent
       blocked: root.anyPopupOrInputFocused
+      Window.onActiveFocusItemChanged: Qt.callLater(root.dropHiddenFocus)
       onCloseRequested: {
-        if (root.editRunningOpen) root.editRunningOpen = false
-        else if (root.editingEntryId !== "") root.editingEntryId = ""
+        if (root.editRunningOpen) root.closeRunningEditor()
+        else if (root.entryEditors > 0 && root.activeTab === "history") root.closeEntryEditor()
         else root.close()
       }
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onTextKey: function(text) {
-        if (text === "s" || text === "S") root.toggleTimer()
+        if (hotkeyPause.running) hotkeyPause.restart()
+        else if (text === "s" || text === "S") root.toggleTimer()
         else if (text === "r" || text === "R") clockify.refresh(true)
-        else if (text === "1") root.activeTab = "tracker"
-        else if (text === "2") root.activeTab = "history"
-        else if (text === "3") root.activeTab = "manage"
-        else if (text === "4") root.activeTab = "settings"
+        else if (text === "1") root.selectTab("tracker")
+        else if (text === "2") root.selectTab("history")
+        else if (text === "3") root.selectTab("manage")
+        else if (text === "4") root.selectTab("settings")
       }
 
       Flickable {
@@ -604,7 +815,7 @@ Panel {
           PanelHero {
             id: hero
             width: parent.width
-            title: clockify.timing ? Model.neutralizeMarkup(Model.describeEntry(clockify.running)) : "No timer running"
+            title: clockify.timing ? Model.neutralizeMarkup(Model.describeEntry(clockify.running)) : strings.t("status.noTimer")
             meta: clockify.timing
               ? [
                   Model.formatClock(root.elapsedSeconds),
@@ -612,7 +823,7 @@ Panel {
                   Model.taskLabel(clockify.running),
                   clockify.running.billable ? "Billable" : ""
                 ].filter(function(x) { return x !== "" }).join("  ·  ")
-              : (clockify.configured ? "Today " + Model.formatDurationByMode(root.todaySeconds, clockify.durationFormat) + "  ·  Week " + Model.formatDurationByMode(root.weekSeconds, clockify.durationFormat) : (clockify.desktopSessionExpired ? "Desktop session expired  ·  Open Clockify or add API key" : "Not connected"))
+              : (clockify.configured ? "Today " + Model.formatDurationByMode(root.todaySeconds, clockify.durationFormat) + "  ·  Week " + Model.formatDurationByMode(root.weekSeconds, clockify.durationFormat) : (clockify.desktopSessionExpired ? "Desktop session expired  ·  Open Clockify or add API key" : strings.t("status.notConnected")))
             detail: clockify.pomodoroRunning
               ? (clockify.pomodoroPhase === "work" ? "Focus " : "Break ") + Model.formatClock(clockify.pomodoroSecondsLeft)
               : (clockify.timing ? "Today " + Model.formatDurationByMode(root.todaySeconds, clockify.durationFormat) : "")
@@ -648,11 +859,12 @@ Panel {
               elide: root.textElideMode
             }
 
-            RowLayout {
+            Flow {
               width: parent.width
               spacing: Style.space(6)
 
               Button {
+                visible: !clockify.readOnly
                 text: "Stop"
                 iconText: "󰓛"
                 bordered: true
@@ -663,6 +875,7 @@ Panel {
               }
 
               Button {
+                visible: !clockify.readOnly
                 text: root.editRunningOpen ? "Close" : "Edit Live"
                 iconText: "󰏫"
                 bordered: true
@@ -671,12 +884,13 @@ Panel {
                 foreground: root.foreground
                 fontFamily: root.fontFamily
                 onClicked: {
-                  if (root.editRunningOpen) root.editRunningOpen = false
+                  if (root.editRunningOpen) root.closeRunningEditor()
                   else root.openRunningEditor()
                 }
               }
 
               Button {
+                visible: !clockify.readOnly
                 text: "Split"
                 iconText: "󰤘"
                 bordered: true
@@ -688,6 +902,7 @@ Panel {
               }
 
               Button {
+                visible: !clockify.readOnly
                 text: root.confirmDiscard ? "Confirm" : "Discard"
                 iconText: "󰆴"
                 bordered: true
@@ -706,8 +921,6 @@ Panel {
                 }
               }
 
-              Item { Layout.fillWidth: true }
-
               PanelActionButton {
                 visible: clockify.pomodoroRunning
                 iconText: "󰒭"
@@ -720,7 +933,8 @@ Panel {
 
             // Inline Running Timer Editor
             BorderSurface {
-              visible: root.editRunningOpen
+              id: runEditCard
+              visible: root.editRunningOpen && !clockify.readOnly
               width: parent.width
               implicitHeight: runEditCol.implicitHeight + Style.space(16)
               radius: Style.cornerRadius
@@ -747,7 +961,7 @@ Panel {
                   foreground: root.foreground
                   font.family: root.fontFamily
                   onTextChanged: root.runEditDesc = text
-                  Keys.onEscapePressed: focus = false
+                  Keys.onEscapePressed: root.releaseInput()
                 }
 
                 BoundedSearchableDropdown {
@@ -790,20 +1004,16 @@ Panel {
                   values: root.runEditTagIds
                   foreground: root.foreground
                   fontFamily: root.fontFamily
-                  onChanged: function(vals) {
-                    var clean = Model.toArray(vals)
-                    root.runEditTagIds = clean
-                    root.draftTagIds = clean
-                    if (tagsMulti) tagsMulti.values = clean.slice()
-                    clockify.saveConfig({ tags: clean })
-                  }
+                  onChanged: function(vals) { root.runEditTagIds = Model.toArray(vals) }
                 }
 
-                RowLayout {
+                Flow {
                   width: parent.width
                   spacing: Style.space(4)
 
                   Text {
+                    height: runEditStartField.height
+                    verticalAlignment: Text.AlignVCenter
                     textFormat: Text.PlainText
                     text: "Start:"
                     color: root.dim
@@ -813,7 +1023,7 @@ Panel {
 
                   TimeSpinField {
                     id: runEditStartField
-                    Layout.preferredWidth: Style.space(98)
+                    width: Style.space(98)
                     stepMinutes: clockify.timeStepMinutes
                     placeholderText: "HH:MM"
                     foreground: root.foreground
@@ -829,6 +1039,8 @@ Panel {
                   }
 
                   Text {
+                    height: runEditStartField.height
+                    verticalAlignment: Text.AlignVCenter
                     textFormat: Text.PlainText
                     text: "Elapsed:"
                     color: root.dim
@@ -888,11 +1100,9 @@ Panel {
                     fontSize: Style.font.caption
                     onClicked: root.resetRunningAdjust()
                   }
-
-                  Item { Layout.fillWidth: true }
                 }
 
-                RowLayout {
+                Flow {
                   width: parent.width
                   spacing: Style.space(6)
 
@@ -917,20 +1127,17 @@ Panel {
                     fontSize: Style.font.caption
                     onClicked: {
                       var boundId = root.editRunningId
-                      root.editRunningOpen = false
-                      root.editRunningId = ""
+                      root.closeRunningEditor()
                       clockify.stopAt(clockify.timeStepMinutes, "", boundId)
                     }
                   }
-
-                  Item { Layout.fillWidth: true }
 
                   Button {
                     text: "Cancel"
                     bordered: true
                     foreground: root.dim
                     fontFamily: root.fontFamily
-                    onClicked: root.editRunningOpen = false
+                    onClicked: root.closeRunningEditor()
                   }
 
                   Button {
@@ -957,6 +1164,44 @@ Panel {
             font.family: root.fontFamily
             font.pixelSize: Style.font.bodySmall
             wrapMode: Text.WordWrap
+          }
+
+          // Read-only Desktop session: shown on every tab, with the way out.
+          Rectangle {
+            visible: clockify.configured && clockify.readOnly
+            width: parent.width
+            implicitHeight: readOnlyRow.implicitHeight + Style.space(12)
+            radius: Style.cornerRadius
+            color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.10)
+            border.width: 1
+            border.color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.45)
+
+            RowLayout {
+              id: readOnlyRow
+              anchors.fill: parent
+              anchors.margins: Style.space(6)
+              spacing: Style.space(6)
+
+              Text {
+                Layout.fillWidth: true
+                textFormat: Text.PlainText
+                text: strings.t("readOnly.notice")
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.WordWrap
+              }
+
+              Button {
+                text: strings.t("readOnly.addKey")
+                iconText: "󰌆"
+                bordered: true
+                foreground: root.accent
+                fontFamily: root.fontFamily
+                fontSize: Style.font.caption
+                onClicked: root.openKeySettings()
+              }
+            }
           }
 
           // Queued changes set aside by an interrupted account change: the user decides.
@@ -1142,7 +1387,7 @@ Panel {
                 foreground: root.foreground
                 enabled: !clockify.actionBusy
                 onAccepted: root.commitKey()
-                Keys.onEscapePressed: focus = false
+                Keys.onEscapePressed: root.releaseInput()
               }
 
               Button {
@@ -1156,7 +1401,7 @@ Panel {
               }
             }
 
-            RowLayout {
+            Flow {
               width: parent.width
               spacing: Style.space(8)
 
@@ -1213,7 +1458,7 @@ Panel {
           }
 
           // ---------------------------------------------------------- main tabs
-          ButtonGroup {
+          ChoiceFlow {
             visible: clockify.configured
             value: root.activeTab
             foreground: root.foreground
@@ -1221,19 +1466,12 @@ Panel {
             accent: root.accent
             fontFamily: root.fontFamily
             options: [
-              { value: "tracker", label: "Tracker", icon: "󱎫" },
-              { value: "history", label: "Dashboard", icon: "󰋚" },
-              { value: "manage", label: "Manage", icon: "󰉋" },
-              { value: "settings", label: "Settings", icon: "󰒓" }
+              { value: "tracker", label: strings.t("tabs.tracker"), icon: "󱎫" },
+              { value: "history", label: strings.t("tabs.history"), icon: "󰋚" },
+              { value: "manage", label: strings.t("tabs.manage"), icon: "󰉋" },
+              { value: "settings", label: strings.t("tabs.settings"), icon: "󰒓" }
             ]
-            onChanged: function(val) {
-              root.activeTab = val
-              if (val === "history") {
-                clockify.refreshIfStale(false, 1800000)
-              } else if (val === "manage") {
-                clockify.refreshIfStale(true, 1800000)
-              }
-            }
+            onChanged: function(val) { root.selectTab(val) }
           }
 
           PanelSeparator {
@@ -1247,11 +1485,12 @@ Panel {
             width: parent.width
             spacing: Style.space(8)
 
-            RowLayout {
+            // A read-only session has nothing to start or log, so the timesheet is all there is here.
+            Column {
+              visible: !clockify.readOnly
               width: parent.width
-              spacing: Style.space(8)
 
-              ButtonGroup {
+              ChoiceFlow {
                 value: root.trackerMode
                 foreground: root.foreground
                 background: Commons.Color.popups.background
@@ -1264,13 +1503,11 @@ Panel {
                 ]
                 onChanged: function(val) { root.trackerMode = val }
               }
-
-              Item { Layout.fillWidth: true }
             }
 
             // Timer & Manual Entry form
             Column {
-              visible: root.trackerMode !== "timesheet"
+              visible: root.trackerMode !== "timesheet" && !clockify.readOnly
               width: parent.width
               spacing: Style.space(8)
 
@@ -1286,13 +1523,13 @@ Panel {
                 enabled: !clockify.actionBusy
                 onTextChanged: root.draftDescription = text
                 onAccepted: {
-                  focus = false
+                  root.releaseInput()
                   if (root.trackerMode === "timer") {
                     clockify.start(root.draftDescription, root.draftProjectId, root.draftTaskId, root.draftTagIds, root.draftBillable)
                     root.clearDraftDescription()
                   }
                 }
-                Keys.onEscapePressed: focus = false
+                Keys.onEscapePressed: root.releaseInput()
               }
 
               BoundedSearchableDropdown {
@@ -1342,42 +1579,19 @@ Panel {
                 values: root.draftTagIds
                 foreground: root.foreground
                 fontFamily: root.fontFamily
-                onChanged: function(vals) {
-                  var clean = Model.toArray(vals)
-                  root.draftTagIds = clean
-                  clockify.saveConfig({ tags: clean })
-                  if (
-                    clockify.timing &&
-                    clockify.running &&
-                    root.trackerMode === "timer" &&
-                    root.draftDescription === "" &&
-                    String(clockify.running.projectId || "") === root.draftProjectId &&
-                    String(clockify.running.taskId || "") === root.draftTaskId
-                  ) {
-                    root.runEditTagIds = clean
-                    if (runEditTagsMulti) runEditTagsMulti.values = clean.slice()
-                    clockify.updateRunning(
-                      String(clockify.running.description || ""),
-                      String(clockify.running.projectId || ""),
-                      String(clockify.running.taskId || ""),
-                      clean,
-                      clockify.running.billable === true,
-                      0,
-                      ""
-                    )
-                  }
-                }
+                onPopupOpenChanged: root.tagsBoundId = popupOpen ? root.liveTagTargetId() : ""
+                onChanged: function(vals) { root.applyTrackerTags(vals) }
               }
 
               // Manual Date & Time Inputs with Up/Down Steppers & Round
-              RowLayout {
+              Flow {
                 visible: root.trackerMode === "manual"
                 width: parent.width
                 spacing: Style.space(5)
 
                 DateSpinField {
                   id: manualDateField
-                  Layout.fillWidth: true
+                  width: Math.max(Style.space(140), Math.floor(parent.width - manualTimes.width - parent.spacing))
                   text: root.manualDate
                   placeholderText: "today / YYYY-MM-DD"
                   foreground: root.foreground
@@ -1386,45 +1600,51 @@ Panel {
                   onTextChanged: root.manualDate = text
                 }
 
-                TimeSpinField {
-                  id: manualStartField
-                  Layout.preferredWidth: Style.space(98)
-                  stepMinutes: clockify.timeStepMinutes
-                  text: root.manualStart
-                  placeholderText: "09:00"
-                  foreground: root.foreground
-                  accent: root.accent
-                  fontFamily: root.fontFamily
-                  onTextChanged: root.manualStart = text
-                }
+                Row {
+                  id: manualTimes
+                  spacing: Style.space(5)
 
-                Text {
-                  textFormat: Text.PlainText
-                  text: "→"
-                  color: root.dim
-                  font.family: root.fontFamily
-                }
+                  TimeSpinField {
+                    id: manualStartField
+                    width: Style.space(98)
+                    stepMinutes: clockify.timeStepMinutes
+                    text: root.manualStart
+                    placeholderText: "09:00"
+                    foreground: root.foreground
+                    accent: root.accent
+                    fontFamily: root.fontFamily
+                    onTextChanged: root.manualStart = text
+                  }
 
-                TimeSpinField {
-                  id: manualEndField
-                  Layout.preferredWidth: Style.space(98)
-                  stepMinutes: clockify.timeStepMinutes
-                  text: root.manualEnd
-                  placeholderText: "10:30"
-                  foreground: root.foreground
-                  accent: root.accent
-                  fontFamily: root.fontFamily
-                  onTextChanged: root.manualEnd = text
-                }
+                  Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    textFormat: Text.PlainText
+                    text: "→"
+                    color: root.dim
+                    font.family: root.fontFamily
+                  }
 
-                PanelActionButton {
-                  iconText: "󰑎"
-                  tooltipText: "Round start/end to nearest " + clockify.timeStepMinutes + " min"
-                  foreground: root.accent
-                  fontFamily: root.fontFamily
-                  onClicked: {
-                    manualStartField.text = Model.roundTimeHhMm(manualStartField.text, clockify.timeStepMinutes, clock.date)
-                    manualEndField.text = Model.roundTimeHhMm(manualEndField.text, clockify.timeStepMinutes, clock.date)
+                  TimeSpinField {
+                    id: manualEndField
+                    width: Style.space(98)
+                    stepMinutes: clockify.timeStepMinutes
+                    text: root.manualEnd
+                    placeholderText: "10:30"
+                    foreground: root.foreground
+                    accent: root.accent
+                    fontFamily: root.fontFamily
+                    onTextChanged: root.manualEnd = text
+                  }
+
+                  PanelActionButton {
+                    iconText: "󰑎"
+                    tooltipText: "Round start/end to nearest " + clockify.timeStepMinutes + " min"
+                    foreground: root.accent
+                    fontFamily: root.fontFamily
+                    onClicked: {
+                      manualStartField.text = Model.roundTimeHhMm(manualStartField.text, clockify.timeStepMinutes, clock.date)
+                      manualEndField.text = Model.roundTimeHhMm(manualEndField.text, clockify.timeStepMinutes, clock.date)
+                    }
                   }
                 }
               }
@@ -1478,7 +1698,7 @@ Panel {
 
             // Weekly Timesheet Grid (Tracker -> Timesheet mode)
             Column {
-              visible: root.trackerMode === "timesheet"
+              visible: root.trackerMode === "timesheet" || clockify.readOnly
               width: parent.width
               spacing: Style.space(6)
 
@@ -1628,7 +1848,7 @@ Panel {
                         readonly property int cellSec: tsRow.modelData.daySeconds[index] || 0
                         Layout.preferredWidth: Style.space(34)
                         implicitHeight: Style.space(22)
-                        radius: 4
+                        radius: Math.min(Style.cornerRadius, height / 2)
                         color: tsCellMouse.containsMouse
                           ? Style.hoverFillFor(root.accent, root.accent)
                           : (cellSec > 0 ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.14) : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.04))
@@ -1637,7 +1857,7 @@ Panel {
                         Text {
                           anchors.centerIn: parent
                           textFormat: Text.PlainText
-                          text: tsCell.cellSec > 0 ? Model.formatCompactDuration(tsCell.cellSec) : "+"
+                          text: tsCell.cellSec > 0 ? Model.formatCompactDuration(tsCell.cellSec) : (clockify.readOnly ? "" : "+")
                           color: tsCell.cellSec > 0 ? root.foreground : root.dim
                           font.family: root.fontFamily
                           font.pixelSize: Math.max(8, Style.font.caption - 1)
@@ -1648,13 +1868,15 @@ Panel {
                           id: tsCellMouse
                           anchors.fill: parent
                           hoverEnabled: true
-                          cursorShape: Qt.PointingHandCursor
+                          cursorShape: clockify.readOnly ? Qt.ArrowCursor : Qt.PointingHandCursor
                           onClicked: root.openTimesheetCellLog(tsRow.modelData, tsCell.modelData)
                         }
 
                         PanelToolTip {
                           visible: tsCellMouse.containsMouse
-                          text: Model.neutralizeMarkup(tsRow.modelData.projectName + " · " + tsCell.modelData.shortLabel + " " + tsCell.modelData.dayNum + " (click to log)")
+                          // The project name goes in last: %1 or %2 inside it must not be filled in.
+                          text: Model.neutralizeMarkup(strings.t(clockify.readOnly ? "timesheet.cellTip" : "timesheet.cellLogTip")
+                            .arg(tsCell.modelData.shortLabel).arg(tsCell.modelData.dayNum).arg(tsRow.modelData.projectName))
                           fontFamily: root.fontFamily
                         }
                       }
@@ -1754,7 +1976,7 @@ Panel {
             spacing: Style.space(8)
 
             // Period Selector Pills
-            ButtonGroup {
+            ChoiceFlow {
               value: root.periodMode
               foreground: root.foreground
               background: Commons.Color.popups.background
@@ -1813,7 +2035,7 @@ Panel {
                 Text {
                   width: parent.width
                   textFormat: Text.PlainText
-                  text: root.periodBounds.subtitle
+                  text: root.periodSubtitle
                   color: root.dim
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
@@ -1912,14 +2134,16 @@ Panel {
             }
 
             // Custom Date Range Picker
-            RowLayout {
+            Flow {
+              id: customRange
+              readonly property real fieldWidth: Math.max(Style.space(140), Math.floor((width - customArrow.width - customFetch.width - 3 * spacing) / 2))
               visible: root.periodMode === "custom"
               width: parent.width
               spacing: Style.space(6)
 
               DateSpinField {
                 id: customFromField
-                Layout.fillWidth: true
+                width: customRange.fieldWidth
                 text: root.customFrom
                 placeholderText: "From YYYY-MM-DD"
                 foreground: root.foreground
@@ -1929,6 +2153,9 @@ Panel {
               }
 
               Text {
+                id: customArrow
+                height: customFromField.height
+                verticalAlignment: Text.AlignVCenter
                 textFormat: Text.PlainText
                 text: "→"
                 color: root.dim
@@ -1937,7 +2164,7 @@ Panel {
 
               DateSpinField {
                 id: customToField
-                Layout.fillWidth: true
+                width: customRange.fieldWidth
                 text: root.customTo
                 placeholderText: "To YYYY-MM-DD"
                 foreground: root.foreground
@@ -1947,6 +2174,7 @@ Panel {
               }
 
               Button {
+                id: customFetch
                 text: "Fetch"
                 iconText: "󰑐"
                 bordered: true
@@ -1971,7 +2199,7 @@ Panel {
                 foreground: root.foreground
                 font.family: root.fontFamily
                 onTextChanged: root.historyQuery = text
-                Keys.onEscapePressed: focus = false
+                Keys.onEscapePressed: root.releaseInput()
               }
 
               Button {
@@ -2066,7 +2294,7 @@ Panel {
                   onChanged: function(val) { root.filterTagId = val }
                 }
 
-                ButtonGroup {
+                ChoiceFlow {
                   value: root.filterBillable
                   foreground: root.foreground
                   background: Commons.Color.popups.background
@@ -2277,7 +2505,7 @@ Panel {
                 anchors.margins: Style.space(7)
                 spacing: Style.space(8)
 
-                ButtonGroup {
+                ChoiceFlow {
                   value: root.breakdownMode
                   foreground: root.foreground
                   background: Commons.Color.popups.background
@@ -2500,7 +2728,7 @@ Panel {
                           visible: entryRow.isGroupRow
                           implicitWidth: grpBadgeTxt.implicitWidth + Style.space(8)
                           implicitHeight: grpBadgeTxt.implicitHeight + Style.space(2)
-                          radius: 4
+                          radius: Math.min(Style.cornerRadius, height / 2)
                           color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.18)
                           borderSpec: Border.controlSpec("normal", root.accent, root.accent)
 
@@ -2560,11 +2788,12 @@ Panel {
                         }
 
                         PanelActionButton {
+                          visible: !clockify.readOnly
                           iconText: "󰐊"
                           tooltipText: "Continue timer"
                           foreground: root.accent
                           fontFamily: root.fontFamily
-                          enabled: !clockify.actionBusy
+                          enabled: !clockify.actionBusy && root.entryEditors === 0
                           onClicked: clockify.continueEntry(entryRow.targetEntry.id)
                         }
 
@@ -2578,36 +2807,36 @@ Panel {
                         }
 
                         PanelActionButton {
-                          visible: !entryRow.isGroupRow
+                          visible: !entryRow.isGroupRow && !clockify.readOnly
                           iconText: "󰏫"
                           tooltipText: entryRow.isEditing ? "Close editor" : "Edit entry"
                           foreground: root.foreground
                           fontFamily: root.fontFamily
                           enabled: !clockify.actionBusy && !entryRow.targetEntry.isLocked
                           onClicked: {
-                            if (entryRow.isEditing) root.editingEntryId = ""
+                            if (entryRow.isEditing) root.closeEntryEditor()
                             else root.openEntryEditor(entryRow.targetEntry)
                           }
                         }
 
                         PanelActionButton {
-                          visible: !entryRow.isGroupRow
+                          visible: !entryRow.isGroupRow && !clockify.readOnly
                           iconText: "󰆏"
                           tooltipText: "Duplicate entry"
                           foreground: root.foreground
                           fontFamily: root.fontFamily
-                          enabled: !clockify.actionBusy
+                          enabled: !clockify.actionBusy && root.entryEditors === 0
                           onClicked: clockify.duplicateEntry(entryRow.targetEntry.id)
                         }
 
                         PanelActionButton {
-                          visible: !entryRow.isGroupRow
+                          visible: !entryRow.isGroupRow && !clockify.readOnly
                           iconText: root.confirmDeleteId === String(entryRow.targetEntry.id) ? "󰄬" : "󰆴"
                           tooltipText: root.confirmDeleteId === String(entryRow.targetEntry.id) ? "Click again to confirm delete" : "Delete entry"
                           foreground: root.confirmDeleteId === String(entryRow.targetEntry.id) ? root.urgent : root.dim
                           hoverColor: root.urgent
                           fontFamily: root.fontFamily
-                          enabled: !clockify.actionBusy && !entryRow.targetEntry.isLocked
+                          enabled: !clockify.actionBusy && root.entryEditors === 0 && !entryRow.targetEntry.isLocked
                           onClicked: {
                             var eid = String(entryRow.targetEntry.id)
                             if (root.confirmDeleteId !== eid) {
@@ -2671,33 +2900,36 @@ Panel {
                                 }
 
                                 PanelActionButton {
+                                  visible: !clockify.readOnly
                                   iconText: "󰏫"
                                   tooltipText: childRow.childEditing ? "Close editor" : "Edit entry"
                                   foreground: root.foreground
                                   fontFamily: root.fontFamily
                                   enabled: !clockify.actionBusy && !childRow.modelData.isLocked
                                   onClicked: {
-                                    if (childRow.childEditing) root.editingEntryId = ""
+                                    if (childRow.childEditing) root.closeEntryEditor()
                                     else root.openEntryEditor(childRow.modelData)
                                   }
                                 }
 
                                 PanelActionButton {
+                                  visible: !clockify.readOnly
                                   iconText: "󰆏"
                                   tooltipText: "Duplicate entry"
                                   foreground: root.foreground
                                   fontFamily: root.fontFamily
-                                  enabled: !clockify.actionBusy
+                                  enabled: !clockify.actionBusy && root.entryEditors === 0
                                   onClicked: clockify.duplicateEntry(childRow.modelData.id)
                                 }
 
                                 PanelActionButton {
+                                  visible: !clockify.readOnly
                                   iconText: root.confirmDeleteId === String(childRow.modelData.id) ? "󰄬" : "󰆴"
                                   tooltipText: root.confirmDeleteId === String(childRow.modelData.id) ? "Click again to confirm delete" : "Delete entry"
                                   foreground: root.confirmDeleteId === String(childRow.modelData.id) ? root.urgent : root.dim
                                   hoverColor: root.urgent
                                   fontFamily: root.fontFamily
-                                  enabled: !clockify.actionBusy && !childRow.modelData.isLocked
+                                  enabled: !clockify.actionBusy && root.entryEditors === 0 && !childRow.modelData.isLocked
                                   onClicked: {
                                     var ceid = String(childRow.modelData.id)
                                     if (root.confirmDeleteId !== ceid) {
@@ -2752,7 +2984,7 @@ Panel {
             width: parent.width
             spacing: Style.space(10)
 
-            ButtonGroup {
+            ChoiceFlow {
               value: root.manageTab
               foreground: root.foreground
               background: Commons.Color.popups.background
@@ -2778,7 +3010,7 @@ Panel {
               foreground: root.foreground
               font.family: root.fontFamily
               onTextChanged: root.manageSearch = text
-              Keys.onEscapePressed: focus = false
+              Keys.onEscapePressed: root.releaseInput()
             }
 
             // --- Create & Manage Projects ---
@@ -2789,17 +3021,19 @@ Panel {
 
               BoundedTextField {
                 id: newProjectNameField
+                visible: !clockify.readOnly
                 maximumLength: 250
                 width: parent.width
                 placeholderText: "New project name"
                 foreground: root.foreground
                 font.family: root.fontFamily
                 onTextChanged: root.newProjectName = text
-                Keys.onEscapePressed: focus = false
+                Keys.onEscapePressed: root.releaseInput()
               }
 
               Dropdown {
                 id: newProjectClientDropdown
+                visible: !clockify.readOnly
                 width: parent.width
                 showLabel: false
                 options: Model.clientOptions(clockify.clients, root.newProjectClientId)
@@ -2810,6 +3044,7 @@ Panel {
               }
 
               Flow {
+                visible: !clockify.readOnly
                 width: parent.width
                 spacing: Style.space(6)
                 Repeater {
@@ -2832,6 +3067,7 @@ Panel {
               }
 
               RowLayout {
+                visible: !clockify.readOnly
                 width: parent.width
                 spacing: Style.space(8)
 
@@ -2870,7 +3106,7 @@ Panel {
                 }
               }
 
-              PanelSeparator { foreground: root.foreground }
+              PanelSeparator { visible: !clockify.readOnly; foreground: root.foreground }
 
               Repeater {
                 model: clockify.projects
@@ -2903,6 +3139,7 @@ Panel {
                     font.pixelSize: Style.font.caption
                   }
                   PanelActionButton {
+                    visible: !clockify.readOnly
                     iconText: "󰐊"
                     tooltipText: "Start timer on this project"
                     foreground: root.accent
@@ -2926,6 +3163,7 @@ Panel {
                     }
                   }
                   PanelActionButton {
+                    visible: !clockify.readOnly
                     property string archKey: "arch_proj_" + modelData.id
                     iconText: root.confirmManageActionKey === archKey ? "󰄬" : "󰀼"
                     tooltipText: root.confirmManageActionKey === archKey ? "Click again to archive project" : "Archive project"
@@ -2942,6 +3180,7 @@ Panel {
                     }
                   }
                   PanelActionButton {
+                    visible: !clockify.readOnly
                     property string delKey: "del_proj_" + modelData.id
                     iconText: root.confirmManageActionKey === delKey ? "󰄬" : "󰆴"
                     tooltipText: root.confirmManageActionKey === delKey ? "Click again to delete project" : "Delete project"
@@ -2982,6 +3221,7 @@ Panel {
               }
 
               RowLayout {
+                visible: !clockify.readOnly
                 width: parent.width
                 spacing: Style.space(8)
 
@@ -2993,7 +3233,7 @@ Panel {
                   foreground: root.foreground
                   font.family: root.fontFamily
                   onTextChanged: root.newTaskName = text
-                  Keys.onEscapePressed: focus = false
+                  Keys.onEscapePressed: root.releaseInput()
                 }
 
                 Button {
@@ -3033,7 +3273,7 @@ Panel {
                   }
 
                   PanelActionButton {
-                    visible: root.newTaskProjectId !== ""
+                    visible: root.newTaskProjectId !== "" && !clockify.readOnly
                     iconText: "󰐊"
                     tooltipText: "Start timer on this task"
                     foreground: root.accent
@@ -3043,7 +3283,7 @@ Panel {
                   }
 
                   PanelActionButton {
-                    visible: root.newTaskProjectId !== ""
+                    visible: root.newTaskProjectId !== "" && !clockify.readOnly
                     iconText: "󰄬"
                     tooltipText: "Mark task Done"
                     foreground: root.dim
@@ -3054,7 +3294,7 @@ Panel {
                   }
 
                   PanelActionButton {
-                    visible: root.newTaskProjectId !== ""
+                    visible: root.newTaskProjectId !== "" && !clockify.readOnly
                     property string delKey: "del_task_" + modelData.value
                     iconText: root.confirmManageActionKey === delKey ? "󰄬" : "󰆴"
                     tooltipText: root.confirmManageActionKey === delKey ? "Click again to delete task" : "Delete task"
@@ -3082,6 +3322,7 @@ Panel {
               spacing: Style.space(8)
 
               RowLayout {
+                visible: !clockify.readOnly
                 width: parent.width
                 spacing: Style.space(8)
 
@@ -3093,7 +3334,7 @@ Panel {
                   foreground: root.foreground
                   font.family: root.fontFamily
                   onTextChanged: root.newTagName = text
-                  Keys.onEscapePressed: focus = false
+                  Keys.onEscapePressed: root.releaseInput()
                 }
 
                 Button {
@@ -3140,6 +3381,7 @@ Panel {
                       }
 
                       PanelActionButton {
+                        visible: !clockify.readOnly
                         size: Style.space(16)
                         fontSize: Math.max(9, Style.font.caption)
                         iconText: root.confirmManageActionKey === delKey ? "󰄬" : "󰅖"
@@ -3170,6 +3412,7 @@ Panel {
               spacing: Style.space(8)
 
               RowLayout {
+                visible: !clockify.readOnly
                 width: parent.width
                 spacing: Style.space(8)
 
@@ -3181,7 +3424,7 @@ Panel {
                   foreground: root.foreground
                   font.family: root.fontFamily
                   onTextChanged: root.newClientName = text
-                  Keys.onEscapePressed: focus = false
+                  Keys.onEscapePressed: root.releaseInput()
                 }
 
                 Button {
@@ -3228,6 +3471,7 @@ Panel {
                   }
 
                   PanelActionButton {
+                    visible: !clockify.readOnly
                     property string delKey: "del_client_" + modelData.id
                     iconText: root.confirmManageActionKey === delKey ? "󰄬" : "󰆴"
                     tooltipText: root.confirmManageActionKey === delKey ? "Click again to delete client" : "Delete client"
@@ -3251,6 +3495,7 @@ Panel {
 
           // ========================================================== TAB 4: SETTINGS
           Column {
+            id: settingsColumn
             visible: clockify.configured && root.activeTab === "settings"
             width: parent.width
             spacing: Style.space(10)
@@ -3286,7 +3531,7 @@ Panel {
               fontFamily: root.fontFamily
             }
 
-            ButtonGroup {
+            ChoiceFlow {
               value: clockify.panelWidth + "x" + clockify.panelHeight
               foreground: root.foreground
               background: Commons.Color.popups.background
@@ -3316,7 +3561,9 @@ Panel {
               spacing: Style.space(10)
 
               BoundedNumberField {
+                id: panelWidthField
                 label: "Width (px)"
+                Keys.onEscapePressed: root.releaseInput()
                 value: clockify.panelWidth
                 from: 380
                 to: 1000
@@ -3331,7 +3578,9 @@ Panel {
               }
 
               BoundedNumberField {
+                id: panelHeightField
                 label: "Max height (px)"
+                Keys.onEscapePressed: root.releaseInput()
                 value: clockify.panelHeight
                 from: 420
                 to: 1200
@@ -3373,7 +3622,9 @@ Panel {
               spacing: Style.space(8)
 
               BoundedNumberField {
+                id: timeStepField
                 label: "Arrow time step (min)"
+                Keys.onEscapePressed: root.releaseInput()
                 value: clockify.timeStepMinutes
                 from: 1
                 to: 60
@@ -3389,6 +3640,7 @@ Panel {
 
               Column {
                 Layout.fillWidth: true
+                Layout.preferredWidth: 0
                 spacing: Style.spacing.md
 
                 Text {
@@ -3399,7 +3651,7 @@ Panel {
                   font.pixelSize: Style.font.bodySmall
                 }
 
-                ButtonGroup {
+                ChoiceFlow {
                   value: String(clockify.timeStepMinutes)
                   foreground: root.foreground
                   background: Commons.Color.popups.background
@@ -3427,7 +3679,9 @@ Panel {
               spacing: Style.space(8)
 
               BoundedNumberField {
+                id: quickStepField
                 label: "Second adjust step (min)"
+                Keys.onEscapePressed: root.releaseInput()
                 value: clockify.quickStepMinutes
                 from: 1
                 to: 60
@@ -3443,6 +3697,7 @@ Panel {
 
               Column {
                 Layout.fillWidth: true
+                Layout.preferredWidth: 0
                 spacing: Style.spacing.md
 
                 Text {
@@ -3453,7 +3708,7 @@ Panel {
                   font.pixelSize: Style.font.bodySmall
                 }
 
-                ButtonGroup {
+                ChoiceFlow {
                   value: String(clockify.quickStepMinutes)
                   foreground: root.foreground
                   background: Commons.Color.popups.background
@@ -3486,7 +3741,7 @@ Panel {
               wrapMode: Text.WordWrap
             }
 
-            ButtonGroup {
+            ChoiceFlow {
               value: clockify.durationFormat
               foreground: root.foreground
               background: Commons.Color.popups.background
@@ -3509,11 +3764,14 @@ Panel {
               spacing: Style.space(10)
 
               BoundedNumberField {
+                id: dailyTargetField
                 label: "Daily target (hrs)"
-                value: Math.round(clockify.dailyTargetHours)
+                Keys.onEscapePressed: root.releaseInput()
+                decimals: 2
+                value: clockify.dailyTargetHours
                 from: 0
                 to: 24
-                stepSize: 1
+                stepSize: 0.25
                 foreground: root.foreground
                 accent: root.accent
                 fontFamily: root.fontFamily
@@ -3524,11 +3782,14 @@ Panel {
               }
 
               BoundedNumberField {
+                id: weeklyTargetField
                 label: "Weekly target (hrs)"
-                value: Math.round(clockify.weeklyTargetHours)
+                Keys.onEscapePressed: root.releaseInput()
+                decimals: 2
+                value: clockify.weeklyTargetHours
                 from: 0
                 to: 168
-                stepSize: 2
+                stepSize: 0.5
                 foreground: root.foreground
                 accent: root.accent
                 fontFamily: root.fontFamily
@@ -3560,12 +3821,29 @@ Panel {
               fontFamily: root.fontFamily
             }
 
+            Toggle {
+              width: parent.width
+              label: strings.t("settings.pomodoroEnable")
+              description: strings.t("settings.pomodoroEnableHint")
+              checked: clockify.pomodoroEnabled
+              foreground: root.foreground
+              accent: root.accent
+              fontFamily: root.fontFamily
+              onClicked: {
+                clockify.pomodoroEnabled = !clockify.pomodoroEnabled
+                clockify.saveConfig({ pomodoro: clockify.pomodoroEnabled })
+              }
+            }
+
             RowLayout {
+              visible: clockify.pomodoroEnabled
               width: parent.width
               spacing: Style.space(10)
 
               BoundedNumberField {
+                id: pomodoroWorkField
                 label: "Work (min)"
+                Keys.onEscapePressed: root.releaseInput()
                 value: clockify.pomodoroWorkMin
                 from: 1
                 to: 180
@@ -3579,7 +3857,9 @@ Panel {
               }
 
               BoundedNumberField {
+                id: pomodoroBreakField
                 label: "Break (min)"
+                Keys.onEscapePressed: root.releaseInput()
                 value: clockify.pomodoroBreakMin
                 from: 1
                 to: 60
@@ -3592,7 +3872,12 @@ Panel {
                 }
               }
 
-              Item { Layout.fillWidth: true }
+            }
+
+            Flow {
+              visible: clockify.pomodoroEnabled
+              width: parent.width
+              spacing: Style.space(8)
 
               Button {
                 text: clockify.pomodoroRunning ? "Stop Pomodoro" : "Start Pomodoro"
@@ -3600,7 +3885,6 @@ Panel {
                 bordered: true
                 foreground: clockify.pomodoroRunning ? root.urgent : root.accent
                 fontFamily: root.fontFamily
-                Layout.alignment: Qt.AlignBottom
                 onClicked: {
                   if (clockify.pomodoroRunning) clockify.stopPomodoro()
                   else clockify.startPomodoro()
@@ -3614,12 +3898,12 @@ Panel {
                 bordered: true
                 foreground: root.foreground
                 fontFamily: root.fontFamily
-                Layout.alignment: Qt.AlignBottom
                 onClicked: clockify.skipPomodoroPhase()
               }
             }
 
             Toggle {
+              visible: clockify.pomodoroEnabled
               width: parent.width
               label: "Auto-sync timer with Pomodoro"
               description: "Start your default timer on focus start and stop it on break"
@@ -3672,7 +3956,9 @@ Panel {
               spacing: Style.space(10)
 
               BoundedNumberField {
+                id: idleRemindField
                 label: "Remind every (min)"
+                Keys.onEscapePressed: root.releaseInput()
                 value: clockify.idleRemindMin
                 from: 5
                 to: 480
@@ -3687,7 +3973,9 @@ Panel {
               }
 
               BoundedNumberField {
+                id: idleStopField
                 label: "Auto-stop after (min)"
+                Keys.onEscapePressed: root.releaseInput()
                 value: clockify.idleStopMin
                 from: 15
                 to: 1440
@@ -3708,7 +3996,7 @@ Panel {
               fontFamily: root.fontFamily
             }
 
-            ButtonGroup {
+            ChoiceFlow {
               value: clockify.weekStart
               foreground: root.foreground
               background: Commons.Color.popups.background
@@ -3748,7 +4036,7 @@ Panel {
                 foreground: root.foreground
                 enabled: !clockify.actionBusy
                 onAccepted: root.commitSettingsKey()
-                Keys.onEscapePressed: focus = false
+                Keys.onEscapePressed: root.releaseInput()
               }
 
               Button {
@@ -3781,7 +4069,9 @@ Panel {
                 spacing: Style.space(10)
 
                 BoundedNumberField {
+                  id: refreshPerHourField
                   label: "Auto-refresh / hr"
+                  Keys.onEscapePressed: root.releaseInput()
                   value: clockify.refreshRequestsPerHour
                   from: 0
                   to: 60
@@ -3796,10 +4086,12 @@ Panel {
                 }
 
                 BoundedNumberField {
+                  id: hourlyLimitField
                   label: "Hourly API limit"
+                  Keys.onEscapePressed: root.releaseInput()
                   value: clockify.hourlyRequestLimit
                   from: 0
-                  to: 500
+                  to: 5000
                   stepSize: 5
                   foreground: root.foreground
                   accent: root.accent
@@ -3843,7 +4135,7 @@ Panel {
               }
             }
 
-            RowLayout {
+            Flow {
               width: parent.width
               spacing: Style.space(8)
 
@@ -3932,7 +4224,7 @@ Panel {
               tooltipText: "Settings & Workspace"
               foreground: root.activeTab === "settings" ? root.accent : root.foreground
               fontFamily: root.fontFamily
-              onClicked: root.activeTab = root.activeTab === "settings" ? "tracker" : "settings"
+              onClicked: root.selectTab(root.activeTab === "settings" ? "tracker" : "settings")
             }
           }
         }
@@ -3947,7 +4239,24 @@ Panel {
       width: parent ? parent.width : Style.space(420)
       spacing: Style.space(6)
 
+      readonly property bool inputFocused: (
+        entryDescField.activeFocus ||
+        entryDateField.inputFocused ||
+        entryStartField.inputFocused ||
+        entryEndField.inputFocused ||
+        entryProjectDropdown.popupOpen ||
+        entryTaskDropdown.popupOpen ||
+        entryTagsMulti.popupOpen
+      )
+      onInputFocusedChanged: root.entryEditorFocused = inputFocused
+      Component.onCompleted: root.entryEditors += 1
+      Component.onDestruction: {
+        root.entryEditorFocused = false
+        root.entryEditors -= 1
+      }
+
       BoundedTextField {
+        id: entryDescField
         maximumLength: 5000
         width: parent.width
         text: root.entryEditDesc
@@ -3955,10 +4264,11 @@ Panel {
         foreground: root.foreground
         font.family: root.fontFamily
         onTextChanged: root.entryEditDesc = text
-        Keys.onEscapePressed: root.editingEntryId = ""
+        Keys.onEscapePressed: root.closeEntryEditor()
       }
 
       BoundedSearchableDropdown {
+        id: entryProjectDropdown
         width: parent.width
         showLabel: false
         placeholderText: "Filter projects"
@@ -3974,6 +4284,7 @@ Panel {
       }
 
       BoundedSearchableDropdown {
+        id: entryTaskDropdown
         width: parent.width
         visible: root.entryEditProjectId !== ""
         showLabel: false
@@ -3987,6 +4298,7 @@ Panel {
       }
 
       BoundedMultiSelect {
+        id: entryTagsMulti
         width: parent.width
         showLabel: false
         placeholderText: "Filter tags"
@@ -3998,13 +4310,13 @@ Panel {
         onChanged: function(vals) { root.entryEditTagIds = Model.toArray(vals) }
       }
 
-      RowLayout {
+      Flow {
         width: parent.width
         spacing: Style.space(5)
 
         DateSpinField {
           id: entryDateField
-          Layout.fillWidth: true
+          width: Math.max(Style.space(140), Math.floor(parent.width - entryTimes.width - parent.spacing))
           text: root.entryEditDate
           placeholderText: "YYYY-MM-DD"
           foreground: root.foreground
@@ -4013,45 +4325,51 @@ Panel {
           onTextChanged: root.entryEditDate = text
         }
 
-        TimeSpinField {
-          id: entryStartField
-          Layout.preferredWidth: Style.space(96)
-          stepMinutes: clockify.timeStepMinutes
-          text: root.entryEditStart
-          placeholderText: "HH:MM"
-          foreground: root.foreground
-          accent: root.accent
-          fontFamily: root.fontFamily
-          onTextChanged: root.entryEditStart = text
-        }
+        Row {
+          id: entryTimes
+          spacing: Style.space(5)
 
-        Text {
-          textFormat: Text.PlainText
-          text: "→"
-          color: root.dim
-          font.family: root.fontFamily
-        }
+          TimeSpinField {
+            id: entryStartField
+            width: Style.space(96)
+            stepMinutes: clockify.timeStepMinutes
+            text: root.entryEditStart
+            placeholderText: "HH:MM"
+            foreground: root.foreground
+            accent: root.accent
+            fontFamily: root.fontFamily
+            onTextChanged: root.entryEditStart = text
+          }
 
-        TimeSpinField {
-          id: entryEndField
-          Layout.preferredWidth: Style.space(96)
-          stepMinutes: clockify.timeStepMinutes
-          text: root.entryEditEnd
-          placeholderText: "HH:MM"
-          foreground: root.foreground
-          accent: root.accent
-          fontFamily: root.fontFamily
-          onTextChanged: root.entryEditEnd = text
-        }
+          Text {
+            anchors.verticalCenter: parent.verticalCenter
+            textFormat: Text.PlainText
+            text: "→"
+            color: root.dim
+            font.family: root.fontFamily
+          }
 
-        PanelActionButton {
-          iconText: "󰑎"
-          tooltipText: "Round times to nearest " + clockify.timeStepMinutes + " min"
-          foreground: root.accent
-          fontFamily: root.fontFamily
-          onClicked: {
-            entryStartField.text = Model.roundTimeHhMm(entryStartField.text, clockify.timeStepMinutes, clock.date)
-            entryEndField.text = Model.roundTimeHhMm(entryEndField.text, clockify.timeStepMinutes, clock.date)
+          TimeSpinField {
+            id: entryEndField
+            width: Style.space(96)
+            stepMinutes: clockify.timeStepMinutes
+            text: root.entryEditEnd
+            placeholderText: "HH:MM"
+            foreground: root.foreground
+            accent: root.accent
+            fontFamily: root.fontFamily
+            onTextChanged: root.entryEditEnd = text
+          }
+
+          PanelActionButton {
+            iconText: "󰑎"
+            tooltipText: "Round times to nearest " + clockify.timeStepMinutes + " min"
+            foreground: root.accent
+            fontFamily: root.fontFamily
+            onClicked: {
+              entryStartField.text = Model.roundTimeHhMm(entryStartField.text, clockify.timeStepMinutes, clock.date)
+              entryEndField.text = Model.roundTimeHhMm(entryEndField.text, clockify.timeStepMinutes, clock.date)
+            }
           }
         }
       }
@@ -4077,7 +4395,7 @@ Panel {
           bordered: true
           foreground: root.dim
           fontFamily: root.fontFamily
-          onClicked: root.editingEntryId = ""
+          onClicked: root.closeEntryEditor()
         }
 
         Button {
@@ -4087,21 +4405,7 @@ Panel {
           enabled: !clockify.actionBusy
           foreground: root.accent
           fontFamily: root.fontFamily
-          onClicked: {
-            var eid = root.editingEntryId
-            root.editingEntryId = ""
-            clockify.updateEntry(
-              eid,
-              root.entryEditDesc,
-              root.entryEditProjectId,
-              root.entryEditTaskId,
-              root.entryEditTagIds,
-              root.entryEditBillable,
-              root.entryEditDate,
-              root.entryEditStart,
-              root.entryEditEnd
-            )
-          }
+          onClicked: root.saveEntryEdits()
         }
       }
     }
@@ -4141,7 +4445,7 @@ Panel {
         tsf.step(-mult)
         event.accepted = true
       }
-      Keys.onEscapePressed: focus = false
+      Keys.onEscapePressed: root.releaseInput()
 
       WheelHandler {
         acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
@@ -4222,7 +4526,7 @@ Panel {
         dsf.step(-1)
         event.accepted = true
       }
-      Keys.onEscapePressed: focus = false
+      Keys.onEscapePressed: root.releaseInput()
     }
 
     PanelActionButton {
@@ -4234,6 +4538,80 @@ Panel {
       foreground: dsf.foreground
       fontFamily: dsf.fontFamily
       onClicked: dsf.step(1)
+    }
+  }
+
+  // The shell's ButtonGroup is a Row, which runs past the edge of a narrow panel. This one has
+  // the same options and keys, but makes its buttons a little narrower to stay on one line and
+  // wraps when that is not enough.
+  component ChoiceFlow: Flow {
+    id: choice
+    property var options: []
+    property string value: ""
+    property color foreground: root.foreground
+    property color background: Commons.Color.popups.background
+    property color accent: root.accent
+    property string fontFamily: root.fontFamily
+    property real fontSize: Style.font.body
+    property int focusedIndex: -1
+    property int revision: 0
+
+    readonly property real naturalWidth: {
+      var total = choice.revision * 0
+      for (var i = 0; i < choiceButtons.count; i++) {
+        var button = choiceButtons.itemAt(i)
+        if (button) total += button.implicitWidth
+      }
+      return total
+    }
+    readonly property real room: width - spacing * Math.max(0, choiceButtons.count - 1)
+    readonly property real squeeze: naturalWidth > room && naturalWidth * 0.8 <= room ? room / naturalWidth : 1
+
+    signal changed(string value)
+
+    width: parent ? parent.width : implicitWidth
+    spacing: Style.spacing.md
+    activeFocusOnTab: true
+    onActiveFocusChanged: {
+      focusedIndex = -1
+      if (!activeFocus) return
+      focusedIndex = 0
+      for (var i = 0; i < options.length; i++) if (options[i].value === value) focusedIndex = i
+    }
+
+    Keys.priority: Keys.BeforeItem
+    Keys.onPressed: function(event) {
+      var key = Util.readingKey(event, true)
+      if (key === Qt.Key_Left) focusedIndex = Math.max(0, focusedIndex - 1)
+      else if (key === Qt.Key_Right) focusedIndex = Math.min(options.length - 1, focusedIndex + 1)
+      else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
+        if (focusedIndex >= 0 && focusedIndex < options.length) choice.changed(options[focusedIndex].value)
+      } else return
+      event.accepted = true
+    }
+
+    Repeater {
+      id: choiceButtons
+      model: choice.options
+      onItemAdded: choice.revision += 1
+      onItemRemoved: choice.revision += 1
+
+      delegate: Button {
+        required property var modelData
+        required property int index
+        width: Math.min(choice.width, Math.floor(implicitWidth * choice.squeeze))
+        text: modelData.label
+        iconText: modelData.icon || ""
+        selected: modelData.value === choice.value
+        hasCursor: choice.activeFocus && choice.focusedIndex === index
+        bordered: true
+        foreground: choice.foreground
+        background: choice.background
+        accent: choice.accent
+        fontFamily: choice.fontFamily
+        fontSize: choice.fontSize
+        onClicked: choice.changed(modelData.value)
+      }
     }
   }
 
@@ -4291,8 +4669,8 @@ Panel {
         if (total.sub !== "") parts.push(total.sub)
         if (total.targetSeconds > 0) {
           var pct = Math.round((total.valueSeconds / total.targetSeconds) * 100)
-          var hrs = Math.round((total.targetSeconds / 3600) * 10) / 10
-          parts.push(pct + "% of " + hrs + "h")
+          var hrs = Math.round((total.targetSeconds / 3600) * 100) / 100
+          parts.push(strings.t("total.ofTarget").arg(pct).arg(hrs))
         }
         return parts.join(" · ")
       }

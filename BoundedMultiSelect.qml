@@ -1,28 +1,22 @@
 import QtQuick
 import QtQuick.Controls as QQC
 import QtQuick.Window
-import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 
 // Copy of the Omarchy shell's Ui/MultiSelect.qml (MIT) for io.github.abdulrahmanhr.clockify.
-// The only change: the popup's search field is a BoundedTextField, which is built on
+// Two changes: the popup's search field is a BoundedTextField, which is built on
 // TextEdit rather than TextInput (a writable TextInput reads the whole clipboard offer on
-// every clipboard change on Qt 6.11/6.12.0) and whose pastes are bounded and asynchronous.
+// every clipboard change on Qt 6.11/6.12.0) and whose pastes are bounded and asynchronous;
+// and options are static only (the shell's optionsCommand is not carried over).
 
 // Searchable multi-select dropdown. Trigger shape matches Dropdown /
-// SearchableDropdown; the popup shows a search field, an optional refresh
-// button, and a checkbox list. Click rows to toggle. Use when callers
-// need to pick zero or more items from a (possibly long, possibly
-// dynamic) list.
+// SearchableDropdown; the popup shows a search field and a checkbox list.
+// Click rows to toggle. Use when callers need to pick zero or more items
+// from a (possibly long) list.
 //
-// Options are either:
-//   - static `options`: string[] or [{ value, label, description? }]
-//   - dynamic `optionsCommand`: argv array. The command's stdout is
-//     parsed as JSON when it trims to start with `[`, otherwise as
-//     one option per non-empty newline. Re-runs whenever the popup opens
-//     and via the refresh button.
+// `options` is string[] or [{ value, label, description? }].
 //
 // `values` is the persisted selection — always an array of strings.
 // Emits `changed(values)` whenever the selection mutates.
@@ -32,8 +26,6 @@ Item {
   property string label: ""
   property var values: []
   property var options: []
-  property var optionsCommand: []
-  property string optionsCommandCwd: ""
   property string placeholderText: Commons.I18n.t("common.search")
   property string emptyText: Commons.I18n.t("common.noOptions")
   property string noSelectionText: Commons.I18n.t("common.noneSelected")
@@ -60,11 +52,9 @@ Item {
   signal changed(var values)
   signal hovered(bool isHovered)
 
-  // Loaded options after merging static + dynamic. Always normalized
-  // into the [{ value, label, description }] shape for delegate use.
+  // `options` normalized into the [{ value, label, description }] shape
+  // for delegate use.
   property var resolvedOptions: []
-  property bool loadingOptions: false
-  property string optionsError: ""
 
   function normalizeOption(o) {
     if (o && typeof o === "object") {
@@ -152,153 +142,13 @@ Item {
     filtered = out
   }
 
-  function rebuildFromStatic() {
+  function rebuildOptions() {
     resolvedOptions = normalizeAll(options)
     recomputeFiltered()
   }
 
-  // Parse stdout from a dynamic optionsCommand into `{ options, error }`.
-  // Output starting with `[` is parsed strictly as JSON — a malformed array
-  // surfaces as an error rather than silently falling back to newline
-  // parsing, which would render the broken text as a literal option label.
-  // Output not starting with `[` is treated as one value per non-empty line.
-  function parseCommandOutput(text) {
-    var raw = String(text || "").trim()
-    if (raw === "") return { options: [], error: "" }
-    if (raw.charAt(0) === "[") {
-      try {
-        var parsed = JSON.parse(raw)
-        return { options: parsed, error: "" }
-      } catch (e) {
-        return { options: [], error: Commons.I18n.t("multiSelect.invalidJson") }
-      }
-    }
-    var out = []
-    var lines = raw.split(/\r?\n/)
-    for (var i = 0; i < lines.length; i++) {
-      var line = lines[i].trim()
-      if (line !== "") out.push(line)
-    }
-    return { options: out, error: "" }
-  }
-
-  // Monotonic request id so stale stdout/exit signals from a previous
-  // refresh can't clobber the resolvedOptions of a newer refresh, and
-  // a runaway command can be detected after a timeout.
-  property int refreshSeq: 0
-  property bool _completed: false
-  property var activeProcess: null
-  readonly property int refreshTimeoutMs: 6000
-
-  function stopActiveProcess() {
-    if (!activeProcess) return
-    var proc = activeProcess
-    activeProcess = null
-    proc.running = false
-    proc.destroy()
-  }
-
-  function refresh() {
-    var cmd = arrayFrom(optionsCommand)
-    if (cmd.length === 0) {
-      refreshSeq++
-      refreshTimeoutTimer.stop()
-      stopActiveProcess()
-      loadingOptions = false
-      optionsError = ""
-      rebuildFromStatic()
-      return
-    }
-    var seq = ++refreshSeq
-    loadingOptions = true
-    optionsError = ""
-    stopActiveProcess()
-    activeProcess = optionsProcessComponent.createObject(root, {
-      seq: seq,
-      command: cmd,
-      workingDirectory: optionsCommandCwd,
-      running: true
-    })
-    refreshTimeoutTimer.restart()
-  }
-
-  Timer {
-    id: refreshTimeoutTimer
-    interval: root.refreshTimeoutMs
-    repeat: false
-    onTriggered: {
-      if (!root.loadingOptions) return
-      root.refreshSeq++
-      root.stopActiveProcess()
-      root.loadingOptions = false
-      root.optionsError = Commons.I18n.t("multiSelect.timedOut")
-    }
-  }
-
-  onOptionsChanged: if (arrayFrom(optionsCommand).length === 0) rebuildFromStatic()
-  onOptionsCommandChanged: if (_completed) refresh()
-  Component.onCompleted: {
-    _completed = true
-    refresh()
-  }
-  Component.onDestruction: {
-    refreshTimeoutTimer.stop()
-    stopActiveProcess()
-  }
-
-  // One Process per refresh with an immutable seq so buffered stdout/exit
-  // signals from a canceled run can never finish a newer refresh.
-  Component {
-    id: optionsProcessComponent
-
-    Process {
-      id: proc
-      required property int seq
-      property bool streamDone: false
-      property bool processExited: false
-      property string collectedStdout: ""
-      property int lastExitCode: 0
-
-      function maybeFinish() {
-        if (!streamDone || !processExited) return
-        if (root.activeProcess === proc) root.activeProcess = null
-        if (seq === root.refreshSeq) {
-          refreshTimeoutTimer.stop()
-          root.loadingOptions = false
-          if (lastExitCode !== 0) {
-            root.optionsError = Commons.I18n.t("multiSelect.exited").arg(Commons.I18n.formatNumber(lastExitCode))
-          } else {
-            var result = root.parseCommandOutput(collectedStdout)
-            if (result.error) {
-              root.optionsError = result.error
-              root.resolvedOptions = root.normalizeAll(root.options)
-            } else {
-              var combined = root.arrayFrom(root.options)
-              for (var j = 0; j < result.options.length; j++) combined.push(result.options[j])
-              root.resolvedOptions = root.normalizeAll(combined)
-            }
-            root.recomputeFiltered()
-          }
-        }
-        proc.destroy()
-      }
-
-      stdout: StdioCollector {
-        waitForEnd: true
-        onStreamFinished: {
-          proc.collectedStdout = text
-          proc.streamDone = true
-          proc.maybeFinish()
-        }
-      }
-
-      onExited: function(exitCode, exitStatus) {
-        proc.lastExitCode = exitCode
-        proc.processExited = true
-        proc.maybeFinish()
-      }
-    }
-  }
+  onOptionsChanged: rebuildOptions()
+  Component.onCompleted: rebuildOptions()
 
   implicitWidth: Style.spacing.searchableDropdownWidth
   implicitHeight: showLabel && label !== "" ? rowHeight + Style.spacing.huge : rowHeight
@@ -367,6 +217,7 @@ Item {
       }
 
       Text {
+        textFormat: Text.PlainText
         id: chevron
         anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
@@ -450,8 +301,7 @@ Item {
           pointerGate.reset()
           reposition()
           searchField.text = ""
-          root.refresh()
-          root.recomputeFiltered()
+          root.rebuildOptions()
           Qt.callLater(function() { searchField.forceActiveFocus() })
         }
         onClosed: searchField.text = ""
@@ -464,83 +314,39 @@ Item {
             width: parent.width
             height: root.popupRowHeight + Style.spacing.controlPaddingX
 
-            Row {
+            BoundedTextField {
+              id: searchField
+              maximumLength: 256
               anchors.fill: parent
               anchors.margins: Style.spacing.md
-              spacing: Style.spacing.rowGap
+              placeholderText: root.placeholderText
+              foreground: root.foreground
+              accent: root.accent
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.body
 
-              BoundedTextField {
-                id: searchField
-                maximumLength: 256
-                width: parent.width - refreshButton.width - parent.spacing
-                height: parent.height
-                placeholderText: root.placeholderText
-                foreground: root.foreground
-                accent: root.accent
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.body
-
-                onTextChanged: {
-                  pointerGate.reset()
-                  root.recomputeFiltered()
-                  if (resultList.count > 0) resultList.currentIndex = 0
-                }
-
-                Keys.onPressed: function(event) {
-                  if (event.key === Qt.Key_Escape) {
-                    popup.close(); event.accepted = true
-                  } else if (event.key === Qt.Key_Down) {
-                    if (resultList.count > 0) {
-                      pointerGate.reset()
-                      resultList.currentIndex = 0
-                      resultList.forceActiveFocus()
-                    }
-                    event.accepted = true
-                  } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-                    if (resultList.count > 0) {
-                      resultList.currentIndex = 0
-                      resultList.toggleCurrent()
-                    }
-                    event.accepted = true
-                  }
-                }
+              onTextChanged: {
+                pointerGate.reset()
+                root.recomputeFiltered()
+                if (resultList.count > 0) resultList.currentIndex = 0
               }
 
-              BorderSurface {
-                id: refreshButton
-                visible: root.arrayFrom(root.optionsCommand).length > 0
-                enabled: !root.loadingOptions
-                width: parent.height
-                height: parent.height
-                radius: Style.cornerRadius
-                color: refreshHover.hovered
-                  ? Style.hoverFillFor(root.foreground, root.accent)
-                  : Style.normalFillFor(root.foreground, root.accent)
-                borderSpec: refreshHover.hovered
-                  ? Border.controlSpec("hover-cursor", root.foreground, root.accent)
-                  : Border.controlSpec("normal", root.foreground, root.accent)
-
-                Text {
-                  textFormat: Text.PlainText
-                  anchors.centerIn: parent
-                  text: root.loadingOptions ? "󰦖" : "󰑐"
-                  color: root.foreground
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.body
-
-                  RotationAnimator on rotation {
-                    running: root.loadingOptions && !Style.reduceMotion
-                    from: 0; to: 360
-                    duration: Style.duration(800)
-                    loops: Animation.Infinite
+              Keys.onPressed: function(event) {
+                if (event.key === Qt.Key_Escape) {
+                  popup.close(); event.accepted = true
+                } else if (event.key === Qt.Key_Down) {
+                  if (resultList.count > 0) {
+                    pointerGate.reset()
+                    resultList.currentIndex = 0
+                    resultList.forceActiveFocus()
                   }
-                }
-
-                HoverHandler { id: refreshHover }
-                MouseArea {
-                  anchors.fill: parent
-                  cursorShape: Qt.PointingHandCursor
-                  onClicked: root.refresh()
+                  event.accepted = true
+                } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                  if (resultList.count > 0) {
+                    resultList.currentIndex = 0
+                    resultList.toggleCurrent()
+                  }
+                  event.accepted = true
                 }
               }
             }
@@ -560,7 +366,7 @@ Item {
               textFormat: Text.PlainText
               anchors.centerIn: parent
               visible: resultList.count === 0
-              text: root.loadingOptions ? Commons.I18n.t("common.loading") : (root.optionsError !== "" ? root.optionsError : root.emptyText)
+              text: root.emptyText
               color: Qt.darker(root.foreground, 1.6)
               font.family: root.fontFamily
               font.pixelSize: Style.font.body
@@ -646,6 +452,7 @@ Item {
                       : Border.controlSpec("normal", root.foreground, root.accent)
 
                     Text {
+                      textFormat: Text.PlainText
                       anchors.centerIn: parent
                       visible: selected
                       text: "✓"

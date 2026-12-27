@@ -5,17 +5,20 @@ import qs.Commons as Commons
 import qs.Ui
 
 // Copy of the Omarchy shell's Ui/NumberField.qml (MIT) for io.github.abdulrahmanhr.clockify.
-// The only change: the SpinBox's editable input is a SingleLineEdit (a TextEdit) instead of
-// a TextInput, so it never reads the clipboard on its own, and its pastes are bounded.
+// Two changes: the SpinBox's editable input is a SingleLineEdit (a TextEdit) instead of
+// a TextInput, so it never reads the clipboard on its own, and its pastes are bounded; and
+// `decimals` allows fractions. value, from, to, stepSize and modified(value) are always in
+// real units; the int-only SpinBox inside (`field`) counts units of 10^-decimals.
 
 Column {
   id: root
 
   property string label: ""
-  property int value: 0
-  property int from: 0
-  property int to: 100
-  property int stepSize: 1
+  property int decimals: 0
+  property real value: 0
+  property real from: 0
+  property real to: 100
+  property real stepSize: 1
   property color foreground: Commons.Color.foreground
   property color accent: Commons.Color.accent
   property string fontFamily: Style.font.family
@@ -24,8 +27,33 @@ Column {
   property bool hasCursor: false
   property bool _hovered: false
   property alias field: spin
+  readonly property bool inputFocused: spin.activeFocus || numberEdit.activeFocus
 
-  signal modified(int value)
+  readonly property int _factor: Math.pow(10, Math.max(0, root.decimals))
+  readonly property int _scaledValue: root._scale(root.value)
+  // Typing a value replaces the SpinBox's own binding, so later changes are pushed here.
+  on_ScaledValueChanged: if (spin.value !== root._scaledValue) spin.value = root._scaledValue
+
+  function _scale(v) { return Math.round(v * root._factor) }
+  // Dividing by the power of ten gives the double closest to the decimal (81 / 10 is 8.1).
+  function _unscale(n) { return n / root._factor }
+
+  // The point as the locale writes it, when typing it back is accepted; otherwise ".".
+  function _format(n, locale) {
+    if (root.decimals <= 0) return Number(n).toLocaleString(locale, "f", 0) // Qt's own default
+    var text = String(root._unscale(n))
+    return locale.decimalPoint === "," ? text.replace(".", ",") : text
+  }
+
+  // Scaled value of typed text, NaN when it is not a number. "." and "," are both the point.
+  function _parse(text) {
+    if (root.decimals <= 0) return parseInt(text, 10)
+    var m = /^\s*(-?)(\d*)(?:[.,](\d*))?\s*$/.exec(text)
+    if (!m || (m[2] + (m[3] || "")) === "") return NaN
+    return root._scale(Number(m[1] + (m[2] || "0") + "." + (m[3] || "0")))
+  }
+
+  signal modified(real value)
   signal hovered(bool on)
 
   spacing: Style.spacing.md
@@ -43,10 +71,16 @@ Column {
     id: spin
     width: root.fieldWidth
     implicitHeight: Math.max(Style.spacing.controlHeight, root.fontSize + Style.spacing.controlPaddingY * 2)
-    from: root.from
-    to: root.to
-    stepSize: root.stepSize
-    value: root.value
+    from: root._scale(root.from)
+    to: root._scale(root.to)
+    stepSize: Math.max(1, root._scale(root.stepSize))
+    value: root._scaledValue
+    textFromValue: function(n, locale) { return root._format(n, locale) }
+    valueFromText: function(text, locale) {
+      if (root.decimals <= 0) return Number.fromLocaleString(locale, text) // Qt's own default
+      var n = root._parse(text)
+      return isNaN(n) ? spin.value : n
+    }
     editable: true
     font.family: root.fontFamily
     font.pixelSize: root.fontSize
@@ -60,7 +94,7 @@ Column {
     topPadding: Border.top(_borderSpec)
     bottomPadding: Border.bottom(_borderSpec)
 
-    onValueModified: root.modified(value)
+    onValueModified: root.modified(root._unscale(value))
 
     background: BorderSurface {
       color: Style.controlFill(spin._focused, spin._hot, root.foreground, root.accent)
@@ -77,8 +111,8 @@ Column {
 
     // A SingleLineEdit (TextEdit) instead of the shell's TextInput: a writable
     // TextInput reads the whole clipboard offer on every clipboard change on
-    // Qt 6.11/6.12.0. Only digits (and "-" when negative values are allowed)
-    // are accepted; Enter or leaving the field commits the clamped value.
+    // Qt 6.11/6.12.0. Only digits (with "-" when negative values are allowed,
+    // "." and "," when decimals are) are accepted; Enter or leaving the field commits the clamped value.
     contentItem: SingleLineEdit {
       id: numberEdit
       font: spin.font
@@ -88,18 +122,20 @@ Column {
       readOnly: !spin.editable
       inputMethodHints: Qt.ImhFormattedNumbersOnly
       maximumLength: 9
-      rejectPattern: root.from < 0 ? /[^0-9-]/ : /[^0-9]/
+      rejectPattern: root.decimals > 0
+        ? (root.from < 0 ? /[^0-9.,-]/ : /[^0-9.,]/)
+        : (root.from < 0 ? /[^0-9-]/ : /[^0-9]/)
 
       function commit() {
-        var v = parseInt(numberEdit.text, 10)
+        var v = root._parse(numberEdit.text)
         if (isNaN(v)) {
           numberEdit.text = spin.displayText
           return
         }
-        v = Math.max(root.from, Math.min(root.to, v))
+        v = Math.max(spin.from, Math.min(spin.to, v))
         if (v !== spin.value) {
           spin.value = v
-          root.modified(v)
+          root.modified(root._unscale(v))
         }
         if (numberEdit.text !== spin.displayText) numberEdit.text = spin.displayText
       }
@@ -108,7 +144,7 @@ Column {
         var before = spin.value
         if (up) spin.increase()
         else spin.decrease()
-        if (spin.value !== before) root.modified(spin.value)
+        if (spin.value !== before) root.modified(root._unscale(spin.value))
       }
 
       Component.onCompleted: numberEdit.text = spin.displayText
