@@ -1528,5 +1528,348 @@ class DefaultsAndRemovedCodeTests(_StateCase):
         self.assertNotIn("verified", inspect.signature(clockify.stop_running).parameters)
 
 
+class _AccountApi(base.ScopedFakeClockify):
+    """The in-memory Clockify with GET /user; `users` maps each key to its user."""
+
+    def __init__(self, entries=None, users=None):
+        super().__init__(entries)
+        self.users = users or {"k1": "u1"}
+        self.active_workspace = "w1"
+
+    def connect(self, credential, *_args, **_kwargs):
+        self.credential = credential
+        return self
+
+    def call(self, method, path, body=None, params=None, no_resend=False):
+        if (method, path) == ("GET", "/user"):
+            clockify._check_request_scope()
+            self.calls.append((method, path, None))
+            return {"id": self.users[self.credential], "name": "Tester", "activeWorkspace": self.active_workspace}
+        return super().call(method, path, body=body, params=params, no_resend=no_resend)
+
+
+class AutomaticTimerTests(_StateCase):
+    """start --only-if-idle and the --expected-workspace / --expected-user of start and stop."""
+
+    _hold_sync_lock = base.V1313TransitionTests._hold_sync_lock
+    RUN = {"id": "srv-A", "description": "Mine", "projectId": "p1", "billable": False, "tagIds": [],
+           "timeInterval": {"start": "2026-12-04T10:00:00Z"}}
+    SCOPE = ("--expected-workspace", "w1", "--expected-user", "u1")
+    START = ("start", "--description", "Focus", "--project", "p2", "--only-if-idle") + SCOPE
+    SKIPPED = "The account or workspace changed — the automatic timer change was skipped"
+    LEFT_ALONE = "A timer is already running — Pomodoro left it alone"
+
+    def _api(self, *entries, users=None):
+        api = _AccountApi(entries, users)
+        patcher = mock.patch.object(clockify, "Api", side_effect=api.connect)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return api
+
+    def _view(self, raw):
+        return clockify.entry_view(raw, {"p1": {"id": "p1"}})
+
+    def _local_start(self):
+        return {"opId": "S", "kind": "start", "localId": "local:S", "stopBeforeStart": False, "summary": "Start timer",
+                "queuedAt": "2026-12-04T11:00:00Z", "body": {"start": "2026-12-04T11:00:00Z", "description": "Queued"}}
+
+    def _answer_running_check(self, api, answer):
+        """The in-progress request is answered with `answer` (raised if it is an exception)."""
+        def _get(method, path, body, params):
+            if (params or {}).get("in-progress") != "true":
+                return None
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        api.hooks["GET"] = _get
+
+    def _assert_skipped(self, res):
+        self.assertEqual((res["ok"], res["httpStatus"], res.get("automationSkipped"), res["error"]),
+                         (False, 409, True, self.SKIPPED))
+
+    # ---- only if idle
+
+    def test_an_idle_account_gets_the_timer(self):
+        self._seed_cache()
+        clockify.update_config_guarded(None, {"defaultProjectId": "p1", "defaultTaskId": "t1"})
+        api = self._api()
+        res = self._main(*self.START)
+        self.assertEqual((res["ok"], res["note"], res["running"]["id"]), (True, "Timer started", "srv-new-1"))
+        self.assertNotIn("automationSkipped", res)
+        self.assertEqual([c[0] for c in api.writes()], ["POST"])
+        self.assertEqual(api.entries["srv-new-1"]["projectId"], "p2")
+        self.assertEqual(self._pending(), [])
+        cfg = clockify.load_config()  # "last used" is what the user chose, not what automation started
+        self.assertEqual((cfg["defaultProjectId"], cfg["defaultTaskId"]), ("p1", "t1"))
+
+    def test_idleness_is_checked_by_the_request_directly_before_the_create(self):
+        self._seed_cache()
+        api = self._api()
+        seen = []
+        api.hooks["GET"] = lambda m, p, b, params: seen.append((len(api.calls), (params or {}).get("in-progress")))
+        self.assertTrue(self._main(*self.START)["ok"])
+        post = [c[0] for c in api.calls].index("POST") + 1
+        self.assertEqual(seen[-1], (post - 1, "true"))
+
+    def test_a_timer_started_during_the_command_is_still_noticed(self):
+        self._seed_cache()
+        api = self._api()
+
+        def _get(method, path, body, params):  # it starts right after the first request
+            if len(api.calls) > 1:
+                api.entries["srv-A"] = self.RUN
+
+        api.hooks["GET"] = _get
+        res = self._main(*self.START)
+        self.assertEqual((res["ok"], res.get("automationSkipped"), res["running"]["id"]), (True, True, "srv-A"))
+        self.assertEqual(api.writes(), [])
+
+    def test_a_running_timer_is_left_alone_and_shown(self):
+        for name, seed in (("the cache says idle", self._seed_cache), ("no cache", clockify.clear_cache),
+                           ("the cache shows it", lambda: self._seed_cache(running=self._view(self.RUN)))):
+            with self.subTest(name):
+                seed()
+                config = clockify.load_config()
+                api = self._api(self.RUN)
+                res = self._main(*self.START)
+                self.assertEqual((res["ok"], res.get("automationSkipped"), res["note"], res["error"]),
+                                 (True, True, self.LEFT_ALONE, ""))
+                self.assertEqual((res["running"]["id"], res["running"]["running"]), ("srv-A", True))
+                self.assertEqual(api.writes(), [])
+                self.assertEqual(list(api.entries.values()), [self.RUN])
+                self.assertEqual(self._pending(), [])
+                saved = clockify.load_config()
+                self.assertEqual({k: saved.get(k) for k in config}, config)
+                self.assertNotIn("defaultProjectId", saved)
+
+    def test_a_running_timer_is_reported_even_if_the_rest_cannot_be_loaded(self):
+        api = self._api(self.RUN)  # no cache
+
+        def _get(method, path, body, params):
+            if sum("/time-entries" in c[1] for c in api.calls) > 2:
+                raise clockify.ApiError("Too many requests", 429)
+
+        api.hooks["GET"] = _get
+        res = self._main(*self.START)
+        self.assertEqual((res["ok"], res.get("automationSkipped"), res["running"]["id"]), (True, True, "srv-A"))
+        self.assertEqual(api.writes(), [])
+
+    def test_a_timer_running_in_the_local_queue_is_left_alone(self):
+        self._seed_cache()
+        self._enqueue(self._local_start())
+        queue = clockify.pending_path().read_bytes()
+        api = self._api()
+        res = self._main(*self.START)
+        self.assertEqual((res["ok"], res.get("automationSkipped"), res["note"]), (True, True, self.LEFT_ALONE))
+        self.assertEqual(res["running"]["id"], "local:S")
+        self.assertEqual(api.writes(), [])
+        self.assertEqual(clockify.pending_path().read_bytes(), queue)
+
+    def test_without_a_clear_answer_nothing_is_created_or_queued(self):
+        for name, answer, status in (
+            ("rate limit", clockify.ApiError("Too many requests", 429, retry_after=60), 429),
+            ("offline", clockify.ApiError("Clockify did not answer"), 0),
+            ("server error", clockify.ApiError("Clockify returned HTTP 503", 503), 503),
+            ("not a list", {"message": "?"}, 0),
+            ("a list of something else", ["?"], 0),
+            ("an entry without an ID", [{}], 0),
+        ):
+            with self.subTest(name):
+                self._seed_cache()
+                api = self._api()
+                self._answer_running_check(api, answer)
+                res = self._main(*self.START)
+                self.assertEqual((res["ok"], res["httpStatus"]), (False, status))
+                self.assertTrue(res["error"])
+                self.assertNotIn("automationSkipped", res)
+                self.assertIs(res["queued"], False)
+                self.assertEqual(api.writes(), [])
+                self.assertEqual(self._pending(), [])
+                self.assertNotIn("defaultProjectId", clockify.load_config())
+
+    def test_an_empty_answer_is_not_an_idle_account(self):
+        self._seed_cache()
+        api = self._api()
+        real = api.call
+        # Api.call returns None for a 200 without a body.
+        with mock.patch.object(api, "call", side_effect=lambda *a, **kw: None if (kw.get("params") or {}).get("in-progress") else real(*a, **kw)):
+            res = self._main(*self.START)
+        self.assertIs(res["ok"], False)
+        self.assertEqual((api.writes(), self._pending()), ([], []))
+
+    def test_a_refused_create_is_not_queued(self):
+        for status in (429, 400, 403):
+            with self.subTest(status):
+                self._seed_cache()
+                api = self._api()
+                api.hooks["POST"] = mock.Mock(side_effect=clockify.ApiError("No", status))
+                res = self._main(*self.START)
+                self.assertEqual((res["ok"], res["httpStatus"]), (False, status))
+                self.assertEqual(len(api.writes()), 1)
+                self.assertEqual(self._pending(), [])
+                self.assertIsNone(res["running"])
+
+    def test_a_rate_limit_while_earlier_changes_are_sent_queues_no_start(self):
+        self._seed_cache()
+        self._enqueue(self._op())
+        api = self._api()
+        api.hooks["POST"] = mock.Mock(side_effect=clockify.ApiError("Too many requests", 429))
+        res = self._main(*self.START)
+        self.assertEqual((res["ok"], res["httpStatus"]), (False, 429))
+        self.assertEqual([o["opId"] for o in self._pending()], ["A"])
+
+    def test_only_an_unconfirmed_create_is_kept_and_it_stops_nothing_later(self):
+        self._seed_cache()
+        api = self._api()
+        api.hooks["POST"] = mock.Mock(side_effect=clockify.ApiError("timed out", 0, ambiguous=True))
+        res = self._main(*self.START)
+        self.assertEqual((res["ok"], res["createUnconfirmed"], res["pendingCount"]), (True, True, 1))
+        self.assertNotIn("defaultProjectId", clockify.load_config())
+        op, = self._pending()
+        self.assertEqual((op["kind"], op["createAmbiguous"], op["stopBeforeStart"]), ("start", True, False))
+        # Meanwhile the user starts another timer; the next sync asks and changes nothing.
+        api.hooks.clear()
+        api.entries["srv-A"] = self.RUN
+        del api.calls[:]
+        self.assertIs(self._main("status")["ok"], False)
+        self.assertEqual(api.writes(), [])
+        self.assertEqual(list(api.entries.values()), [self.RUN])
+        # Nor does another automatic start add to it.
+        self.assertIs(self._main(*self.START).get("automationSkipped"), True)
+        self.assertEqual((api.writes(), len(self._pending())), ([], 1))
+
+    # ---- the expected account
+
+    def test_another_workspace_or_user_is_skipped_before_anything_is_sent(self):
+        def _expect(workspace, user):
+            return ["--expected-workspace", workspace, "--expected-user", user]
+
+        cases = {"workspace": _expect("w2", "u1"), "user in the same workspace": _expect("w1", "u2"),
+                 "empty workspace": _expect("", "u1"), "empty user": _expect("w1", " "),
+                 "only an empty workspace": ["--expected-workspace", ""], "only another user": ["--expected-user", "u2"]}
+        self._seed_cache(running=self._view(self.RUN))
+        self._enqueue(self._op())
+        queue = clockify.pending_path().read_bytes()
+        config = clockify.load_config()
+        for command in (["start", "--only-if-idle"], ["start"], ["stop"], ["stop", "--expected-id", "srv-A"]):
+            for name, options in cases.items():
+                with self.subTest(name, command=command):
+                    api = self._api(self.RUN)
+                    self._assert_skipped(self._main(*command, *options))
+                    self.assertEqual(api.calls, [])  # not even the earlier changes were sent
+                    self.assertEqual(clockify.pending_path().read_bytes(), queue)
+                    self.assertEqual(clockify.load_config(), config)
+
+    def test_what_the_settings_already_rule_out_needs_no_request(self):
+        api = self._api(self.RUN)  # no cache: the user would have to be asked for
+        for workspace, user in (("w2", "u1"), ("", "u1"), ("w1", "")):
+            with self.subTest(workspace=workspace, user=user):
+                self._assert_skipped(self._main("stop", "--expected-workspace", workspace, "--expected-user", user))
+                self.assertEqual(api.calls, [])
+
+    def test_a_queued_local_timer_of_the_account_in_use_is_not_stopped_for_another(self):
+        self._seed_cache()
+        self._enqueue(self._local_start())
+        api = self._api()
+        self._assert_skipped(self._main("stop", "--expected-id", "local:S", "--expected-workspace", "w1", "--expected-user", "u2"))
+        self.assertEqual([o["kind"] for o in self._pending()], ["start"])
+        self.assertEqual(api.calls, [])
+
+    def test_a_cache_of_the_previous_account_does_not_count(self):
+        # The key was replaced (same workspace); the old account's cache is still there.
+        self._seed_cache()
+        clockify.save_config({"apiKey": "k2", "workspaceId": "w1", "authEpoch": "e2"})
+        for command in (self.START, ("stop",) + self.SCOPE):
+            with self.subTest(command[0]):
+                api = self._api(self.RUN, users={"k1": "u1", "k2": "u2"})
+                self._assert_skipped(self._main(*command))
+                self.assertEqual([c[:2] for c in api.calls], [("GET", "/user")])
+
+    def test_without_a_saved_workspace_the_one_really_used_is_compared(self):
+        clockify.save_config({"apiKey": "k1"})
+        api = self._api(self.RUN)
+        api.active_workspace = "w2"
+        self._assert_skipped(self._main("stop", *self.SCOPE))
+        self.assertEqual([c[:2] for c in api.calls], [("GET", "/user")])
+        api.active_workspace = "w1"
+        self.assertEqual(self._main("stop", *self.SCOPE)["note"], "Timer stopped")
+
+    def test_a_disconnected_account_is_skipped(self):
+        clockify.save_config({"workspaceId": "w1"})
+        api = self._api()
+        for command in (self.START, ("stop",) + self.SCOPE):
+            res = self._main(*command)
+            self._assert_skipped(res)
+            self.assertIs(res["configured"], False)
+        self.assertEqual(api.calls, [])
+
+    def test_an_account_changed_while_waiting_for_the_lock_is_noticed(self):
+        for command in (self.START, ("stop",) + self.SCOPE):
+            for name, change in (("workspace", {"workspaceId": "w2", "authEpoch": "e2"}), ("key", {"apiKey": "k2", "authEpoch": "e2"})):
+                with self.subTest(command[0], change=name):
+                    clockify.save_config({"apiKey": "k1", "workspaceId": "w1", "authEpoch": "e1"})
+                    self._seed_cache(running=self._view(self.RUN))
+                    api = self._api(self.RUN, users={"k1": "u1", "k2": "u2"})
+                    real_lock = clockify._sync_lock
+
+                    @contextlib.contextmanager
+                    def _change_then_lock(timeout=None):
+                        clockify.save_config(dict(clockify.load_config(), **change))
+                        with real_lock(timeout):
+                            yield
+
+                    with mock.patch.object(clockify, "_sync_lock", _change_then_lock):
+                        self._assert_skipped(self._main(*command))
+                    self.assertEqual([c for c in api.calls if c[1] != "/user"], [])
+
+    def test_settings_replaced_after_the_command_was_bound_are_the_same_refusal(self):
+        # Every request would be refused; automation is told so in its own terms, before the first.
+        self._seed_cache()
+        api = self._api(self.RUN)
+        real, reads = clockify.load_config, []
+
+        def _load():
+            config = real()
+            reads.append(1)
+            if len(reads) == 1:  # a writer without the lock, right after _user_write read them
+                clockify.save_config(dict(config, authEpoch="other"))
+            return config
+
+        args = clockify.build_parser().parse_args(["stop", *self.SCOPE])
+        with mock.patch.object(clockify, "load_config", side_effect=_load), self.assertRaises(clockify.AutomationSkipped):
+            clockify.cmd_stop(args)
+        self.assertEqual(api.calls, [])
+
+    def test_a_stop_for_the_account_in_use_works_as_usual(self):
+        self._seed_cache(running=self._view(self.RUN))
+        api = self._api(self.RUN)
+        res = self._main("stop", "--expected-id", "srv-A", *self.SCOPE)
+        self.assertEqual((res["ok"], res["note"], res["running"]), (True, "Timer stopped", None))
+        self.assertEqual([c[:2] for c in api.writes()], [("PUT", "/workspaces/w1/time-entries/srv-A")])
+
+    def test_a_rate_limited_stop_is_still_queued(self):
+        self._seed_cache(running=self._view(self.RUN))
+        api = self._api(self.RUN)
+        self._answer_running_check(api, clockify.ApiError("Too many requests", 429))
+        self.assertIs(self._main("stop", "--expected-id", "srv-A", *self.SCOPE)["queued"], True)
+        op, = self._pending()
+        self.assertEqual((op["kind"], op["targetEntryId"]), ("stop", "srv-A"))
+
+    # ---- without the options
+
+    def test_without_the_options_a_start_replaces_and_queues_as_before(self):
+        self._seed_cache(running=self._view(self.RUN))
+        api = self._api(self.RUN)
+        res = self._main("start", "--description", "Next", "--project", "p2")
+        self.assertEqual((res["note"], res["running"]["id"]), ("Timer started", "srv-new-1"))
+        self.assertEqual([c[0] for c in api.writes()], ["PUT", "POST"])
+        self.assertEqual(clockify.load_config()["defaultProjectId"], "p2")
+        api.hooks["POST"] = mock.Mock(side_effect=clockify.ApiError("Too many requests", 429))
+        res = self._main("start", "--description", "Later")
+        self.assertEqual((res["ok"], res["queued"]), (True, True))
+        self.assertEqual([o["kind"] for o in self._pending()], ["start"])
+
+
 if __name__ == "__main__":
     unittest.main()

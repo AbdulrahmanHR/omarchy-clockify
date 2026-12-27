@@ -17,6 +17,7 @@ QtObject {
       var list = StubIo.started.slice()
       list.push(proc)
       StubIo.started = list
+      StubIo.commands = StubIo.commands.concat([command.slice()])
     }
   }
 

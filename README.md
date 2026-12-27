@@ -13,6 +13,8 @@ A full-featured [Clockify](https://clockify.me) time tracker, analytics dashboar
 - **Interactive Analytics Dashboard.** Browse `Day`, `Week`, `Month`, `Year`, `All`, or `Custom` date ranges with `‹` / `›` period stepping, configurable duration display (`Compact`, `Full`, `Decimal`), toggleable grouping of identical same-day entries (`N×` badge with expandable rows), 4 KPI cards, an interactive activity bar chart, a stacked distribution bar (`By Project`, `By Task`, `By Tag`, `By Day`), multi-filter controls, paginated date groups, and [CSV export](#csv-export). History is [limited](#history-limit).
 - **Workspace & Resource Management.** Filter, create, start from, archive, mark tasks Done, or delete **Projects**, **Tasks**, **Tags**, and **Clients** from the Manage tab. Switch between Clockify **Workspaces** under **Settings → Workspace**.
 - **Pomodoro & Idle Automation.** Built-in Pomodoro focus/break cycle with optional timer auto-sync (`Start` starts the focus timer, the break stops it, `Skip` jumps phase), plus idle reminder notifications and auto-stop limits for forgotten timers. **Enable Pomodoro** in Settings (on by default) turns the whole Pomodoro feature off and stops a running session.
+  - A session controls timers only in the account and workspace it was started in. After a change of either, or an attempted change whose outcome is unknown (for example offline), the countdown and notifications go on, but the session leaves timers alone until you start Pomodoro again.
+  - An automatic start never stops or replaces a timer that is already running, and is never saved for later: if Clockify cannot confirm that no timer is running (offline, rate limit), nothing is started.
 - **Hour Targets.** Daily (`0`–`24`) and weekly (`0`–`168`) targets accept fractions such as `7.5`.
 - **Fast Caching & Parallel Sync.** Non-sensitive metadata and recent entries cache (`0600` in `~/.config/omarchy/clockify-cache.json`) gives instant startup prefill, 14-day incremental background sync (single windowed `time-entries` request), parallel `--full` fetching, and single-request mutation updates.
 - **Free-Plan Quota Resilience.**
@@ -134,8 +136,9 @@ Direct CLI (`./clockify.py <command>`, or `clockify-ctl`); every command prints 
 | Command | Main options |
 | --- | --- |
 | `status` | `--full` (alias `--projects`), `--from-cache`, `--start-date`, `--end-date` |
-| `start` | `--description`, `--project`, `--task`, `--tags`, `--start`, `--billable` / `--no-billable`, `--expected-id` |
-| `stop`, `split-running` | `--minutes-ago`, `--at`, `--expected-id` |
+| `start` | `--description`, `--project`, `--task`, `--tags`, `--start`, `--billable` / `--no-billable`, `--expected-id`; [for automation](#automatic-start-and-stop): `--only-if-idle`, `--expected-workspace`, `--expected-user` |
+| `stop` | `--minutes-ago`, `--at`, `--expected-id`; [for automation](#automatic-start-and-stop): `--expected-workspace`, `--expected-user` |
+| `split-running` | `--minutes-ago`, `--at`, `--expected-id` |
 | `discard` | `--expected-id` |
 | `update-running` | `--description`, `--project`, `--task`, `--tags`, `--start`, `--adjust-minutes`, `--billable` / `--no-billable`, `--expected-id` |
 | `add-manual` | `--start`, `--end` (required), `--date`, `--description`, `--project`, `--task`, `--tags`, `--billable` / `--no-billable` |
@@ -157,6 +160,17 @@ Direct CLI (`./clockify.py <command>`, or `clockify-ctl`); every command prints 
 | `set-aside-queue` | `--action discard\|restore`, `--token` (`setAsideToken` from `status`) |
 | `export-csv` | `--start-date`, `--end-date`, `--project`, `--task`, `--tag`, `--billable all\|billable\|non-billable`, `--query`, `--output`, `--overwrite` |
 | `set-config` | local preferences, for example `--daily-target-hours 7.5 --hourly-limit 30 --pomodoro false`; `--workspace` (with `--discard-queue <token>`) [changes the workspace](#changing-the-workspace) |
+
+### Automatic start and stop
+
+Options for scripts that start or stop timers without you, as Pomodoro does. Without them, `start` stops the running timer first and both commands act on whatever account is connected.
+
+- `--expected-workspace <id>` and `--expected-user <id>` (`workspaceId` and `userId` from `status`) skip the command unless exactly that workspace and user are in use. An empty ID never matches. A skipped command changes, sends and queues nothing, and returns `ok: false`, `httpStatus: 409` and `automationSkipped: true`.
+- `start --only-if-idle` asks Clockify directly before creating the timer whether one is running.
+  - If one is, on Clockify or in the local queue, it is left alone and nothing is created: `ok: true` and `automationSkipped: true`, with that timer in `running`.
+  - If Clockify cannot confirm it or refuses the new timer (offline, rate limit, server error), the command fails and the start is not queued. Only a timer that was sent but not confirmed is kept, as an [unconfirmed create](#what-it-does).
+  - The project and task are not saved as the new defaults.
+  - Clockify has no "create only if idle" request, so a timer started elsewhere in the moment between the check and the create cannot be noticed.
 
 ### Changing the workspace
 

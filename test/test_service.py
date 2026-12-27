@@ -48,12 +48,13 @@ function service(over) {
     pomodoroRunning: false, pomodoroPhase: 'work', pomodoroSecondsLeft: 0,
     discardFor: '', workspaceSwitchTarget: '', discardToken: '', _discardError: '', pendingArmTimer: { restart() {} },
     quotaRemaining: 30, _savedPrefs: {}, _configError: '', _configErrorSeq: 0, _mutationSeq: 4,
-    _automated: false, _pomodoroSync: null,
+    _automated: false, _automaticOptions: [], _idleStop: null, _autoStopRetryMs: 0, _pomodoroSync: null, _pomodoroLeftAlone: null,
+    userId: 'u1', workspaceId: 'w1', _pomodoroScope: { userId: 'u1', workspaceId: 'w1' },
   };
   vm.createContext(s);
   vm.runInContext(Object.values(functions).join('\n'), s);
   s.root = s;
-  s.runAction = (cmd, expectsSnapshot, isConfigOnly, rollback) => { s.calls.push(cmd); };
+  s.runAction = (cmd, expectsSnapshot, isConfigOnly, rollback) => { s.calls.push(cmd.concat(s._automaticOptions)); };
   s.notify = (title, body) => { s.notes.push([title, body]); };
   Object.defineProperty(s, 'readOnly', { get: () => vm.runInContext(readOnlyExpr, s) });
   Object.defineProperty(s, 'timing', { get: () => s.running !== null });
@@ -223,8 +224,9 @@ class ServiceFunctionTests(unittest.TestCase):
                               running: { id: 'run-1', start: new Date(Date.now() - 7200000).toISOString() } });
           vm.runInContext('(function() ' + handler + ')()', s);
           assert.strictEqual(s.calls.length, calls, authSource);
-          assert.strictEqual(s.notes.length, calls, 'it must not say it stopped the timer');
+          assert.strictEqual(s.notes.length, 0, 'nothing is known yet');
           assert.strictEqual(s.lastError, '');
+          if (calls) assert.strictEqual(s.calls[0].slice(1).join(' '), 'stop --expected-id run-1 --expected-workspace w1 --expected-user u1');
         }
         """)
 

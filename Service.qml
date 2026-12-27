@@ -131,6 +131,13 @@ Item {
   // Timer change the current phase still has to make: { phase, stopId, seq }, or null.
   // See _applyPomodoroSync.
   property var _pomodoroSync: null
+  // { workspaceId, userId } whose timers this session changes. Null, for the rest of the session,
+  // once that account changed in any way (also away and back), or if none was loaded at its start.
+  property var _pomodoroScope: null
+  // The entry an automatic start found running and left alone: no break of this session stops it.
+  property var _pomodoroLeftAlone: null
+  readonly property string accountKey: JSON.stringify([configured, authSource, userId, workspaceId])
+  onAccountKeyChanged: _releasePomodoroTimers()
 
   // Refresh & cache tracking
   property double lastFullRefreshMs: 0
@@ -146,6 +153,8 @@ Item {
   // Idle reminder tracking
   property double lastIdleNoticeMs: 0
   property string lastAutoStoppedId: ""
+  property var _idleStop: null // { minutes, first }: the idle auto-stop on its way
+  property double _autoStopRetryMs: 0 // when to try the one of lastAutoStoppedId again; 0: never
 
   property string lastError: ""
   property string note: ""
@@ -156,6 +165,8 @@ Item {
   property string _configError: ""
   property int _configErrorSeq: 0 // _mutationSeq when _configError was shown
   property bool _automated: false // the action being issued is not the user's
+  property var _automaticOptions: [] // options only that action gets
+  property bool _accountCheckDue: false // see accountCheckTimer
   property string fetchedAt: ""
   property string pendingExportOverwritePath: ""
   property var pendingExportRequest: null
@@ -209,6 +220,7 @@ Item {
     if (!ready || statusProcess.running || _helperBusy()) return
     if (isAuto === true && isRateLimited()) return
     _nextIsCacheOnly = false
+    _accountCheckDue = false
     var command = [helperPath, "status"]
     if (full === true || (!fullLoaded && configured)) command.push("--full")
     lastRefreshMs = Date.now()
@@ -620,6 +632,7 @@ Item {
   function switchWorkspace(workspaceId, token) {
     if (!workspaceId) return
     cancelDiscard()
+    _pomodoroSync = null
     discardFor = "switch-workspace"
     workspaceSwitchTarget = String(workspaceId)
     runAction([helperPath, "switch-workspace", "--workspace", workspaceSwitchTarget].concat(_discardArgs(token)), true)
@@ -762,7 +775,12 @@ Item {
   function startPomodoro() {
     if (!pomodoroEnabled) return
     pomodoroRunning = true
-    _beginPomodoroWork("Pomodoro started", "Focus session: " + pomodoroWorkMin + " min")
+    _pomodoroLeftAlone = null
+    _pomodoroScope = configured && !readOnly && userId !== "" && workspaceId !== ""
+      ? { workspaceId: workspaceId, userId: userId } : null
+    var alone = pomodoroAutoTimer && !readOnly && _pomodoroScope === null
+    _beginPomodoroWork("Pomodoro started", "Focus session: " + pomodoroWorkMin + " min"
+      + (alone ? ". No Clockify account is loaded yet, so this session leaves timers alone." : ""))
   }
 
   function stopPomodoro() {
@@ -770,6 +788,68 @@ Item {
     pomodoroPhase = "work"
     pomodoroSecondsLeft = 0
     _pomodoroSync = null
+    _pomodoroScope = null
+    _pomodoroLeftAlone = null
+  }
+
+  // The countdown goes on, but this session changes no timer any more.
+  function _releasePomodoroTimers(unconfirmed) {
+    _pomodoroSync = null
+    if (_pomodoroScope === null) return
+    _pomodoroScope = null
+    if (pomodoroAutoTimer) notify("Pomodoro", (unconfirmed === true ? "The account change could not be confirmed."
+      : "The account or workspace changed.") + " This session leaves timers alone until you start Pomodoro again.")
+  }
+
+  // The answer to an account change, also one overtaken by another. Only a clear refusal (the
+  // helper reports a committed change as workspaceSwitched) leaves the account as it was; after a
+  // crash or any other failure that is not known.
+  function _finishAccountChange(command, exitCode, stdoutText) {
+    var payload = exitCode === 0 ? Model.parsePayload(stdoutText) : {}
+    var status = Number(payload.httpStatus || 0)
+    if (payload.ok === false && payload.workspaceSwitched !== true && status >= 400 && status < 500) return
+    var scope = _pomodoroScope
+    if (payload.ok === true && command === "switch-workspace" && scope && payload.workspaceId === scope.workspaceId
+        && payload.userId === scope.userId) return // it was already in use
+    _releasePomodoroTimers(payload.ok !== true && payload.workspaceSwitched !== true)
+  }
+
+  // The answer to an automatic change, also one overtaken by an account change.
+  function _finishAutomation(exitCode, stdoutText) {
+    var payload = exitCode === 0 ? Model.parsePayload(stdoutText) : {}
+    if (_idleStop !== null) _finishIdleStop(payload)
+    if (payload.automationSkipped !== true) return
+    if (payload.ok === false) {
+      _releasePomodoroTimers()
+      _accountCheckDue = true
+    } else _pomodoroLeftAlone = payload.running || null
+  }
+
+  // One notification for each entry, once it is known what happened. Only without any answer from
+  // Clockify (httpStatus 0: offline) is the stop tried again, silently and no more than every 15
+  // minutes. That is safe even if it did arrive: --expected-id lets it stop no other entry.
+  function _finishIdleStop(payload) {
+    var stop = _idleStop
+    _idleStop = null
+    var retry = payload.ok === false && payload.httpStatus === 0
+    if (retry) _autoStopRetryMs = Date.now() + 900000
+    if (!stop.first) return
+    var after = " after " + stop.minutes + " minutes"
+    var text = "Could not confirm that the running timer was stopped" + after + ": " + String(payload.error || "the Clockify helper failed")
+      + (retry ? ". It will be tried again while the timer runs." : "")
+    if (payload.automationSkipped === true) text = "The running timer was not stopped" + after + ": the account or workspace changed."
+    else if (payload.ok === true && payload.queued === true) text = "Stopped running timer" + after + ". The stop is saved and will sync with Clockify later."
+    else if (payload.ok === true && !payload.error) text = "Stopped running timer" + after + "."
+    notify("Clockify Auto-Stop", text)
+  }
+
+  // options bind the change to its account; the helper refuses it in any other.
+  function _automate(change, scope, options) {
+    _automated = true
+    _automaticOptions = ["--expected-workspace", scope.workspaceId, "--expected-user", scope.userId].concat(options || [])
+    change()
+    _automaticOptions = []
+    _automated = false
   }
 
   function _beginPomodoroWork(title, body) {
@@ -794,21 +874,29 @@ Item {
     }
   }
 
-  // Focus starts the timer, a break stops the entry that was running when focus ended. While the
+  // Focus starts the timer, a break stops the entry that was running when focus ended, whoever
+  // started it, except one that an automatic start of this session was refused for. While the
   // helper is busy the wish waits; _startNextAction calls this again once the queue is empty. It is
   // tried once, whatever the outcome, and dropped if it no longer applies.
   function _applyPomodoroSync() {
     var sync = _pomodoroSync
     if (!sync || _helperBusy() || _actionQueue.length > 0) return
     _pomodoroSync = null
-    if (!pomodoroRunning || pomodoroPhase !== sync.phase || !pomodoroAutoTimer || readOnly || !configured) return
-    _automated = true
+    var scope = _pomodoroScope
+    if (!scope || !pomodoroRunning || pomodoroPhase !== sync.phase || !pomodoroAutoTimer || readOnly || !configured) return
     if (sync.phase === "work") {
-      if (running === null) start("", defaultProjectId, defaultTaskId, defaultTagIds, defaultBillable)
-    } else if (sync.stopId !== "" && running !== null && String(running.id || "") === sync.stopId) {
-      stopAt(0, "", sync.stopId)
+      if (running === null) _automate(function() {
+        start("", defaultProjectId, defaultTaskId, defaultTagIds, defaultBillable)
+      }, scope, ["--only-if-idle"])
+    } else if (sync.stopId !== "" && running !== null && String(running.id || "") === sync.stopId && !_leftAlone(running)) {
+      _automate(function() { stopAt(0, "", sync.stopId) }, scope)
     }
-    _automated = false
+  }
+
+  // By start too: an entry that was still queued gets another ID once it is sent.
+  function _leftAlone(entry) {
+    var kept = _pomodoroLeftAlone
+    return kept !== null && (String(kept.id) === String(entry.id) || (!!kept.start && kept.start === entry.start))
   }
 
   // Focus ended while an earlier start/continue/split was still on its way: the entry it made is
@@ -841,11 +929,12 @@ Item {
       || _actionQueue.some(function(item) { return item.isConfigOnly })
   }
 
-  // An account change drops what was queued; preferences that will now not be saved go back. With a
-  // save still running, its exit does that.
+  // An account change drops what was queued or waiting; preferences that will now not be saved go
+  // back. With a save still running, its exit does that.
   function _dropQueuedActions() {
     var hadConfig = _configSavePending()
     _actionQueue = []
+    _pomodoroSync = null
     if (hadConfig && !_configSavePending()) _showSavedPrefs()
   }
 
@@ -883,7 +972,7 @@ Item {
       statusProcess.running = false
     }
     var item = {
-      command: command,
+      command: command.concat(_automaticOptions),
       expectsSnapshot: expectSnap,
       isConfigOnly: cfgOnly,
       rollbackRunning: rollback,
@@ -1117,6 +1206,7 @@ Item {
     if (payload.ok === false) {
       var wasConfigured = configured
       var prevAuthSource = authSource
+      var prevError = lastError
       lastError = String(payload.error || "Clockify request failed")
       note = ""
       var errLower = lastError.toLowerCase()
@@ -1127,6 +1217,11 @@ Item {
       if (isRateLimit) {
         var pauseMin = _engageRateLimitBackoff(payload, lastError)
         lastError = lastError + " (background sync paused for " + pauseMin + "m)"
+      }
+      if (payload.automationSkipped === true) { // nothing the user asked for failed
+        lastError = prevError
+        note = String(payload.error || "")
+        noteTimer.restart()
       }
       if (payload.configured !== undefined) configured = payload.configured === true
       if (payload.desktopSessionExpired !== undefined) desktopSessionExpired = payload.desktopSessionExpired === true
@@ -1406,17 +1501,30 @@ Item {
         root.lastIdleNoticeMs = nowMs
       }
 
-      if (!root.readOnly && root.timing && root.stopOnIdle && root.running && root.running.start) {
+      // Tried again in a minute while the helper is busy: an automatic change never waits in the
+      // queue, where an account change could overtake it.
+      if (!root.readOnly && root.timing && root.stopOnIdle && root.running && root.running.start && !root._helperBusy()) {
         var elapsed = Model.elapsedSeconds(root.running.start, new Date(nowMs))
-        if (elapsed >= root.idleStopMin * 60 && root.lastAutoStoppedId !== String(root.running.id || "")) {
+        var first = root.lastAutoStoppedId !== String(root.running.id || "")
+        if (elapsed >= root.idleStopMin * 60 && (first || (root._autoStopRetryMs > 0 && nowMs >= root._autoStopRetryMs))) {
           root.lastAutoStoppedId = String(root.running.id || "")
-          root.notify("Clockify Auto-Stop", "Stopped running timer after " + root.idleStopMin + " minutes.")
-          root._automated = true
-          root.stop()
-          root._automated = false
+          root._autoStopRetryMs = 0
+          root._idleStop = { minutes: root.idleStopMin, first: first }
+          root._automate(root.stop, { workspaceId: root.workspaceId, userId: root.userId })
         }
       }
     }
+  }
+
+  // An automatic change was refused as the account changed elsewhere: show the current one. Once,
+  // when the helper is free and no rate limit holds; any other refresh does as well. Not before the
+  // note about it is gone, which a refresh would wipe.
+  Timer {
+    id: accountCheckTimer
+    interval: 3500
+    repeat: true
+    running: root._accountCheckDue
+    onTriggered: root.refresh(true, true)
   }
 
   Process {
@@ -1461,6 +1569,9 @@ Item {
     onExited: function(exitCode) {
       var rollback = preOptimisticRunning
       preOptimisticRunning = null
+      var name = String(command[2])
+      if (["switch-workspace", "connect-desktop", "clear-key"].indexOf(name) !== -1) root._finishAccountChange(name, exitCode, actionOut.text)
+      if (automated) root._finishAutomation(exitCode, actionOut.text)
       if (accountSeqAtStart !== root._accountSeq) {
         if (isConfigOnly) root._finishOvertakenConfigSave(exitCode, actionOut.text)
         root._startNextAction()
@@ -1481,8 +1592,9 @@ Item {
         root._startNextAction()
         return
       }
+      var account = root.accountKey
       var parsed = root._applyResult(actionOut.text, !automated && issuedSeq > root._configErrorSeq)
-      if (parsed && parsed.ok === false && rollback !== null && root.configured) {
+      if (parsed && parsed.ok === false && rollback !== null && root.configured && root.accountKey === account) {
         root.running = rollback
       }
       if (parsed && parsed.ok !== false) root._bindPomodoroStop(String(command[2] || ""), issuedSeq)
@@ -1505,6 +1617,7 @@ Item {
       stdinEnabled = false
     }
     onExited: function(exitCode) {
+      root._finishAccountChange("set-key", exitCode, keyOut.text)
       if (accountSeqAtStart !== root._accountSeq) {
         root._startNextAction()
         return

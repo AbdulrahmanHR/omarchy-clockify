@@ -34,6 +34,8 @@ Item {
     function cleanup() {
       for (var i = 0; i < StubIo.started.length; i++)
         if (StubIo.started[i].running) StubIo.started[i].finish("", 1)
+      service.refresh(false) // answers a refresh that is still due
+      lastProcess().finish("", 1)
     }
 
     function init() {
@@ -664,6 +666,7 @@ Item {
       service.applyPayload(payload({ pomodoroAutoTimer: true, running: id ? { id: id } : null }))
       service.pomodoroPhase = "work"
       service.pomodoroSecondsLeft = 600
+      service._pomodoroScope = { workspaceId: service.workspaceId, userId: service.userId }
       service.pomodoroRunning = true
     }
 
@@ -746,7 +749,7 @@ Item {
       row.act()
       for (var i = 0; i < 3 && lastProcess().running; i++)
         lastProcess().finish(payload({ pomodoroAutoTimer: row.tag !== "sync off" }), 0)
-      for (i = 0; i < StubIo.started.length; i++) verify(StubIo.started[i].command[2] !== "stop")
+      compare(timerCommands(), [])
       compare(service.running.id, "A")
       service.configured = true
       service.authSource = "api-key"
@@ -777,11 +780,448 @@ Item {
       service.applyPayload(payload({ pomodoroAutoTimer: true }))
       service.pomodoroPhase = "break"
       service.pomodoroSecondsLeft = 1
+      service._pomodoroScope = { workspaceId: "w1", userId: "u1" }
       service.pomodoroRunning = true
       tryCompare(service, "pomodoroPhase", "work", 3000)
       compare(StubIo.started.length, 1)
       verify(lastProcess().command.indexOf("start") !== -1)
       lastProcess().finish(payload(), 0)
+    }
+
+    // ---- Pomodoro and the idle auto-stop change timers only in the account they are meant for
+
+    readonly property string bound: " --expected-workspace w1 --expected-user u1"
+    readonly property string plainStart: "start --description  --project  --task  --tags  --no-billable"
+    readonly property string refusedChange: '{"ok": false, "configured": true, "authSource": "api-key", "httpStatus": 404, "error": "no"}'
+    readonly property string skipped: '{"ok": false, "configured": true, "authSource": "api-key", "httpStatus": 409, "automationSkipped": true, "error": "account changed"}'
+
+    readonly property string offline: '{"ok": false, "configured": true, "authSource": "api-key", "httpStatus": 0, "error": "Clockify did not answer"}'
+
+    // As the user does it; the first focus finds "running" as given.
+    function startSession(running) {
+      service.applyPayload(payload({ pomodoroAutoTimer: true, running: running || null }))
+      service.startPomodoro()
+      if (!running) lastProcess().finish(payload({ running: { id: "N" } }), 0)
+      StubIo.reset()
+      Quickshell.detached = []
+    }
+    function finishAll(out) {
+      for (var i = 0; i < 6 && StubIo.started.length > 0 && lastProcess().running; i++) lastProcess().finish(out, 0)
+    }
+    function timerCommands() {
+      return StubIo.commands.map(function(c) { return c[2] }).filter(function(c) { return c === "start" || c === "stop" })
+    }
+    function releaseNotes() {
+      return Quickshell.detached.filter(function(c) { return String(c[c.length - 1]).indexOf("leaves timers alone until") !== -1 }).length
+    }
+    // Several phases more: they are announced, and no timer is touched, running or not.
+    function verifyReleased(notes) {
+      compare(service.pomodoroRunning, true, "the countdown goes on")
+      compare(releaseNotes(), notes === undefined ? 1 : notes)
+      StubIo.reset()
+      var phases = Quickshell.detached.length
+      for (var i = 0; i < 4; i++) {
+        service.running = i < 2 ? { id: "Z" } : null
+        service.skipPomodoroPhase()
+        finishAll(payload())
+      }
+      compare(timerCommands(), [])
+      compare(Quickshell.detached.length, phases + 4)
+    }
+
+    function test_automatic_changes_name_their_account_and_manual_ones_do_not() {
+      service.applyPayload(payload({ pomodoroAutoTimer: true }))
+      service.startPomodoro()
+      compare(sentArgs(), plainStart + bound + " --only-if-idle")
+      lastProcess().finish(payload({ running: { id: "N" } }), 0)
+      service.skipPomodoroPhase()
+      compare(sentArgs(), "stop --expected-id N" + bound)
+      lastProcess().finish(payload(), 0)
+      service.start("", "", "", [], false)
+      compare(sentArgs(), plainStart)
+      lastProcess().finish(payload({ running: { id: "N" } }), 0)
+      service.stop()
+      compare(sentArgs(), "stop --expected-id N")
+      lastProcess().finish(payload({ running: { id: "N" } }), 0)
+      service.discard()
+      compare(sentArgs(), "discard --expected-id N")
+    }
+
+    function test_an_account_change_ends_automation_for_the_session_data() {
+      function committed(act, out) { return function() { act(); lastProcess().finish(out, 0) } }
+      function poll(out) { return function() { service.refresh(false, true); lastProcess().finish(out, 0) } }
+      function switchTo(id) { service.switchWorkspace(id) }
+      var w2 = payload({ workspaceId: "w2" }), out = payload({ configured: false, authSource: "", userId: "", workspaceId: "" })
+      return [
+        { tag: "workspace", act: committed(function() { switchTo("w2") }, w2) },
+        { tag: "workspace, not loaded", act: committed(function() { switchTo("w2") }, switchedButNotLoaded()) },
+        { tag: "workspace, crashed", unknown: true, act: function() { switchTo("w2"); lastProcess().finish("", 1, "boom") } },
+        { tag: "workspace, garbage", unknown: true, act: committed(function() { switchTo("w2") }, "x") },
+        { tag: "key, offline", unknown: true, act: committed(function() { service.saveKey("k") }, offline) },
+        { tag: "workspace, server error", unknown: true, act: committed(function() { switchTo("w2") }, offline.replace(": 0", ": 503")) },
+        { tag: "workspace, failed oddly", unknown: true, act: committed(function() { switchTo("w2") }, '{"ok": false, "configured": true, "authSource": "api-key", "error": "helper failed"}') },
+        { tag: "away and back", act: function() {
+          switchTo("w2"); switchTo("w1")
+          lastProcess().finish(w2, 0); lastProcess().finish(payload(), 0)
+        } },
+        { tag: "key", act: committed(function() { service.saveKey("k") }, payload({ userId: "u2" })) },
+        { tag: "key of the same user", act: committed(function() { service.saveKey("k") }, payload()) },
+        { tag: "key, not loaded", act: committed(function() { service.saveKey("k") }, switchedButNotLoaded({ userId: "u1", workspaceId: "w1" })) },
+        { tag: "desktop", act: committed(function() { service.connectDesktop() }, payload({ authSource: "desktop-app" })) },
+        { tag: "disconnect", act: committed(function() { service.clearKey() }, out) },
+        { tag: "switch overtaken by a refused key", act: function() {
+          switchTo("w2")
+          var change = lastProcess()
+          service.saveKey("k")
+          var key = lastProcess()
+          change.finish(w2, 0) // not shown
+          key.finish(refusedChange, 0)
+        } },
+        { tag: "poll: workspace", act: poll(w2) },
+        { tag: "poll: user", act: poll(payload({ userId: "u2" })) },
+        { tag: "poll: away and back", act: function() { poll(w2)(); finishAll(w2); poll(payload())() } },
+        { tag: "poll: credential", act: poll('{"ok": false, "configured": true, "authSource": "desktop-app", "error": "offline"}') },
+        { tag: "poll: disconnected", act: poll(out) },
+        { tag: "poll: session lost", act: poll('{"ok": false, "configured": false, "authSource": "", "error": "x"}') },
+        { tag: "range", act: function() { service.fetchRange("2026-12-01", "2026-12-02"); lastProcess().finish(payload({ rangeOnly: true, workspaceId: "w2" }), 0) } }
+      ]
+    }
+    function test_an_account_change_ends_automation_for_the_session(row) {
+      startSession({ id: "A" })
+      service.applyPayload(payload({ pendingCount: 0, pendingQueueToken: "", running: { id: "A" } }))
+      row.act()
+      compare(String(Quickshell.detached[0]).indexOf("The account change could not be confirmed.") !== -1, row.unknown === true)
+      compare(String(Quickshell.detached[0]).indexOf("The account or workspace changed.") !== -1, row.unknown !== true)
+      wait(0) // a refresh that follows
+      finishAll(payload({ workspaceId: service.workspaceId, userId: service.userId, authSource: service.authSource, configured: service.configured }))
+      verifyReleased()
+
+      // Started anew, it works in the account that is there now.
+      if (!service.configured || service.readOnly) return
+      service.stopPomodoro()
+      service.applyPayload(payload({ workspaceId: "w3", userId: "u3" }))
+      service.startPomodoro()
+      compare(sentArgs(), plainStart + " --expected-workspace w3 --expected-user u3 --only-if-idle")
+    }
+
+    function test_no_note_without_auto_sync() {
+      service.applyPayload(payload({ pomodoroAutoTimer: false }))
+      service.startPomodoro()
+      service.applyPayload(payload({ pomodoroAutoTimer: false, workspaceId: "w2" }))
+      compare(releaseNotes(), 0)
+      service.pomodoroAutoTimer = true
+      verifyReleased(0)
+    }
+
+    function test_a_refused_account_change_leaves_the_session_alone_data() {
+      return [
+        { tag: "unknown workspace", act: function() { service.switchWorkspace("w2") }, out: refusedChange },
+        { tag: "unsent changes", act: function() { service.switchWorkspace("w2") }, out: refusal() },
+        { tag: "bad key", act: function() { service.saveKey("k") }, out: '{"ok": false, "configured": true, "authSource": "api-key", "httpStatus": 401, "error": "no"}' },
+        { tag: "desktop", act: function() { service.connectDesktop() }, out: accountRefusal("connect-desktop") },
+        { tag: "disconnect", act: function() { service.clearKey() }, out: accountRefusal("clear-key") }
+      ]
+    }
+    function test_a_refused_account_change_leaves_the_session_alone(row) {
+      startSession({ id: "A" })
+      service.applyPayload(payload({ pendingCount: 0, pendingQueueToken: "", running: { id: "A" } }))
+      row.act()
+      service.skipPomodoroPhase() // focus ends before the answer
+      compare(timerCommands(), [])
+      lastProcess().finish(row.out, 0)
+      compare(sentArgs(), "stop --expected-id A" + bound)
+      lastProcess().finish(payload(), 0)
+      service.skipPomodoroPhase()
+      compare(sent(), "start")
+      compare(releaseNotes(), 0)
+    }
+
+    function test_picking_the_workspace_in_use_changes_nothing() {
+      startSession({ id: "A" })
+      service.switchWorkspace("w2")
+      service.switchWorkspace("w1")
+      lastProcess().finish(refusedChange, 0)
+      lastProcess().finish(payload({ running: { id: "A" } }), 0)
+      compare(releaseNotes(), 0)
+      service.skipPomodoroPhase()
+      compare(sent(), "stop")
+    }
+
+    function test_a_question_before_an_account_change_is_no_change() {
+      startSession({ id: "A" })
+      service.applyPayload(payload({ pendingCount: 3, pendingQueueToken: "q1", running: { id: "A" } }))
+      service.clearKey()
+      compare([service.discardToken, StubIo.started.length], ["q1", 0])
+      service.cancelDiscard()
+      service.skipPomodoroPhase()
+      compare(sent(), "stop")
+    }
+
+    // The change waits for the save. Issuing the account change drops it, whatever the answer.
+    function test_a_waiting_change_is_dropped_by_an_account_change_data() {
+      var rows = []
+      ;["switch-workspace", "set-key", "connect-desktop", "clear-key"].forEach(function(command) {
+        ;["stop", "start"].forEach(function(wish) {
+          ;[true, false].forEach(function(refused) {
+            rows.push({ tag: command + ", " + wish + (refused ? ", refused" : ""), command: command, wish: wish, refused: refused })
+          })
+        })
+      })
+      return rows
+    }
+    function test_a_waiting_change_is_dropped_by_an_account_change(row) {
+      startSession({ id: "A" })
+      var now = { pendingCount: 0, pendingQueueToken: "", running: row.wish === "stop" ? { id: "A" } : null }
+      service.applyPayload(payload(now))
+      if (row.wish === "start") service.pomodoroPhase = "break"
+      service.saveConfig({ panelWidth: 600 })
+      var save = lastProcess()
+      service.skipPomodoroPhase()
+      if (row.command === "switch-workspace") service.switchWorkspace("w2")
+      else change(row.command)
+      save.finish(payload(now), 0)
+      finishAll(row.refused ? refusedChange
+        : payload({ workspaceId: "w2", userId: "u2", configured: row.command !== "clear-key", running: { id: "A" } }))
+      compare(timerCommands(), [])
+      if (!row.refused) verifyReleased()
+    }
+
+    function test_a_phase_end_during_a_switch_does_not_reach_the_new_workspace() {
+      startSession({ id: "A" })
+      service.saveConfig({ panelWidth: 600 })
+      service.switchWorkspace("w2") // queued
+      service.skipPomodoroPhase()
+      service.skipPomodoroPhase()
+      service.skipPomodoroPhase()
+      lastProcess().finish(payload({ running: { id: "A" } }), 0)
+      compare(sent(), "switch-workspace")
+      lastProcess().finish(payload({ workspaceId: "w2", running: { id: "A" } }), 0)
+      compare(timerCommands(), [])
+      verifyReleased()
+    }
+
+    function test_a_start_on_its_way_during_a_switch_data() {
+      return [{ tag: "committed" }, { tag: "refused" }]
+    }
+    function test_a_start_on_its_way_during_a_switch(row) {
+      service.applyPayload(payload({ pomodoroAutoTimer: true }))
+      service.startPomodoro()
+      service.switchWorkspace("w2")
+      service.skipPomodoroPhase()
+      lastProcess().finish(payload({ running: { id: "N" } }), 0)
+      compare([sent(), service.running.id], ["switch-workspace", "N"])
+      if (row.tag === "refused") {
+        lastProcess().finish(refusedChange, 0)
+        compare(sentArgs(), "stop --expected-id N" + bound)
+        return
+      }
+      lastProcess().finish(payload({ workspaceId: "w2", running: { id: "W" } }), 0)
+      compare(timerCommands(), ["start"])
+      compare(service.running.id, "W")
+      verifyReleased()
+    }
+
+    function test_a_start_result_is_not_taken_over_by_a_new_key() {
+      service.applyPayload(payload({ pomodoroAutoTimer: true }))
+      service.startPomodoro()
+      var start = lastProcess()
+      service.saveKey("k")
+      var key = lastProcess()
+      service.skipPomodoroPhase()
+      key.finish(payload({ userId: "u2" }), 0)
+      start.finish(payload({ running: { id: "N" } }), 0)
+      compare([service.userId, service.running], ["u2", null])
+      compare(timerCommands(), ["start"])
+      verifyReleased()
+    }
+
+    function test_an_automatic_stop_during_a_switch_is_undone_only_in_its_own_account() {
+      startSession({ id: "A" })
+      service.skipPomodoroPhase()
+      compare(service.running, null)
+      service.switchWorkspace("w2")
+      lastProcess().finish('{"ok": false, "configured": true, "authSource": "api-key", "error": "offline"}', 0)
+      compare([service.workspaceId, service.running.id], ["w1", "A"])
+      lastProcess().finish(switchedButNotLoaded(), 0)
+      compare([service.workspaceId, service.running], ["w2", null])
+      verifyReleased()
+
+      // Its own answer says that another credential is in use.
+      service.stopPomodoro()
+      service.applyPayload(payload())
+      startSession({ id: "A" })
+      service.skipPomodoroPhase()
+      lastProcess().finish(skipped.replace("api-key", "desktop-app"), 0)
+      compare([service.authSource, service.running], ["desktop-app", null])
+    }
+
+    function test_a_skipped_change_is_a_short_note_and_ends_automation() {
+      startSession({ id: "A" })
+      service.skipPomodoroPhase()
+      service.lastError = "earlier"
+      lastProcess().finish(skipped, 0)
+      compare([service.lastError, service.note], ["earlier", "account changed"])
+      compare(service.running.id, "A", "it was not stopped")
+      compare(StubIo.started.length, 1, "not tried again")
+      tryCompare(service, "note", "", 5000)
+      service.lastError = ""
+      verifyReleased()
+    }
+
+    function test_a_timer_that_was_left_alone_is_not_stopped_data() {
+      return [{ tag: "break after the answer" }, { tag: "break before the answer" }, { tag: "answer overtaken by a refused key" }]
+    }
+    function test_a_timer_that_was_left_alone_is_not_stopped(row) {
+      var left = { automationSkipped: true, note: "left alone", running: { id: "local:X", start: "2026-12-27T10:00:00Z" } }
+      service.applyPayload(payload({ pomodoroAutoTimer: true }))
+      service.startPomodoro()
+      if (row.tag === "break before the answer") service.skipPomodoroPhase()
+      var start = lastProcess()
+      if (row.tag === "answer overtaken by a refused key") {
+        service.saveKey("k")
+        start.finish(payload(left), 0)
+        StubIo.started[1].finish(refusedChange, 0)
+        service.applyPayload(payload({ running: left.running }))
+      } else {
+        start.finish(payload(left), 0)
+        compare([service.running.id, service.note, service.lastError], ["local:X", "left alone", ""])
+      }
+      if (service.pomodoroPhase === "work") service.skipPomodoroPhase()
+      // Sent meanwhile, it has its real ID.
+      service.applyPayload(payload({ running: { id: "X", start: left.running.start } }))
+      service.skipPomodoroPhase()
+      service.skipPomodoroPhase()
+      compare(timerCommands(), ["start"])
+      compare(releaseNotes(), 0)
+
+      // Another one that runs when focus ends is stopped, as always.
+      service.applyPayload(payload({ running: { id: "Y", start: "2026-12-27T11:00:00Z" } }))
+      service.skipPomodoroPhase()
+      service.skipPomodoroPhase()
+      compare(sentArgs(), "stop --expected-id Y" + bound)
+      lastProcess().finish(payload({ running: { id: "X", start: left.running.start } }), 0)
+
+      // So is this one in a session started while it was known to run.
+      service.stopPomodoro()
+      service.startPomodoro()
+      service.skipPomodoroPhase()
+      compare(sentArgs(), "stop --expected-id X" + bound)
+    }
+
+    function test_a_session_started_without_an_account_never_changes_timers() {
+      service.applyPayload(payload({ configured: false, authSource: "", userId: "", workspaceId: "" }))
+      service.startPomodoro()
+      verify(String(Quickshell.detached[0]).indexOf("No Clockify account is loaded yet") !== -1)
+      service.applyPayload(payload())
+      verifyReleased(0)
+    }
+
+    // The panel shows no timer there, but cannot know: the helper has to look.
+    function test_a_session_started_after_a_switch_that_was_not_loaded() {
+      service.applyPayload(payload({ pomodoroAutoTimer: true, running: { id: "A" }, defaultProjectId: "p1" }))
+      service.switchWorkspace("w2")
+      lastProcess().finish(switchedButNotLoaded(), 0)
+      service.startPomodoro()
+      compare(sentArgs(), plainStart + " --expected-workspace w2 --expected-user u1 --only-if-idle")
+      lastProcess().finish(payload({ workspaceId: "w2", automationSkipped: true, running: { id: "S" } }), 0)
+      compare(service.running.id, "S")
+      service.skipPomodoroPhase()
+      compare(timerCommands(), ["start"])
+    }
+
+    // The timer that does it fires once a minute.
+    function idleCheck() {
+      for (var i = 0; i < service.resources.length; i++)
+        if (service.resources[i].interval === 60000) service.resources[i].triggered()
+    }
+    function idleStop(id) {
+      service.applyPayload(payload({ stopOnIdle: true, idleStopMin: 60, running: { id: id, start: "2020-01-01T00:00:00Z" } }))
+      idleCheck()
+      compare(Quickshell.detached.length, 0, "nothing is known yet")
+    }
+    function test_idle_auto_stop_says_what_happened_data() {
+      var not = "The running timer was not stopped after 60 minutes: the account or workspace changed."
+      var unsure = "Could not confirm that the running timer was stopped after 60 minutes: "
+      return [
+        { tag: "stopped", out: payload(), text: "Stopped running timer after 60 minutes." },
+        { tag: "queued", out: payload({ queued: true, rateLimited: true }), text: "Stopped running timer after 60 minutes. The stop is saved and will sync with Clockify later." },
+        { tag: "skipped", out: skipped, text: not },
+        { tag: "gone", out: payload({ error: "No timer is running" }), text: unsure + "No timer is running" },
+        { tag: "refused", out: refusedChange, text: unsure + "no" },
+        { tag: "crashed", out: "", code: 1, text: unsure + "the Clockify helper failed" },
+        { tag: "offline", out: offline, text: unsure + "Clockify did not answer. It will be tried again while the timer runs." },
+        { tag: "overtaken by a new key", out: payload(), key: true, text: "Stopped running timer after 60 minutes." }
+      ]
+    }
+    function test_idle_auto_stop_says_what_happened(row) {
+      idleStop("idle " + row.tag)
+      var stop = lastProcess()
+      if (row.key) service.saveKey("k")
+      stop.finish(row.out, row.code || 0)
+      compare(Quickshell.detached.length, 1)
+      compare(Quickshell.detached[0].slice(-2), ["Clockify Auto-Stop", row.text])
+      idleCheck()
+      idleCheck()
+      compare([timerCommands().length, Quickshell.detached.length], [1, 1], "no retry at once")
+    }
+
+    function test_an_idle_auto_stop_without_an_answer_is_tried_again_later() {
+      idleStop("R")
+      lastProcess().finish(offline, 0)
+      verify(service._autoStopRetryMs > Date.now() + 890000)
+      for (var i = 2; i < 4; i++) {
+        service._autoStopRetryMs = Date.now() - 1 // 15 minutes later
+        idleCheck()
+        idleCheck()
+        compare(timerCommands().length, i)
+        lastProcess().finish(i === 2 ? offline : payload(), 0)
+      }
+      idleCheck()
+      compare([timerCommands().length, Quickshell.detached.length], [3, 1], "told once")
+    }
+
+    function test_a_skipped_change_loads_the_current_account_once() {
+      startSession({ id: "A" })
+      service.skipPomodoroPhase()
+      service.saveConfig({ panelWidth: 600 })
+      lastProcess().finish(skipped, 0)
+      var save = lastProcess()
+      wait(4000)
+      compare(StubIo.commands.length, 2, "not while the helper is busy")
+      save.finish(payload({ running: { id: "A" } }), 0)
+      service.rateLimitedUntilMs = Date.now() + 600000
+      wait(4000)
+      compare(StubIo.commands.length, 2, "nor during the backoff")
+      service.rateLimitedUntilMs = 0
+      tryVerify(function() { return StubIo.commands.length === 3 })
+      compare(sentArgs(), "status --full")
+      lastProcess().finish(payload({ workspaceId: "w2", running: null, stopOnIdle: false }), 0)
+      compare([service.workspaceId, service.running], ["w2", null])
+      wait(4000)
+      compare(StubIo.commands.length, 3, "once")
+      service.stopPomodoro()
+      service.startPomodoro()
+      compare(sentArgs(), plainStart + " --expected-workspace w2 --expected-user u1 --only-if-idle")
+    }
+
+    function test_idle_auto_stop_never_waits_behind_an_account_change() {
+      var old = { id: "A", start: "2020-01-01T00:00:00Z" }
+      service.applyPayload(payload({ stopOnIdle: true, idleStopMin: 60, running: old }))
+      service.saveKey("k")
+      idleCheck()
+      compare([service.running.id, Quickshell.detached.length], ["A", 0])
+      lastProcess().finish(refusedChange, 0)
+      compare(timerCommands(), [])
+      idleCheck()
+      compare(sentArgs(), "stop --expected-id A" + bound)
+      service.switchWorkspace("w2")
+      lastProcess().finish(skipped, 0)
+      compare([service.running.id, service.lastError, service.note], ["A", "no", "account changed"])
+      lastProcess().finish(payload({ workspaceId: "w2", stopOnIdle: true, idleStopMin: 60, running: { id: "B", start: old.start } }), 0)
+      idleCheck()
+      compare(sentArgs(), "stop --expected-id B --expected-workspace w2 --expected-user u1")
+      idleCheck()
+      compare(timerCommands(), ["stop", "stop"], "once each")
     }
   }
 }

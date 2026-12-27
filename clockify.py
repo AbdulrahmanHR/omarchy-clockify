@@ -132,6 +132,25 @@ class SwitchedWorkspaceNotLoaded(ApiError):
         self.fields = dict({k: v for k, v in known.items() if v}, workspaceSwitched=True, workspaceId=ws_id)
 
 
+class AutomationSkipped(ApiError):
+    """An automatic start or stop meant for another account or workspace than the one in use. Raised
+    before anything was sent that changes something, replayed or queued."""
+
+    fields = {"automationSkipped": True}
+
+    def __init__(self):
+        super().__init__("The account or workspace changed — the automatic timer change was skipped", 409)
+
+
+class TimerAlreadyRunning(ApiError):
+    """start --only-if-idle found a running timer. entry is it as Clockify returned it, or None for
+    a timer that so far runs only in the local queue."""
+
+    def __init__(self, entry=None):
+        super().__init__("A timer is already running — Pomodoro left it alone", 409)
+        self.entry = entry
+
+
 class Identity:
     """Authenticated user and active workspace."""
 
@@ -3780,12 +3799,14 @@ def _checkpointed_create(
     path=None,
     exclude_ids=None,
     known_running_ids=None,
+    before_send=None,
 ):
     """POST a new time entry behind a durable "create in flight" checkpoint in pending.json.
 
     The checkpoint is written (fsync + rename) before the POST and removed only after a confirmed
     success response. If the outcome is unknown (lost response, crash, gateway error) it stays as a
     createAmbiguous op that the next flush reconciles against the server instead of re-POSTing.
+    before_send runs last before that checkpoint and the POST; if it raises, nothing is saved or sent.
     """
     expected_auth_sig = _auth_signature(config)
     ws_id = str(ident.workspace_id or "").strip()
@@ -3811,6 +3832,8 @@ def _checkpointed_create(
     with _sync_lock():
         # Pre-POST snapshot of entries that already match: these are never offered as candidates.
         op["preexistingIds"] = _snapshot_preexisting_matches(ident, api, body, known_running_ids=known_running_ids)
+        if before_send is not None:
+            before_send()
         op["checkpointAt"] = utc_stamp(now_utc())
         _write_pending_ops_strict(ws_id, uid, fp, expected_auth_sig, lambda latest: latest + [dict(op)])
         try:
@@ -5149,6 +5172,34 @@ def open_client(config, force_identity=False):
     return api, fast_identity(config, api, force_network=force_identity), source
 
 
+def _open_expected_client(config, args):
+    """open_client for a command that automation may bind to the account and workspace it was meant
+    for (--expected-workspace / --expected-user; one that is left out is not checked). Anything else
+    in use, an empty expected value or no account at all raises AutomationSkipped. Called under the
+    sync lock, before the queue is replayed. What can be told from the settings is refused without a
+    request; the rest is compared with the identity that the command's own requests use. The settings
+    must also still be those that _check_request_scope compares each request with."""
+    workspace, user = getattr(args, "expected_workspace", None), getattr(args, "expected_user", None)
+    if workspace is None and user is None:
+        return open_client(config)
+
+    def _differs(expected, actual):
+        return expected is not None and expected.strip() != actual
+
+    stored = str(config.get("workspaceId") or "").strip()
+    scope = getattr(_REQUEST_SCOPE, "scope", None)
+    if (
+        any(value is not None and not value.strip() for value in (workspace, user))
+        or (stored and _differs(workspace, stored))
+        or (scope is not None and not _replay_scope_current(*scope))
+    ):
+        raise AutomationSkipped()
+    api, ident, source = open_client(config)
+    if not api or _differs(workspace, ident.workspace_id) or _differs(user, ident.user_id):
+        raise AutomationSkipped()
+    return api, ident, source
+
+
 def remember_host(config, api):
     host = str(api.good_host or "")
     if host and host != str(config.get("apiHost") or ""):
@@ -5436,7 +5487,54 @@ def _find_cached_entry(overlaid, entry_id):
     return None
 
 
+def _local_timer_running(overlaid):
+    running = overlaid.get("running")
+    return isinstance(running, dict) and str(running.get("id") or "").startswith("local:")
+
+
+def _require_idle(config, api, ident, source, auth_fp):
+    """Raise unless Clockify answers right now that no timer is running and none runs in the local
+    queue. Unlike time_entries, only a real list counts: an empty or odd answer proves nothing.
+
+    The API offers no conditional create, so a timer started elsewhere between this answer and the
+    arrival of the POST cannot be seen. The caller sends the POST directly after this, which keeps
+    that gap to one round trip."""
+    if _local_timer_running(_cached_state_with_overlay(config, ident, source, auth_fp)):
+        raise TimerAlreadyRunning()
+    entries = api.call(
+        "GET",
+        "/workspaces/%s/user/%s/time-entries" % (ident.workspace_id, ident.user_id),
+        params={"hydrated": "true", "in-progress": "true"},
+    )
+    if entries == []:
+        return
+    entry = entries[0] if isinstance(entries, list) else None
+    if not isinstance(entry, dict) or not entry.get("id"):
+        raise ApiError("Clockify did not confirm that no timer is running — nothing was started")
+    raise TimerAlreadyRunning(entry)
+
+
+def _left_alone_payload(config, api, ident, source, auth_fp, found):
+    """The answer of start --only-if-idle when a timer was already running: that timer, untouched."""
+    payload = None
+    if found.entry is not None:
+        try:
+            payload = fast_mutation_snapshot(config, api, ident, auth_source=source, running_raw=found.entry)
+        except ApiError:
+            pass  # no cache and it could not be loaded: what is known is still shown
+    if payload is None:
+        payload = _cached_state_with_overlay(config, ident, source, auth_fp)
+        if found.entry is not None:
+            payload["running"] = entry_view(found.entry, {})
+    payload["automationSkipped"] = True
+    payload["note"] = str(found)
+    remember_host(config, api)
+    return payload
+
+
 def _save_start_defaults(config, args, project_id):
+    if getattr(args, "only_if_idle", False):
+        return  # an automatic start is not a choice of the user
     updates = {}
     if args.project is not None and project_id != str(config.get("defaultProjectId") or ""):
         config["defaultProjectId"] = project_id
@@ -5455,8 +5553,11 @@ def _save_start_defaults(config, args, project_id):
 
 @_user_write
 def cmd_start(args):
+    """Stop the running timer and start a new one. With --only-if-idle (automation) nothing is ever
+    stopped and nothing is queued for later: the timer is created only if _require_idle passes
+    directly before the POST."""
     config = load_config()
-    api, ident, source = open_client(config)
+    api, ident, source = _open_expected_client(config, args)
     if not api:
         return unconfigured(config)
     auth_fp = _credential_fingerprint(api.credential, source)
@@ -5488,18 +5589,20 @@ def cmd_start(args):
     stopped_raw = None
     stopped_on_server = False
     checked_no_server_running = False
+    only_if_idle = bool(getattr(args, "only_if_idle", False))
     expected_id = _clean_expected_id(getattr(args, "expected_id", ""))
     overlaid = _cached_state_with_overlay(config, ident, source, auth_fp)
+    if only_if_idle and _local_timer_running(overlaid):
+        return _left_alone_payload(config, api, ident, source, auth_fp, TimerAlreadyRunning())
     expected_id = _guard_local_expected(
         getattr(args, "expected_id", ""), overlaid.get("running"), "start timer",
         load_confirmed_ids(ident.workspace_id, ident.user_id, auth_fp),
     )
-    has_local_running = isinstance(overlaid.get("running"), dict) and str((overlaid.get("running") or {}).get("id") or "").startswith("local:")
     try:
         _flush_before_mutation(config, api, ident, source, auth_fp)
         overlaid = _cached_state_with_overlay(config, ident, source, auth_fp)
-        has_local_running = isinstance(overlaid.get("running"), dict) and str((overlaid.get("running") or {}).get("id") or "").startswith("local:")
-        if not has_local_running:
+        has_local_running = _local_timer_running(overlaid)
+        if not has_local_running and not only_if_idle:
             running_entries = time_entries(ident, api, {"in-progress": "true"})
             fetched_running = running_entries[0] if running_entries else None
             if fetched_running is not None:
@@ -5512,12 +5615,15 @@ def cmd_start(args):
         created_raw = _checkpointed_create(
             config, api, ident, auth_fp, body, kind="start", summary="Start timer",
             known_running_ids=_known_running_ids(has_local_running, fetched_running),
+            before_send=(lambda: _require_idle(config, api, ident, source, auth_fp)) if only_if_idle else None,
         )
+    except TimerAlreadyRunning as found:
+        return _left_alone_payload(config, api, ident, source, auth_fp, found)
     except ApiError as err:
         if getattr(err, "checkpointed", False):
             _save_start_defaults(config, args, project_id)
             return _unconfirmed_create_payload(config, api, ident, source, auth_fp, err, stopped_raw if stopped_on_server else None)
-        if err.code != 429:
+        if err.code != 429 or only_if_idle:
             raise
         overlaid = _cached_state_with_overlay(config, ident, source, auth_fp)
         if stopped_on_server and stopped_raw:
@@ -5579,7 +5685,7 @@ def cmd_start(args):
 @_user_write
 def cmd_stop(args):
     config = load_config()
-    api, ident, source = open_client(config)
+    api, ident, source = _open_expected_client(config, args)
     if not api:
         return unconfigured(config)
     auth_fp = _credential_fingerprint(api.credential, source)
@@ -7436,6 +7542,11 @@ class _Parser(argparse.ArgumentParser):
             raise UsageError(message, exit_status=stop.code) from None
 
 
+def _add_expected_account(command):
+    command.add_argument("--expected-workspace", default=None, help="for automation: skip unless this workspace ID is in use")
+    command.add_argument("--expected-user", default=None, help="for automation: skip unless this user ID is connected")
+
+
 def build_parser():
     parser = _Parser(description="Clockify Control CLI & Omarchy shell bridge")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -7470,12 +7581,16 @@ def build_parser():
     start.add_argument("--billable", dest="billable", action="store_const", const=True, default=None)
     start.add_argument("--no-billable", dest="billable", action="store_const", const=False)
     start.add_argument("--expected-id", default="")
+    start.add_argument("--only-if-idle", action="store_true",
+                       help="for automation: start only if no timer is running; never stops one, never queues the start")
+    _add_expected_account(start)
     start.set_defaults(handler=cmd_start)
 
     stop = commands.add_parser("stop", help="stop the running entry")
     stop.add_argument("--minutes-ago", type=int, default=0)
     stop.add_argument("--at", default=None, help="optional HH:MM or ISO stop time")
     stop.add_argument("--expected-id", default="")
+    _add_expected_account(stop)
     stop.set_defaults(handler=cmd_stop)
 
     discard = commands.add_parser("discard", help="delete the currently running entry without saving")

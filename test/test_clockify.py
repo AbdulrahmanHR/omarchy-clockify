@@ -1254,7 +1254,7 @@ class AuthIsolationTests(unittest.TestCase):
         service_src = service_path.read_text(encoding="utf-8")
         self.assertIn("refreshRequestsPerHour > 0 ? Math.max(15, Math.min(3600, Math.round(3600 / refreshRequestsPerHour))) : 0", service_src)
         self.assertIn("if (rollback !== null && root.configured) root.running = rollback", service_src)
-        self.assertIn("if (parsed && parsed.ok === false && rollback !== null && root.configured)", service_src)
+        self.assertIn("if (parsed && parsed.ok === false && rollback !== null && root.configured", service_src)
         self.assertIn("if (root.isPrimaryMonitor) root.refresh(false, true)", service_src)
 
     def test_quota_ledger_rolling_window_and_exhaustion(self):
