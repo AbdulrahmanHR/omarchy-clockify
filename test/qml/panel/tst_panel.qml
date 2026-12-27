@@ -77,6 +77,8 @@ Item {
       return found[0]
     }
     function click(item) {
+      q("settingsColumn").forceLayout() // on a busy machine the tab may not have been placed yet
+      q("column").forceLayout()
       var flick = q("panelFlick"), y = item.mapToItem(q("column"), 0, 0).y
       if (y < flick.contentY || y + item.height > flick.contentY + flick.height) {
         flick.contentY = Math.max(0, Math.min(y - 60, flick.contentHeight - flick.height))
@@ -438,6 +440,402 @@ Item {
       compare(q("tagsMulti").values, ["g1", "g2"])
     }
 
+    // ---- switching the workspace with unsent changes
+
+    readonly property var twoWorkspaces: [{ id: "w1", name: "Workspace One" }, { id: "w2", name: "<b>Two</b> %1 %2" }]
+    readonly property var queue: ({ workspaces: twoWorkspaces, pendingCount: 3, pendingQueueToken: "q1" })
+    function refuse(over) {
+      StubIo.started[StubIo.started.length - 1].finish(JSON.stringify(Object.assign({ ok: false, configured: true,
+        authSource: "api-key", error: "3 changes have not been sent", httpStatus: 409, workspaceId: "", workspaces: [],
+        projects: [], recentEntries: [], running: null, pendingCount: 3, pendingQueueToken: "q1", workspaceSwitchBlocked: true,
+        workspaceSwitchTarget: "w2", workspaceSwitchPendingCount: 3, workspaceSwitchToken: "q1" }, over || {})), 0)
+      wait(30)
+    }
+    // With the keyboard, as a user does: the list then keeps the pick as its own value.
+    function pick(row) {
+      var list = q("workspaceDropdown")
+      click(list)
+      tryVerify(function() { return list.popupOpen })
+      for (var i = 0; i < 3; i++) keyClick(Qt.Key_Up)
+      for (i = 0; i < row; i++) keyClick(Qt.Key_Down)
+      keyClick(Qt.Key_Return)
+      tryVerify(function() { return !list.popupOpen })
+      wait(30)
+    }
+    function question() {
+      var found = find(q("column"), function(i) { return / will be deleted if you switch to /.test(i.text || "") })
+      return found.length > 0 ? found[0] : null
+    }
+    function footer() { return find(q("column"), function(i) { return /^󰀄  /.test(i.text || "") })[0].text }
+    function setDraft() {
+      top.p.draftProjectId = "p1"
+      top.p.draftTaskId = "t1"
+      top.p.draftTagIds = ["g2"]
+      q("tagsMulti").values = ["g2"]
+      top.p.draftDescription = "Writing"
+    }
+    function draft() { return [top.p.draftProjectId, top.p.draftTaskId, top.p.draftTagIds, q("tagsMulti").values, top.p.draftDescription] }
+
+    function test_refused_switch_asks_and_changes_nothing() {
+      open(queue)
+      q("openEntryEditor")(entry(1))
+      top.p.entryEditDesc = "Typed"
+      top.p.selectTab("settings")
+      wait(30)
+      setDraft()
+      var before = draft()
+      pick(1)
+      compare(commands(), ["switch-workspace --workspace w2"])
+      compare(draft(), before, "not switched yet")
+      compare(footer(), "󰀄  User Name  ·  Workspace One", "nor shown as switched")
+      refuse()
+      var text = question()
+      verify(text, "no question")
+      compare(text.text, "3 unsent changes will be deleted if you switch to \u2039b\u203aTwo\u2039/b\u203a %1 %2.")
+      compare(text.textFormat, Text.PlainText)
+      compare(draft(), before)
+      compare([top.p.editingEntryId, top.p.entryEditDesc], ["e1", "Typed"])
+      compare(q("historyEntries").length, 2)
+      compare(q("workspaceDropdown").currentLabel(), "Workspace One")
+
+      click(button("Cancel"))
+      compare(question(), null)
+      compare(q("statusText"), "")
+      compare(commands().length, 1)
+      compare(draft(), before)
+      compare(q("workspaceDropdown").currentLabel(), "Workspace One")
+
+      pick(1)
+      refuse()
+      verify(question())
+      pick(0) // staying is an answer too
+      compare(question(), null)
+      compare(commands().length, 2)
+    }
+
+    function test_switched_but_not_loaded() {
+      open(Object.assign({}, queue, { defaultProjectId: "p1", defaultTaskId: "t1", defaultTagIds: ["g2"], running: running("r1") }))
+      setDraft()
+      q("openRunningEditor")()
+      q("openEntryEditor")(entry(1))
+      top.p.selectTab("settings")
+      wait(30)
+      pick(1)
+      refuse()
+      verify(question())
+      tryCompare(button("Discard & switch"), "enabled", true, 3000)
+      click(button("Discard & switch"))
+      StubIo.started[1].finish(JSON.stringify({ ok: false, configured: true, authSource: "api-key", error: "Too many requests",
+        httpStatus: 429, rateLimited: true, pendingCount: 0, pendingQueueToken: "", workspaceSwitched: true, workspaceId: "w2" }), 0)
+      wait(30)
+      compare(question(), null)
+      compare(draft(), ["", "", [], [], "Writing"])
+      compare([top.p.editRunningOpen, top.p.editingEntryId, q("historyEntries").length], [false, "", 0])
+      compare(q("workspaceDropdown").value, "w2")
+      compare(q("workspaceDropdown").options.length, 2)
+      verify(footer().indexOf("<b>Two</b>") !== -1, footer())
+      verify(q("statusText").indexOf("Too many requests") === 0)
+      click(button("Refresh all Clockify data"))
+      compare(commands()[2], "status --full")
+      StubIo.started[2].finish(payload(otherAccount({ workspaces: twoWorkspaces })), 0)
+      compare(q("statusText"), "")
+      checkOnlyOtherAccount()
+    }
+
+    function test_going_back_while_switching_ends_where_the_picker_says() {
+      open({ workspaces: twoWorkspaces })
+      top.p.selectTab("settings")
+      wait(30)
+      pick(1)
+      compare(q("workspaceDropdown").value, "w2", "where it is going")
+      pick(1)
+      compare(commands().length, 1, "already going there")
+      pick(0)
+      compare(q("workspaceDropdown").value, "w1")
+      StubIo.started[0].finish(payload(otherAccount({ workspaces: twoWorkspaces })), 0)
+      wait(30)
+      compare(q("workspaceDropdown").value, "w1")
+      compare(commands().length, 2)
+      compare(commands()[1], "switch-workspace --workspace w1")
+      StubIo.started[1].finish(payload({ workspaces: twoWorkspaces }), 0)
+      wait(30)
+      compare([q("workspaceDropdown").value, q("clockify").workspaceId], ["w1", "w1"])
+    }
+
+    function test_repeated_pick_still_asks() {
+      open(queue)
+      top.p.selectTab("settings")
+      wait(30)
+      pick(1)
+      pick(1)
+      refuse()
+      verify(question())
+    }
+
+    function test_discard_and_switch() {
+      open(queue)
+      top.p.selectTab("tracker")
+      wait(30)
+      setDraft()
+      for (var name of ["projectDropdown", "taskDropdown"]) q(name).value = name === "projectDropdown" ? "p1" : "t1" // as after a pick
+      top.p.selectTab("settings")
+      wait(30)
+      pick(1)
+      refuse()
+      var confirm = button("Discard & switch")
+      checkArming(confirm)
+      compare(confirm.enabled, true)
+      q("clockify").saveConfig({ panelWidth: 560 })
+      compare(confirm.enabled, false, "while an action runs")
+      endProcesses()
+      q("clockify").refresh(false)
+      compare(confirm.enabled, false, "while refreshing")
+      endProcesses()
+      compare(confirm.enabled, true)
+      StubIo.reset()
+      click(confirm)
+      compare(commands(), ["switch-workspace --workspace w2 --discard-queue q1"])
+      compare(question(), null)
+      refuse({ workspaceSwitchPendingCount: 1, pendingCount: 1, pendingQueueToken: "q2", workspaceSwitchToken: "q2" })
+      verify(question().text.indexOf("1 unsent change will") === 0, question().text)
+      confirm = button("Discard & switch")
+      checkArming(confirm)
+      compare(draft()[0], "p1")
+      click(confirm)
+      compare(commands()[1], "switch-workspace --workspace w2 --discard-queue q2")
+      StubIo.started[1].finish(payload(otherAccount({ workspaces: twoWorkspaces })), 0)
+      wait(30)
+      compare(question(), null)
+      compare(draft(), ["", "", [], [], "Writing"])
+      compare([q("projectDropdown").value, q("taskDropdown").value], ["", ""])
+      compare(q("workspaceDropdown").value, "w2")
+      apply({ workspaces: twoWorkspaces }) // back to w1 on another monitor
+      compare(q("workspaceDropdown").currentLabel(), "Workspace One")
+      top.p.draftProjectId = "p1"
+      compare(q("projectDropdown").value, "p1", "the list follows the draft again")
+    }
+
+    function test_workspace_changed_elsewhere_starts_the_draft_over() {
+      open({ defaultProjectId: "p1", defaultTaskId: "t1", defaultTagIds: ["g2"] })
+      setDraft()
+      apply({ defaultProjectId: "p1", defaultTaskId: "t1", defaultTagIds: ["g2"], userName: "Renamed" })
+      compare(draft(), ["p1", "t1", ["g2"], ["g2"], "Writing"], "same workspace")
+      apply(otherAccount())
+      compare(draft(), ["", "", [], [], "Writing"], "no old default either")
+      apply(otherAccount({ workspaceId: "w3", defaultProjectId: "q1", running: running("r1", { projectId: "q1", tagIds: ["g7"] }) }))
+      compare(draft().slice(0, 4), ["q1", "", ["g7"], ["g7"]])
+    }
+
+    function test_the_question_goes_with_the_panel() {
+      open(queue)
+      top.p.selectTab("settings")
+      wait(30)
+      pick(1)
+      refuse()
+      verify(question())
+      keyClick(Qt.Key_Escape)
+      compare(top.p.opened, false)
+      top.p.open()
+      wait(30)
+      compare(question(), null)
+      compare(q("clockify").discardToken, "")
+      compare(q("statusText"), "")
+    }
+
+    function test_the_question_fits_next_to_the_picker_data() {
+      return [{ tag: "380", width: 380 }, { tag: "560", width: 560 }]
+    }
+    function test_the_question_fits_next_to_the_picker(data) {
+      var long = "Two\nlines " + "W".repeat(300)
+      open(Object.assign({}, queue, { panelWidth: data.width, workspaces: [{ id: "w1", name: "One" }, { id: "w2", name: long }] }))
+      top.p.selectTab("settings")
+      q("clockify").switchWorkspace("w2")
+      refuse({ workspaceSwitchPendingCount: 12345 })
+      var text = question(), list = q("workspaceDropdown")
+      verify(text.text.indexOf("switch to Two lines WWW") !== -1 && text.text.length < 130, text.text)
+      verify(!text.truncated && text.contentWidth <= text.width, "all of it is shown")
+      var gap = text.mapToItem(list, 0, 0).y - list.height
+      verify(gap > 0 && gap < 40, "right below the picker: " + gap)
+      var card = text.parent.parent
+      for (var name of ["Discard & switch", "Cancel"]) {
+        var b = button(name), end = b.mapToItem(card, b.width, b.height)
+        compare(b.width, b.implicitWidth)
+        verify(end.x <= card.width && end.y <= card.height, name)
+      }
+      compare(overflow(), [])
+    }
+
+    // ---- changing the credential with unsent changes
+
+    readonly property string key: "SeCrEtKey123"
+    function refuseAccount(command, over) {
+      StubIo.started[StubIo.started.length - 1].finish(JSON.stringify(Object.assign({ ok: false, configured: true,
+        authSource: "api-key", error: "2 changes have not been sent", httpStatus: 409, pendingCount: 0, pendingQueueToken: "",
+        accountChangeBlocked: command, accountChangePendingCount: 2, accountChangeToken: "s1" }, over || {})), 0)
+      wait(40)
+    }
+    // How long arming takes is tested in tst_service.qml: a slow run must not depend on it.
+    function checkArming(confirm) {
+      q("clockify").pendingActionArmed = false
+      verify(!confirm.enabled)
+      q("clockify").pendingActionArmed = true
+    }
+    // Without the refresh that follows the start when nothing is loaded.
+    function sent() { return commands().filter(function(c) { return c.indexOf("status") !== 0 }) }
+    function accountQuestion() {
+      var found = find(q("column"), function(i) { return / will be deleted if you /.test(i.text || "") })
+      return found.length > 0 ? found[0].text : ""
+    }
+    function type(field, text) {
+      click(field)
+      for (var i = 0; i < text.length; i++) keyClick(text[i])
+      compare(field.secret(), text)
+    }
+    // Every string in the service, its processes and the panel itself.
+    function keyKept() {
+      var out = [], held = function(name, o) {
+        for (var n in o) {
+          var v
+          try { v = o[n] } catch (e) { continue }
+          if (typeof v === "function" || v === null || v === undefined) continue
+          if (typeof v === "object" && !Array.isArray(v) && String(v).indexOf("[object Object]") !== 0) continue
+          var s = typeof v === "object" ? JSON.stringify(v) : String(v)
+          if (s && s.indexOf(tc.key) !== -1) out.push(name + "." + n)
+        }
+      }
+      held("service", q("clockify"))
+      held("panel", top.p)
+      StubIo.started.forEach(function(x, i) { held("process" + i, x) })
+      find(q("column"), function(i) { if (i.secret === undefined) held(String(i), i); return false })
+      return out
+    }
+    function placed(command) {
+      var prompt = find(q("column"), function(i) { return i.commands !== undefined })
+      compare(prompt.length, 1)
+      var y = prompt[0].mapToItem(q("panelFlick"), 0, 0).y
+      verify(y >= 0 && y + prompt[0].height <= q("panelFlick").height + 1, "in view: " + y)
+      compare(overflow(), [])
+    }
+
+    function test_replacing_a_key_asks_and_keeps_it_in_its_field_data() {
+      return [{ tag: "settings 380", width: 380, session: { authSource: "desktop-app" }, field: "settingsKeyField", button: "Use API Key" },
+              { tag: "settings 560", width: 560, session: { authSource: "desktop-app" }, field: "settingsKeyField", button: "Use API Key" },
+              { tag: "connect screen 380", width: 380, session: { configured: false, authSource: "" }, field: "keyField", button: "Connect" }]
+    }
+    function test_replacing_a_key_asks_and_keeps_it_in_its_field(data) {
+      open(Object.assign({}, { panelWidth: data.width, panelHeight: 600, pendingCount: 1, pendingQueueToken: "q1" }, data.session))
+      top.p.selectTab("settings")
+      wait(40)
+      var field = q(data.field)
+      q("clockify").note = "a " + tc.key
+      verify(keyKept().length >= 2, "the search finds it: " + keyKept()) // the service and the status line
+      q("clockify").note = ""
+      for (var end of ["cancel", "close", "confirm"]) {
+        if (end !== "cancel") { endProcesses(); StubIo.reset(); wait(30) }
+        type(field, tc.key)
+        if (end === "close") keyClick(Qt.Key_Return)
+        else click(button(data.button))
+        wait(40)
+        compare(accountQuestion(), "1 unsent change will be deleted if you use a new API key.")
+        placed()
+        compare(sent(), [])
+        compare(field.secret(), tc.key)
+        compare(keyKept(), [], "nowhere else")
+        verify(q("keyCatcher").activeFocus)
+        if (end === "cancel") click(button("Cancel"))
+        else if (end === "close") {
+          keyClick(Qt.Key_Escape)
+          compare(top.p.opened, false)
+          compare(field.secret(), "")
+          top.p.open()
+          top.p.selectTab("settings")
+          wait(40)
+          endProcesses()
+        } else {
+          endProcesses() // the refresh after the start; reset() alone would leave it running
+          checkArming(button("Discard & continue"))
+          StubIo.reset()
+          click(button("Discard & continue"))
+          compare(sent(), ["set-key --discard-queue q1"])
+          StubIo.started[0].started() // the helper reads it
+        }
+        compare(field.secret(), "", end)
+        compare(accountQuestion(), "")
+        compare(keyKept(), [], end)
+      }
+    }
+
+    function test_key_refused_by_the_helper_is_entered_again() {
+      open({ authSource: "desktop-app", panelHeight: 600 }) // the queue is another account's
+      top.p.selectTab("settings")
+      wait(40)
+      var field = q("settingsKeyField")
+      type(field, tc.key)
+      click(button("Use API Key"))
+      compare(sent(), ["set-key"])
+      compare(field.secret(), "")
+      StubIo.started[0].started()
+      refuseAccount("set-key", { authSource: "desktop-app" })
+      compare(accountQuestion(), "2 unsent changes will be deleted if you use a new API key. Enter the key again to continue.")
+      verify(field.activeFocus)
+      placed()
+      compare(q("historyEntries").length, 2)
+      verify(footer().indexOf("User Name") !== -1)
+      tryCompare(q("clockify"), "pendingActionArmed", true, 3000)
+      compare(button("Discard & continue").enabled, false, "no key yet")
+      type(field, tc.key)
+      keyClick(Qt.Key_Return)
+      compare(sent().length, 1, "Enter does not confirm")
+      compare(field.secret(), tc.key)
+      compare(accountQuestion(), "2 unsent changes will be deleted if you use a new API key.")
+      click(button("Discard & continue"))
+      compare(sent()[1], "set-key --discard-queue s1")
+    }
+
+    function test_removing_the_account_asks_data() {
+      return [{ tag: "forget 380", width: 380, session: {}, button: "Forget API Key", verb: "forget the API key", command: "clear-key" },
+              { tag: "disconnect 560", width: 560, session: { authSource: "desktop-app" }, button: "Disconnect Desktop Session", verb: "disconnect", command: "clear-key" },
+              { tag: "expired 380", width: 380, session: { configured: false, desktopSessionExpired: true, authSource: "desktop-app" }, button: "Disconnect", verb: "disconnect", command: "clear-key" },
+              { tag: "connect 560", width: 560, session: { configured: false, authSource: "" }, button: "Desktop Session (Read-Only)", verb: "connect Clockify Desktop", command: "connect-desktop" }]
+    }
+    function test_removing_the_account_asks(data) {
+      var known = data.session.configured !== false
+      open(Object.assign({ panelWidth: data.width, panelHeight: 600 }, data.session, known ? { pendingCount: 2, pendingQueueToken: "s1" } : {}))
+      if (known) {
+        // The old key may have been rejected already.
+        q("clockify").applyPayload(JSON.stringify({ ok: false, error: "HTTP 401", httpStatus: 401, configured: true,
+          authSource: data.session.authSource || "api-key", pendingCount: 2, pendingQueueToken: "s1" }))
+        top.p.selectTab("settings")
+        wait(40)
+      }
+      click(button(data.button))
+      if (!known) {
+        compare(sent(), [data.command])
+        refuseAccount(data.command, data.session)
+        endProcesses()
+        StubIo.reset()
+      }
+      wait(40)
+      compare(sent(), [])
+      compare(accountQuestion(), "2 unsent changes will be deleted if you " + data.verb + ".")
+      verify(q("statusText") !== "Disconnecting…")
+      placed()
+      var confirm = button("Discard & continue")
+      endProcesses() // the refresh after the start too
+      checkArming(confirm)
+      compare(confirm.enabled, true)
+      q("clockify").saveConfig({ weekStart: "monday" })
+      compare([confirm.enabled, button(data.button).enabled], [false, false], "while an action runs")
+      endProcesses()
+      StubIo.reset()
+      click(confirm)
+      compare(sent(), [data.command + " --discard-queue s1"])
+      StubIo.started[0].finish(payload({ configured: false, authSource: "", pendingCount: 0, pendingQueueToken: "" }), 0)
+      wait(40)
+      compare(accountQuestion(), "")
+      compare(q("clockify").configured, false)
+    }
+
     // ---- nothing runs past the panel's edge
 
     function overflow() {
@@ -474,6 +872,7 @@ Item {
       var bad = []
       var check = function(where) {
         wait(20)
+        for (var i = 0; i < 20 && overflow().length > 0; i++) wait(50) // a busy machine lays it out later
         overflow().forEach(function(b) { bad.push(where + ": " + b) })
       }
       if (data.session.configured === false) {

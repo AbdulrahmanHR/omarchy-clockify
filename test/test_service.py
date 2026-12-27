@@ -46,6 +46,7 @@ function service(over) {
     defaultProjectId: 'p1', defaultTaskId: '', defaultTagIds: [], defaultBillable: false,
     pomodoroAutoTimer: true, pomodoroWorkMin: 25, pomodoroBreakMin: 5,
     pomodoroRunning: false, pomodoroPhase: 'work', pomodoroSecondsLeft: 0,
+    discardFor: '', workspaceSwitchTarget: '', discardToken: '', _discardError: '', pendingArmTimer: { restart() {} },
     quotaRemaining: 30, _savedPrefs: {}, _configError: '', _configErrorSeq: 0, _mutationSeq: 4,
     _automated: false, _pomodoroSync: null,
   };
@@ -118,13 +119,18 @@ class ServiceFunctionTests(unittest.TestCase):
         s.fetchRange('2026-12-01', '2026-12-02');
         s.exportCsv('', '', '', '', '', 'all', '', false);
         s.switchWorkspace('w2');
+        s.discardToken = 'w';
+        s.confirmDiscard();
         s.syncPending(true);
         s.adoptPendingEntry('e9');
         s.clearPending();
         s.decideSetAside('discard');
-        s.clearKey();
-        s.connectDesktop();
-        assert.strictEqual(s.calls.length, 10);
+        for (const command of ['clearKey', 'connectDesktop']) {
+          s[command](); // asks first
+          s.pendingActionArmed = true;
+          s.confirmDiscard();
+        }
+        assert.strictEqual(s.calls.length, 11);
         assert.strictEqual(s.lastError, '');
         """)
 

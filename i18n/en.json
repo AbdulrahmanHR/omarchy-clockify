@@ -11,6 +11,31 @@
   "timesheet.cellLogTip": "%3 · %1 %2 (click to log)",
   "history.allSubtitle": "At most the last %1 days, up to the %2 most recent entries",
   "total.ofTarget": "%1% of %2h",
+  "settings.switchingWorkspace": "Switching workspace…",
+  "discard.switchWorkspace": {
+    "one": "%1 unsent change will be deleted if you switch to %2.",
+    "other": "%1 unsent changes will be deleted if you switch to %2."
+  },
+  "discard.forgetKey": {
+    "one": "%1 unsent change will be deleted if you forget the API key.",
+    "other": "%1 unsent changes will be deleted if you forget the API key."
+  },
+  "discard.replaceKey": {
+    "one": "%1 unsent change will be deleted if you use a new API key.",
+    "other": "%1 unsent changes will be deleted if you use a new API key."
+  },
+  "discard.connectDesktop": {
+    "one": "%1 unsent change will be deleted if you connect Clockify Desktop.",
+    "other": "%1 unsent changes will be deleted if you connect Clockify Desktop."
+  },
+  "discard.disconnect": {
+    "one": "%1 unsent change will be deleted if you disconnect.",
+    "other": "%1 unsent changes will be deleted if you disconnect."
+  },
+  "discard.keyAgain": "Enter the key again to continue.",
+  "discard.confirmSwitch": "Discard & switch",
+  "discard.confirm": "Discard & continue",
+  "discard.cancel": "Cancel",
   "settings.pomodoroEnable": "Enable Pomodoro",
   "settings.pomodoroEnableHint": "Focus and break sessions with notifications"
 }

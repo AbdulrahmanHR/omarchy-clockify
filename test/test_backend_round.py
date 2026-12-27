@@ -25,6 +25,7 @@ import test_clockify as base  # noqa: E402  (as a module: its test classes must 
 
 clockify = base.clockify
 PLUGIN_DIR = base.PLUGIN_DIR
+REAL_API = clockify.Api
 
 
 class _StateCase(unittest.TestCase):
@@ -45,6 +46,16 @@ class _StateCase(unittest.TestCase):
     def _set_config(self, *argv):
         return clockify.cmd_set_config(clockify.build_parser().parse_args(["set-config", *argv]))
 
+    def _mock_api(self, *workspaces):
+        """Every Api the commands create is this in-memory one, listing these workspaces."""
+        api = base.FakeClockify()
+        if workspaces:
+            api.workspaces = [{"id": w, "name": w} for w in workspaces]
+        patcher = mock.patch.object(clockify, "Api", return_value=api)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return api
+
     def _main(self, *argv, status=0):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -63,6 +74,10 @@ class SetConfigWorkspaceTests(_StateCase):
     _transition_during_replay_preparation = base.V1313TransitionTests._transition_during_replay_preparation
     ENTRY = base.V1313TransitionTests.ENTRY
 
+    def setUp(self):
+        super().setUp()
+        self.api = self._mock_api()
+
     def _connected(self, **extra):
         clockify.save_config(dict({"apiKey": "k1", "workspaceId": "w1", "authEpoch": "e1", "defaultProjectId": "p1",
                                    "defaultTaskId": "t1", "defaultTagIds": ["g1"], "defaultBillable": True}, **extra))
@@ -73,7 +88,7 @@ class SetConfigWorkspaceTests(_StateCase):
     def test_another_workspace_is_a_full_account_transition(self):
         self._connected()
         stale_sig = clockify._auth_signature(clockify.load_config())
-        res = self._set_config("--workspace", "w2", "--time-step-min", "7")
+        res = self._set_config("--workspace", "w2", "--time-step-min", "7", *base.discard_queue_args())
         cfg = clockify.load_config()
         self.assertEqual((cfg["workspaceId"], cfg["apiKey"], cfg["timeStepMinutes"]), ("w2", "k1", 7))
         self.assertNotIn(cfg["authEpoch"], ("", "e1"))
@@ -98,7 +113,7 @@ class SetConfigWorkspaceTests(_StateCase):
 
     def test_defaults_given_in_the_same_command_are_kept(self):
         self._connected()
-        self._set_config("--workspace", "w2", "--project", "p9", "--tags", "g8,g9")
+        self._set_config("--workspace", "w2", "--project", "p9", "--tags", "g8,g9", *base.discard_queue_args())
         cfg = clockify.load_config()
         self.assertNotEqual(cfg["authEpoch"], "e1")
         self.assertEqual((cfg["defaultProjectId"], cfg["defaultTaskId"], cfg["defaultTagIds"]), ("p9", "", ["g8", "g9"]))
@@ -117,6 +132,7 @@ class SetConfigWorkspaceTests(_StateCase):
                     self.assertEqual(cfg["panelWidth"], int(argv[-1]))
                     self.assertEqual((res["pendingCount"], res["note"]), (1, "Preferences saved"))
                     self.assertEqual((clockify.pending_path().read_bytes(), clockify.cache_path().read_bytes()), (queue, cache))
+        clockify.Api.assert_not_called()  # and never needs the network
 
     def test_empty_workspace_is_refused_and_nothing_is_saved(self):
         self._connected()
@@ -133,7 +149,7 @@ class SetConfigWorkspaceTests(_StateCase):
         for bad in (["--billable", "maybe"], ["--daily-target-hours", "nan"], ["--weekly-target-hours", "inf"]):
             with self.subTest(bad):
                 with mock.patch.object(clockify, "commit_account_transition", side_effect=AssertionError("validated too late")):
-                    self.assertIs(self._main("set-config", "--workspace", "w2", *bad)["ok"], False)
+                    self.assertIs(self._main("set-config", "--workspace", "w2", *base.discard_queue_args(), *bad)["ok"], False)
                 self.assertEqual(self._files(), before)
 
     def test_switch_during_a_replay_waits_for_it(self):
@@ -146,7 +162,7 @@ class SetConfigWorkspaceTests(_StateCase):
         before = self._files()
         self._hold_sync_lock()
         with mock.patch.object(clockify, "TRANSITION_LOCK_TIMEOUT", 0.2):
-            res = self._main("set-config", "--workspace", "w2", "--panel-width", "700")
+            res = self._main("set-config", "--workspace", "w2", "--panel-width", "700", *base.discard_queue_args())
         self.assertEqual((res["ok"], res["error"], res["httpStatus"]), (False, clockify.SYNC_BUSY_MSG, 409))
         self.assertTrue(res["configured"])
         self.assertEqual((res["workspaceId"] or "w1", res["pendingCount"]), ("w1", 1))
@@ -156,7 +172,7 @@ class SetConfigWorkspaceTests(_StateCase):
         self._connected()
         before = self._files()
         with mock.patch.object(clockify, "save_config", side_effect=OSError(28, "No space left on device")):
-            res = self._main("set-config", "--workspace", "w2")
+            res = self._main("set-config", "--workspace", "w2", *base.discard_queue_args())
         self.assertIs(res["ok"], False)
         self.assertIn("your queued changes are kept", res["error"])
         self.assertEqual(self._files(), before)
@@ -176,7 +192,7 @@ class SetConfigWorkspaceTests(_StateCase):
                 clockify.clear_pending()
                 self._connected()
                 with mock.patch.object(clockify, "save_config", side_effect=crash), self.assertRaises(base._Crash):
-                    self._set_config("--workspace", "w2")
+                    self._set_config("--workspace", "w2", *base.discard_queue_args())
                 self.assertTrue(clockify.transition_manifest_path().exists())
                 self.assertTrue(self._main("set-config")["ok"])
                 self.assertEqual(clockify.load_config()["workspaceId"], workspace)
@@ -222,8 +238,16 @@ class SetConfigWorkspaceTests(_StateCase):
                 except BaseException as error:
                     errors.append(error)
 
+        def _switch(i):  # confirms whatever is queued until it goes through
+            token = []
+            while True:
+                try:
+                    return self._set_config("--workspace", "w%d" % (1 + i % 2), *token)
+                except clockify.WorkspaceSwitchBlocked as error:
+                    token = ["--discard-queue", error.fields["workspaceSwitchToken"]]
+
         steps = (
-            lambda i: self._set_config("--workspace", "w%d" % (1 + i % 2)),
+            _switch,
             lambda i: self._set_config("--panel-width", str(500 + i)),
             lambda i: self._enqueue(self._op("Q%d" % i)),
             lambda i: clockify.cmd_clear_pending(clockify.build_parser().parse_args(["clear-pending"])),
@@ -252,15 +276,16 @@ class WorkspaceInUseTests(_StateCase):
         env.start()
         self.addCleanup(env.stop)
         clockify.save_config({"defaultProjectId": "p1"})  # key from the environment, no workspace saved
+        self.api = self._mock_api()
 
-    def _switch(self, workspace):
+    def _switch(self, workspace, *argv):
         ident = clockify.Identity("u1", workspace, "Tester")
         with mock.patch.object(clockify, "open_client", return_value=(base.FakeClockify(), ident, "api-key")), \
              mock.patch.object(clockify, "snapshot", return_value={"ok": True, "configured": True}):
-            return clockify.cmd_switch_workspace(clockify.build_parser().parse_args(["switch-workspace", "--workspace", workspace]))
+            return clockify.cmd_switch_workspace(clockify.build_parser().parse_args(["switch-workspace", "--workspace", workspace, *argv]))
 
     def _both(self, check):
-        for name, choose in (("set-config", lambda ws: self._set_config("--workspace", ws)), ("switch-workspace", self._switch)):
+        for name, choose in (("set-config", lambda ws, *argv: self._set_config("--workspace", ws, *argv)), ("switch-workspace", self._switch)):
             with self.subTest(name):
                 clockify.clear_pending()
                 clockify.clear_cache()
@@ -282,6 +307,7 @@ class WorkspaceInUseTests(_StateCase):
             clockify.clear_cache()
             choose("w1")
             self.assertEqual([o["opId"] for o in self._pending()], ["A"])
+            clockify.Api.assert_not_called()  # not a switch: nothing to verify
 
         self._both(check)
 
@@ -302,7 +328,7 @@ class WorkspaceInUseTests(_StateCase):
             clockify.save_config({"defaultProjectId": "p1"})
             self._seed_cache()
             self._enqueue(self._op())
-            choose("w2")
+            choose("w2", *base.discard_queue_args())
             cfg = clockify.load_config()
             self.assertTrue(cfg.get("authEpoch"))
             self.assertEqual((cfg["workspaceId"], cfg["defaultProjectId"]), ("w2", ""))
@@ -316,7 +342,10 @@ class WorkspaceInUseTests(_StateCase):
             self._seed_cache()
             self._enqueue(self._op())
             with mock.patch.dict(os.environ, {"CLOCKIFY_API_KEY": "k2"}):
-                choose("w1")
+                with self.assertRaises(clockify.WorkspaceSwitchBlocked) as ctx:
+                    choose("w1")
+                self.assertEqual([o["opId"] for o in self._pending()], ["A"])
+                choose("w1", "--discard-queue", ctx.exception.fields["workspaceSwitchToken"])
             self.assertTrue(clockify.load_config().get("authEpoch"))
             self.assertFalse(clockify.pending_path().exists())
 
@@ -346,8 +375,639 @@ class WorkspaceInUseTests(_StateCase):
         self.assertEqual(clockify.load_config()["authEpoch"], "e1")
         self.assertEqual([o["opId"] for o in self._pending()], ["A"])
         with mock.patch.dict(os.environ, {"CLOCKIFY_API_KEY": "k2"}):  # that queue can never be sent now
-            self.assertEqual(self._switch("w1")["note"], "Workspace switched")
+            with self.assertRaises(clockify.WorkspaceSwitchBlocked) as ctx:
+                self._switch("w1")
+            self.assertTrue(clockify.pending_path().exists())
+            res = self._switch("w1", "--discard-queue", ctx.exception.fields["workspaceSwitchToken"])
+            self.assertEqual(res["note"], "Workspace switched")
         self.assertFalse(clockify.pending_path().exists())
+
+
+class WorkspaceSwitchGuardTests(_StateCase):
+    """Leaving the workspace in use needs Clockify to list the new one, and never deletes unsent
+    changes without a confirmation of exactly those. Same rules for both commands."""
+
+    _leftovers = base.V1314TransitionArchiveTests._leftovers
+    SWITCH_FIELDS = {"workspaceSwitchBlocked", "workspaceSwitchTarget", "workspaceSwitchPendingCount", "workspaceSwitchToken"}
+
+    def setUp(self):
+        super().setUp()
+        self.api = self._mock_api("w1", "w2")
+        self.real_load = clockify.open_client, clockify.snapshot
+        for attr, value in (("open_client", (self.api, clockify.Identity("u1", "w2", "Tester"), "api-key")),
+                            ("snapshot", {"ok": True, "configured": True})):
+            patcher = mock.patch.object(clockify, attr, side_effect=lambda *a, _v=value, **kw: _v)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _state(self):
+        root = Path(os.environ["XDG_CONFIG_HOME"])
+        return {str(p): p.read_bytes() for p in root.rglob("*") if p.is_file() and not p.name.endswith(".lock")}
+
+    def _each_command(self):
+        """Per command: a fresh connected account with one unsent change, and a runner."""
+        for command, extra in (("switch-workspace", []), ("set-config", ["--panel-width", "700"])):
+            with self.subTest(command):
+                for path in clockify._queue_state_paths():
+                    path.unlink(missing_ok=True)
+                clockify.save_config({"apiKey": "k1", "workspaceId": "w1", "authEpoch": "e1", "defaultProjectId": "p1"})
+                self._seed_cache()
+                self._enqueue(self._op())
+                self.api.calls.clear()
+                self.api.hooks.clear()
+                yield lambda ws, *argv, _c=command, _e=extra: self._main(_c, "--workspace", ws, *_e, *argv)
+
+    def _assert_refused(self, res, before, status, *words):
+        self.assertEqual((res["ok"], res["httpStatus"]), (False, status), msg=res)
+        for word in words:
+            self.assertIn(word, res["error"])
+        self.assertEqual(self._state(), before)
+
+    def _assert_blocked(self, res, before, count):
+        self._assert_refused(res, before, 409, "%d change%s not been sent" % (count, " has" if count == 1 else "s have"), "nothing was changed")
+        self.assertEqual({k: res[k] for k in self.SWITCH_FIELDS}, {
+            "workspaceSwitchBlocked": True, "workspaceSwitchTarget": "w2", "workspaceSwitchPendingCount": count,
+            "workspaceSwitchToken": clockify.pending_queue_token()})
+        self.assertTrue(res["workspaceSwitchToken"])
+
+    def _assert_switched(self, res):
+        self.assertTrue(res["ok"], msg=res)
+        self.assertFalse(self.SWITCH_FIELDS & set(res))
+        cfg = clockify.load_config()
+        self.assertEqual((cfg["workspaceId"], cfg["defaultProjectId"]), ("w2", ""))
+        self.assertNotEqual(cfg["authEpoch"], "e1")
+        self.assertFalse(clockify.pending_path().exists())
+        self.assertEqual(self._leftovers(), [])
+
+    def test_a_mistyped_workspace_is_refused_even_when_confirmed(self):
+        for run in self._each_command():
+            before = self._state()
+            for typed in ("w22", "W2", "w", "nope"):
+                for confirm in ([], base.discard_queue_args()):
+                    res = run(typed, *confirm)
+                    self._assert_refused(res, before, 404, typed, "nothing was changed")
+                    self.assertFalse(self.SWITCH_FIELDS & set(res))  # no confirmation is asked for it
+            self.assertEqual({c[:2] for c in self.api.calls}, {("GET", "/workspaces")})
+
+    def test_a_failed_check_changes_nothing(self):
+        def _raises(error):
+            def _hook(*_a):
+                raise error
+            return _hook
+
+        cases = {
+            "offline": (_raises(clockify.ApiError("Clockify did not answer (timed out after 5s)")), 0),
+            "401": (_raises(clockify.ApiError("Clockify rejected credentials", 401)), 401),
+            "403": (_raises(clockify.ApiError("Clockify denied the request", 403)), 403),
+            "429": (_raises(clockify.ApiError("Clockify rate limit reached", 429, retry_after=120)), 429),
+            "500": (_raises(clockify.ApiError("Clockify returned HTTP 500", 500)), 500),
+            "object": (lambda *a: {"id": "w2"}, 0),
+            "text": (lambda *a: "w2", 0),
+            "odd items": (lambda *a: ["w2", None, 5, ["w2"], {"id": ["w2"]}, {"name": "w2"}], 404),
+            "empty": (lambda *a: [], 404),
+        }
+        for run in self._each_command():
+            for name, (hook, status) in cases.items():
+                with self.subTest(name):
+                    self.api.hooks["GET"] = hook
+                    before = self._state()
+                    res = run("w2", *base.discard_queue_args())
+                    self._assert_refused(res, before, status, "nothing was changed")
+                    self.assertEqual(res.get("rateLimited"), True if name == "429" else None)
+                    self.assertEqual(res.get("retryAfterSec"), 120 if name == "429" else None)
+                    self.assertEqual(res["pendingCount"], 1)
+            self.api.hooks.clear()
+            with mock.patch.object(self.api, "call", return_value=None):  # 200 without a body
+                self._assert_refused(run("w2", *base.discard_queue_args()), before, 0, "unexpected answer")
+            with mock.patch.object(clockify, "Api", side_effect=clockify.ApiError("Could not resolve api.clockify.me")):
+                self._assert_refused(run("w2", *base.discard_queue_args()), before, 0, "Could not resolve")
+
+    def test_without_a_credential_nothing_can_be_switched(self):
+        for run in self._each_command():
+            for cfg, words in (({"workspaceId": "w1"}, "no Clockify account is connected"),
+                               ({"workspaceId": "w1", "useDesktopSession": True}, "Desktop session has expired")):
+                clockify.save_config(cfg)
+                before = self._state()
+                with mock.patch.object(clockify, "_discover_desktop_access_token", return_value=""):
+                    self._assert_refused(run("w2", *base.discard_queue_args()), before, 0, words)
+            self.assertEqual(self.api.calls, [])
+
+    def test_a_read_only_desktop_session_can_check_and_switch(self):
+        conn = mock.MagicMock()
+        conn.getresponse.return_value.status = 200
+        conn.getresponse.return_value.read.return_value = b'[{"id": "w2", "name": "Two"}]'
+        for run in self._each_command():
+            clockify.clear_pending()
+            clockify.save_config({"workspaceId": "w1", "authEpoch": "e1", "useDesktopSession": True})
+            client = REAL_API("jwt", "X-Auth-Token", auth_source="desktop-app", addresses=[(2, ("192.0.2.1", 443))])
+            with mock.patch.object(clockify, "_discover_desktop_access_token", return_value="jwt"), \
+                 mock.patch.object(client, "_open", return_value=conn), \
+                 mock.patch.object(clockify, "Api", return_value=client) as factory:
+                self._assert_switched(run("w2"))
+            self.assertEqual(factory.call_args.args[:2], ("jwt", "X-Auth-Token"))
+            self.assertEqual(conn.request.call_args.args[:2], ("GET", clockify.API_PATH + "/workspaces"))
+
+    def test_unsent_changes_need_a_confirmation_of_exactly_those(self):
+        for run in self._each_command():
+            before = self._state()
+            for argv in ([], ["--discard-queue", ""], ["--discard-queue", "0" * 32]):
+                self._assert_blocked(run("w2", *argv), before, 1)
+            shown = run("w2")
+            self.assertEqual(shown["workspaceSwitchToken"], shown["pendingQueueToken"])
+            self._enqueue(self._op("B"))  # queued between the question and the answer
+            before = self._state()
+            again = run("w2", "--discard-queue", shown["workspaceSwitchToken"])
+            self._assert_blocked(again, before, 2)
+            self.assertIn("no longer the ones you confirmed", again["error"])
+            self.assertNotEqual(again["workspaceSwitchToken"], shown["workspaceSwitchToken"])
+            self._assert_switched(run("w2", "--discard-queue", again["workspaceSwitchToken"]))
+
+    def test_a_refused_set_config_saves_none_of_its_preferences(self):
+        for run in self._each_command():
+            run("w2")
+            run("w9")
+            self.assertNotIn("panelWidth", clockify.load_config())
+        self._main("set-config", "--workspace", "w1", "--panel-width", "700")
+        self.assertEqual(clockify.load_config()["panelWidth"], 700)
+
+    def test_changes_queued_while_clockify_is_asked_are_not_lost(self):
+        for run in self._each_command():
+            clockify.clear_pending()
+
+            def _hook(*_a):
+                self._enqueue(self._op("LATE"))
+
+            self.api.hooks["GET"] = _hook
+            res = run("w2")
+            self.assertEqual((res["workspaceSwitchBlocked"], res["workspaceSwitchPendingCount"]), (True, 1))
+            self.assertEqual([o["opId"] for o in self._pending()], ["LATE"])
+            self.assertEqual(clockify.load_config()["workspaceId"], "w1")
+
+    def test_without_unsent_changes_no_confirmation_is_needed(self):
+        for run in self._each_command():
+            token = base.discard_queue_args()
+            clockify.clear_pending()
+            for argv in ([], token):  # an old confirmation of changes that were sent meanwhile is harmless
+                clockify.save_config({"apiKey": "k1", "workspaceId": "w1", "authEpoch": "e1", "defaultProjectId": "p1"})
+                self._assert_switched(run("w2", *argv))
+
+    def test_the_question_to_clockify_is_asked_without_a_lock(self):
+        free = []
+
+        def _hook(*_a):
+            def _probe():
+                try:
+                    with clockify._sync_lock(timeout=0.2), clockify._state_lock():
+                        free.append(True)
+                except clockify.SyncBusyError:
+                    free.append(False)
+
+            self.assertEqual((getattr(clockify._SYNC_LOCK_HELD, "depth", 0), getattr(clockify._STATE_LOCK_HELD, "depth", 0)), (0, 0))
+            other = threading.Thread(target=_probe, daemon=True)
+            other.start()
+            other.join(5)
+
+        for run in self._each_command():
+            free.clear()
+            self.api.hooks["GET"] = _hook
+            self._assert_switched(run("w2", *base.discard_queue_args()))
+            self.assertEqual(free, [True])
+
+    def test_an_account_that_changes_during_the_check_is_checked_itself(self):
+        def _becomes(config):
+            def _hook(*_a):
+                if clockify.load_config().get("apiKey") != config["apiKey"] or clockify.load_config().get("authEpoch") != config["authEpoch"]:
+                    clockify.save_config(config)
+                    return None  # the old account does have w2
+                return [{"id": "w1"}]  # the new one does not
+            return _hook
+
+        for run in self._each_command():
+            for name, config in (("key", {"apiKey": "k2", "workspaceId": "w1", "authEpoch": "e1"}),
+                                 ("generation", {"apiKey": "k1", "workspaceId": "w1", "authEpoch": "e2"})):
+                with self.subTest(name):
+                    clockify.save_config({"apiKey": "k1", "workspaceId": "w1", "authEpoch": "e1"})
+                    queue = clockify.pending_path().read_bytes()
+                    self.api.hooks["GET"] = _becomes(config)
+                    res = run("w2", *base.discard_queue_args())
+                    self.assertEqual((res["ok"], res["httpStatus"]), (False, 404), msg=res)
+                    self.assertEqual(clockify.load_config(), config)
+                    self.assertEqual(clockify.pending_path().read_bytes(), queue)
+
+    def test_an_account_that_keeps_changing_is_refused(self):
+        for run in self._each_command():
+            seen = []
+
+            def _hook(*_a):
+                seen.append(1)
+                clockify.save_config(dict(clockify.load_config(), authEpoch="x%d" % len(seen)))
+
+            self.api.hooks["GET"] = _hook
+            queue = clockify.pending_path().read_bytes()
+            res = run("w2", *base.discard_queue_args())
+            self.assertEqual((res["ok"], res["httpStatus"]), (False, 409))
+            self.assertIn("account changed", res["error"])
+            self.assertFalse(self.SWITCH_FIELDS & set(res))
+            self.assertLess(len(seen), 10)
+            self.assertEqual(clockify.load_config()["workspaceId"], "w1")
+            self.assertEqual(clockify.pending_path().read_bytes(), queue)
+
+    def test_a_damaged_queue_is_never_deleted_by_a_switch(self):
+        for run in self._each_command():
+            for damaged in (b"{", b"[1]", b"\xff\xfe", b'{"version": 1, "ops": {"a": 1}}', b'{"version": 1, "ops": "x"}', b'{"version": 1}'):
+                with self.subTest(damaged):
+                    clockify.pending_path().write_bytes(damaged)
+                    before = self._state()
+                    self._assert_refused(run("w2", *base.discard_queue_args()), before, 0, str(clockify.pending_path()), "damaged")
+            real = clockify._read_state_bytes
+
+            def _read(path, *a, **kw):
+                if Path(path) == clockify.pending_path():
+                    raise clockify.StateFileError("%s cannot be opened (Permission denied)" % path, 0)
+                return real(path, *a, **kw)
+
+            with mock.patch.object(clockify, "_read_state_bytes", side_effect=_read):
+                res = run("w2")
+            self._assert_refused(res, before, 0, "Permission denied")
+
+    def test_a_queue_of_another_account_or_format_needs_the_same_confirmation(self):
+        for run in self._each_command():
+            queue = json.loads(clockify.pending_path().read_bytes())
+            for change in ({"authFingerprint": "other"}, {"userId": "u9"}, {"authEpoch": "old"}, {"workspaceId": "w7"}, {"version": 99}):
+                with self.subTest(change):
+                    clockify.save_config({"apiKey": "k1", "workspaceId": "w1", "authEpoch": "e1", "defaultProjectId": "p1"})
+                    clockify.pending_path().write_text(json.dumps(dict(queue, **change)))
+                    before = self._state()
+                    res = run("w2")
+                    self._assert_blocked(res, before, 1)
+                    self._assert_switched(run("w2", "--discard-queue", res["workspaceSwitchToken"]))
+
+    def test_changes_held_by_a_failed_clear_need_the_same_confirmation(self):
+        for run in self._each_command():
+            clockify.hold_queue_after_failed_clear()
+            before = self._state()
+            res = run("w2")
+            self.assertTrue(res["pendingClearBlocked"])
+            self._assert_blocked(res, before, 1)
+            self._assert_switched(run("w2", "--discard-queue", res["workspaceSwitchToken"]))
+            self.assertFalse(any(p.exists() for p in clockify.clear_block_paths()))
+
+    def test_only_a_2xx_answer_verifies_the_workspace(self):
+        response = mock.MagicMock()
+        response.getheader.return_value = None
+        conn = mock.MagicMock()
+        conn.getresponse.return_value = response
+        for run in self._each_command():
+            before = self._state()
+            for status, body in ((302, b'[{"id": "w2"}]'), (304, b""), (300, b'[{"id": "w2"}]'), (199, b'[{"id": "w2"}]')):
+                with self.subTest(status):
+                    response.status = status
+                    response.read.return_value = body
+                    client = REAL_API("k1", addresses=[(2, ("192.0.2.1", 443))])
+                    with mock.patch.object(client, "_open", return_value=conn), mock.patch.object(clockify, "Api", return_value=client):
+                        res = run("w2", *base.discard_queue_args())
+                    self._assert_refused(res, before, status, "could not be checked", "HTTP %d" % status, "nothing was changed")
+
+    def test_the_refusal_names_the_option_that_confirms(self):
+        for run in self._each_command():
+            self.assertIn("--discard-queue <token>", run("w2")["error"])
+
+    def _switch_then_fail(self, **patches):
+        """switch-workspace from a connected w1 with one unsent change, where loading w2 fails."""
+        clockify.save_config({"apiKey": "k1", "workspaceId": "w1", "authEpoch": "e1", "defaultProjectId": "p1"})
+        self._seed_cache()
+        self._enqueue(self._op())
+        for _ in range(3):
+            clockify.record_workspace_request("w1", 200)
+        self.api.workspaces = [{"id": "w1", "name": "One"}, {"id": "w2", "name": "Two"}]
+        with contextlib.ExitStack() as stack:
+            for attr, value in patches.items():
+                stack.enter_context(mock.patch.object(clockify, attr, side_effect=value))
+            return self._main("switch-workspace", "--workspace", "w2", *base.discard_queue_args())
+
+    def _assert_switched_not_loaded(self, res, reason, name="Two"):
+        self.assertIs(res["ok"], False, msg=res)
+        self.assertEqual(res["error"], "Switched to %s, but it could not be loaded: %s" % (name or "w2", reason))
+        self.assertEqual((res["workspaceSwitched"], res["workspaceId"], res["workspaceName"]), (True, "w2", name))
+        self.assertEqual(clockify.load_config()["workspaceId"], "w2")
+        self.assertFalse(clockify.pending_path().exists())
+        # The new scope only: nothing queued, nothing counted or shown from w1.
+        self.assertEqual((res["pendingCount"], res["pendingQueueToken"], res["quotaUsed"], res["defaultProjectId"]), (0, "", 0, ""))
+        self.assertEqual((res["projects"], res["recentEntries"], res["running"], res["userId"]), ([], [], None, ""))
+        self.assertFalse(self.SWITCH_FIELDS & set(res))
+
+    def test_a_switch_that_cannot_be_loaded_is_reported_as_done(self):
+        limited = clockify.ApiError("Clockify rate limit reached", 429, retry_after=120)
+        for where in ("open_client", "snapshot", "remember_host"):
+            for error, status in ((limited, 429), (clockify.ApiError("Clockify rejected credentials", 401), 401),
+                                  (clockify.ApiError("Clockify did not answer (timed out)"), 0), (RuntimeError("boom"), None),
+                                  (OSError(28, "No space left on device"), None)):
+                with self.subTest(where=where, error=str(error)):
+                    res = self._switch_then_fail(**{where: error})
+                    self._assert_switched_not_loaded(res, str(error))
+                    self.assertEqual((res["configured"], res["authSource"]), (True, "api-key"))
+                    self.assertEqual(res.get("httpStatus"), status)
+                    self.assertEqual((res.get("rateLimited"), res.get("retryAfterSec")), (True, 120) if status == 429 else (None, None))
+
+    def test_a_rate_limit_or_a_failed_cache_write_after_the_real_load_started(self):
+        def _limited(method, path, *_a):
+            if path == "/user":
+                return {"id": "u1", "name": "Tester"}
+            if path.startswith("/workspaces/w2/"):
+                raise clockify.ApiError("Clockify rate limit reached", 429)
+
+        def _empty(method, path, *_a):
+            return {"id": "u1", "name": "Tester"} if path == "/user" else ([] if path.startswith("/workspaces/w2/") else None)
+
+        load = dict(zip(("open_client", "snapshot"), self.real_load), _worker_api=lambda api: api)
+        self.api.hooks["GET"] = _limited
+        res = self._switch_then_fail(**load)
+        self._assert_switched_not_loaded(res, "Clockify rate limit reached")
+        self.assertTrue(res["rateLimited"])
+        self.api.hooks["GET"] = _empty
+        res = self._switch_then_fail(save_cache=OSError(28, "No space left on device"), **load)
+        self._assert_switched_not_loaded(res, "[Errno 28] No space left on device")
+        self.assertTrue(self._switch_then_fail(**load)["ok"])  # the same load without the failure
+
+    def test_an_old_cache_that_could_not_be_removed_is_not_shown_for_the_new_workspace(self):
+        res = self._switch_then_fail(clear_cache=lambda: None, snapshot=clockify.ApiError("nope", 500))
+        self.assertTrue(clockify.cache_path().exists())
+        self._assert_switched_not_loaded(res, "nope")
+
+    def test_a_session_that_ends_right_after_the_switch(self):
+        res = self._switch_then_fail(open_client=lambda *a, **kw: (None, None, ""))
+        self._assert_switched_not_loaded(res, "no Clockify account is connected")
+
+    def test_an_unnamed_workspace_is_reported_by_its_id(self):
+        self.api.hooks["GET"] = lambda *_a: [{"id": "w2"}]
+        res = self._switch_then_fail(snapshot=clockify.ApiError("nope", 500))
+        self._assert_switched_not_loaded(res, "nope", name="")
+
+    def test_a_failure_without_a_switch_does_not_claim_one(self):
+        for run in self._each_command():
+            for ws, argv in (("w2", []), ("w9", base.discard_queue_args())):
+                self.assertNotIn("workspaceSwitched", run(ws, *argv))
+        with mock.patch.object(clockify, "snapshot", side_effect=clockify.ApiError("nope", 500)):
+            res = self._main("switch-workspace", "--workspace", "w1")
+        self.assertEqual((res["ok"], res["error"], res["httpStatus"]), (False, "nope", 500))
+        self.assertNotIn("workspaceSwitched", res)
+
+    def test_choosing_the_workspace_in_use_asks_nothing(self):
+        for run in self._each_command():
+            queue = clockify.pending_path().read_bytes()
+            self.assertTrue(run("w1")["ok"])
+            clockify.Api.assert_not_called()
+            self.assertEqual(clockify.pending_path().read_bytes(), queue)
+            self.assertEqual(clockify.load_config()["authEpoch"], "e1")
+
+
+class AccountChangeGuardTests(_StateCase):
+    """set-key, connect-desktop and clear-key never delete unsent changes without a confirmation of
+    exactly those, and never ask for one before the new credential is known to work."""
+
+    _leftovers = base.V1314TransitionArchiveTests._leftovers
+    _state = WorkspaceSwitchGuardTests._state
+    FIELDS = {"accountChangeBlocked", "accountChangePendingCount", "accountChangeToken"}
+    COMMANDS = ("set-key", "connect-desktop", "clear-key")
+    DAMAGED = (b"{", b"[1]", b"\xff\xfe", b'{"version": 1, "ops": {"a": 1}}', b'{"version": 1}', b'{"ops": ' + b"[" * 200000)
+
+    def setUp(self):
+        super().setUp()
+        self.api = self._mock_api()
+        self.user = {"id": "u1", "name": "Tester", "activeWorkspace": "w1"}
+        for attr, kwargs in (("snapshot", {"return_value": {"ok": True, "configured": True}}),
+                             ("_discover_desktop_access_token", {"return_value": "SECRET-jwt"})):
+            patcher = mock.patch.object(clockify, attr, **kwargs)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _run(self, command, *argv):
+        with mock.patch.object(sys, "stdin", io.StringIO("SECRET-key\n")):
+            res = self._main(command, *argv)
+        self.assertNotIn("SECRET", json.dumps(res) + self.stderr)
+        return res
+
+    def _each_command(self, commands=COMMANDS):
+        """Per command: a fresh account (key k1) with one unsent change, and a runner."""
+        for command in commands:
+            with self.subTest(command):
+                self._reset()
+                yield command, lambda *argv, _c=command: self._run(_c, *argv)
+
+    def _reset(self, **config):
+        for path in clockify._queue_state_paths():
+            path.unlink(missing_ok=True)
+        clockify.save_config(dict({"apiKey": "k1", "workspaceId": "w1", "authEpoch": "e1"}, **config))
+        self._seed_cache()
+        self._enqueue(self._op())
+        self.api.calls.clear()
+        self.api.hooks["GET"] = lambda method, path, *_a: dict(self.user) if path == "/user" else None
+
+    def _assert_unchanged(self, res, before, status):
+        self.assertEqual((res["ok"], res.get("httpStatus")), (False, status), msg=res)
+        self.assertEqual(self._state(), before)
+
+    def _assert_blocked(self, res, before, command, count):
+        self._assert_unchanged(res, before, 409)
+        self.assertEqual({k: res[k] for k in self.FIELDS}, {
+            "accountChangeBlocked": command, "accountChangePendingCount": count, "accountChangeToken": clockify.pending_queue_token()})
+        self.assertTrue(res["accountChangeToken"])
+        self.assertIn("%d change%s not been sent" % (count, " has" if count == 1 else "s have"), res["error"])
+        self.assertIn("--discard-queue <token>", res["error"])
+        self.assertIn("accountChangeToken", res["error"])
+        self.assertNotIn("workspaceSwitchBlocked", res)
+
+    def _assert_changed(self, res, command):
+        self.assertTrue(res["ok"], msg=res)
+        self.assertFalse(self.FIELDS & set(res))
+        cfg = clockify.load_config()
+        self.assertEqual((cfg.get("apiKey"), cfg.get("useDesktopSession")), {
+            "set-key": ("SECRET-key", None), "connect-desktop": (None, True), "clear-key": (None, None)}[command])
+        self.assertNotEqual(cfg["authEpoch"], "e1")
+        self.assertFalse(clockify.pending_path().exists() or clockify.cache_path().exists())
+        self.assertEqual(self._leftovers(), [])
+
+    def test_unsent_changes_need_a_confirmation_of_exactly_those(self):
+        for command, run in self._each_command():
+            before = self._state()
+            for argv in ([], ["--discard-queue", ""], ["--discard-queue", "0" * 32]):
+                res = run(*argv)
+                self._assert_blocked(res, before, command, 1)
+                # Still the account in use, with its queue.
+                self.assertEqual((res["configured"], res["authSource"], res["pendingCount"], res["pendingQueueToken"]),
+                                 (True, "api-key", 1, res["accountChangeToken"]))
+            self._enqueue(self._op("B"))
+            again = run("--discard-queue", res["accountChangeToken"])
+            self._assert_blocked(again, self._state(), command, 2)
+            self.assertIn("no longer the ones you confirmed", again["error"])
+            self._assert_changed(run("--discard-queue", again["accountChangeToken"]), command)
+
+    def test_the_panel_can_confirm_with_the_queue_token_it_shows(self):
+        for command, run in self._each_command():
+            self._assert_changed(run("--discard-queue", self._main("status", "--from-cache")["pendingQueueToken"]), command)
+
+    def test_without_unsent_changes_nothing_is_asked(self):
+        for command, run in self._each_command():
+            clockify.clear_pending()
+            self._assert_changed(run(), command)
+
+    def test_changes_queued_just_before_the_change_are_not_lost(self):
+        real = clockify._account_transition_lock
+
+        def _late():
+            self._enqueue(self._op("LATE"))
+            return real()
+
+        for command, run in self._each_command():
+            token = base.discard_queue_args()
+            with mock.patch.object(clockify, "_account_transition_lock", _late):
+                res = run(*token)
+            self._assert_blocked(res, self._state(), command, 2)
+            self.assertEqual([o["opId"] for o in self._pending()], ["A", "LATE"])
+            self.assertEqual(clockify.load_config()["apiKey"], "k1")
+
+    def test_a_credential_that_does_not_work_never_leads_to_a_confirmation(self):
+        def _raises(error):
+            def _hook(*_a):
+                raise error
+            return _hook
+
+        for command, run in self._each_command(("set-key", "connect-desktop")):
+            before = self._state()
+            for hook, status in ((_raises(clockify.ApiError("Clockify rejected credentials", 401)), 401),
+                                 (_raises(clockify.ApiError("Clockify did not answer")), 0),
+                                 (_raises(clockify.ApiError("Clockify rate limit reached", 429)), 429),
+                                 (lambda *_a: {}, 0)):
+                self.api.hooks["GET"] = hook
+                for argv in ([], base.discard_queue_args()):
+                    res = run(*argv)
+                    self._assert_unchanged(res, before, status)
+                    self.assertFalse(self.FIELDS & set(res))
+                    self.assertEqual((res["configured"], res["pendingCount"]), (True, 1))
+        self._reset()
+        before = self._state()
+        with mock.patch.object(clockify, "_discover_desktop_access_token", return_value=""):
+            res = self._run("connect-desktop")
+        self._assert_unchanged(res, before, 0)
+        self.assertFalse(self.FIELDS & set(res))
+
+    def test_a_saved_credential_whose_account_cannot_be_loaded_is_reported_as_saved(self):
+        self.user = {"id": "u2", "name": "Other", "email": "o@example.com", "activeWorkspace": "w9"}
+        limited = clockify.ApiError("Clockify rate limit reached", 429, retry_after=120)
+        said = {"set-key": "The new API key was saved", "connect-desktop": "Connected to Clockify Desktop"}
+        source = {"set-key": "api-key", "connect-desktop": "desktop-app"}
+        for command, run in self._each_command(("set-key", "connect-desktop")):
+            for where in ("snapshot", "remember_host"):
+                for error, status in ((limited, 429), (clockify.ApiError("Clockify rejected credentials", 401), 401),
+                                      (OSError(28, "No space left on device"), None)):
+                    with self.subTest(where=where, error=str(error)):
+                        self._reset()
+                        for _ in range(3):
+                            clockify.record_workspace_request("w1", 200)
+                        with mock.patch.object(clockify, where, side_effect=error), \
+                             mock.patch.object(clockify, "clear_cache"):  # even if the old cache is still there
+                            res = run(*base.discard_queue_args())
+                        self.assertEqual((res["ok"], res.get("httpStatus"), res["workspaceSwitched"]), (False, status, True), msg=res)
+                        self.assertEqual(res["error"], "%s, but the workspace could not be loaded: %s" % (said[command], error))
+                        self.assertEqual((res["workspaceId"], res["workspaceName"], res["userId"], res["userName"], res["userEmail"]),
+                                         ("w9", "", "u2", "Other", "o@example.com"))
+                        self.assertEqual((res["configured"], res["authSource"]), (True, source[command]))
+                        self.assertEqual((res.get("rateLimited"), res.get("retryAfterSec")), (True, 120) if status == 429 else (None, None))
+                        # Nothing of the old account.
+                        self.assertEqual((res["pendingCount"], res["pendingQueueToken"], res["quotaUsed"]), (0, "", 0))
+                        self.assertEqual((res["projects"], res["recentEntries"], res["workspaces"], res["running"]), ([], [], [], None))
+                        self.assertFalse(self.FIELDS & set(res))
+                        self.assertEqual(clockify.load_config()["workspaceId"], "w9")
+
+    def test_only_a_committed_change_claims_to_be_one(self):
+        for command, run in self._each_command():
+            token = base.discard_queue_args()
+            self.assertNotIn("workspaceSwitched", run())  # not confirmed
+            with mock.patch.object(clockify, "save_config", side_effect=OSError(28, "No space left on device")):
+                res = run(*token)
+            self.assertIn("nothing was changed", res["error"])
+            self.assertNotIn("workspaceSwitched", res)
+            if command != "clear-key":
+                with mock.patch.object(clockify, "identity", side_effect=clockify.ApiError("Clockify rejected credentials", 401)):
+                    self.assertNotIn("workspaceSwitched", run(*token))
+            res = run(*token)
+            self._assert_changed(res, command)
+            self.assertNotIn("workspaceSwitched", res)
+
+    def test_a_refusal_keeps_a_desktop_session(self):
+        for command, run in self._each_command():
+            self._reset(apiKey="", useDesktopSession=True)
+            queue = json.loads(clockify.pending_path().read_bytes())
+            queue["authFingerprint"] = clockify._credential_fingerprint("SECRET-jwt", "desktop-app")
+            clockify.pending_path().write_text(json.dumps(queue))
+            res = run()
+            self._assert_blocked(res, self._state(), command, 1)
+            self.assertEqual((res["configured"], res["authSource"], res["pendingCount"]), (True, "desktop-app", 1))
+
+    def test_stranded_and_held_changes_need_the_same_confirmation(self):
+        for command, run in self._each_command():
+            for change in ({"authFingerprint": "other"}, {"userId": "u9"}, {"authEpoch": "old"}, {"workspaceId": "w7"}, {"version": 99}):
+                with self.subTest(change):
+                    self._reset()
+                    queue = json.loads(clockify.pending_path().read_bytes())
+                    clockify.pending_path().write_text(json.dumps(dict(queue, **change)))
+                    res = run()
+                    self._assert_blocked(res, self._state(), command, 1)
+                    self._assert_changed(run("--discard-queue", res["accountChangeToken"]), command)
+            self._reset()
+            clockify.hold_queue_after_failed_clear()
+            res = run()
+            self._assert_blocked(res, self._state(), command, 1)
+            self.assertTrue(res["pendingClearBlocked"])
+            self._assert_changed(run("--discard-queue", res["accountChangeToken"]), command)
+            self.assertFalse(any(p.exists() for p in clockify.clear_block_paths()))
+
+    def test_clear_key_needs_no_network_and_no_working_key(self):
+        self._reset()
+        with mock.patch.object(clockify, "Api", side_effect=AssertionError("no network")):
+            res = self._run("clear-key")
+            self._assert_blocked(res, self._state(), "clear-key", 1)
+            self._assert_changed(self._run("clear-key", "--discard-queue", res["accountChangeToken"]), "clear-key")
+
+    def _kept(self):
+        return sorted(clockify.pending_path().parent.glob("clockify-pending.json.damaged-*"))
+
+    def test_a_damaged_queue_blocks_connecting_but_never_removing_the_key(self):
+        for command, run in self._each_command(("set-key", "connect-desktop")):
+            for damaged in self.DAMAGED:
+                with self.subTest(damaged[:20]):
+                    clockify.pending_path().write_bytes(damaged)
+                    before = self._state()
+                    res = run(*base.discard_queue_args())
+                    self._assert_unchanged(res, before, 0)
+                    self.assertIn(str(clockify.pending_path()), res["error"])
+                    self.assertFalse(self.FIELDS & set(res))
+        for damaged in self.DAMAGED:
+            with self.subTest(damaged[:20]):
+                self._reset()
+                clockify.pending_path().write_bytes(damaged)
+                res = self._run("clear-key")
+                self._assert_changed(res, "clear-key")
+                kept, = self._kept()
+                self.assertEqual(kept.read_bytes(), damaged)
+                self.assertIn(str(kept), res["note"])
+                self._assert_changed(self._run("set-key"), "set-key")  # and connecting works again
+                self.assertEqual(kept.read_bytes(), damaged)
+                kept.unlink()
+
+    def test_a_damaged_queue_is_kept_when_disconnecting_fails(self):
+        self._reset()
+        clockify.pending_path().write_bytes(b"{")
+        before = self._state()
+        with mock.patch.object(clockify, "save_config", side_effect=OSError(28, "No space left on device")):
+            self._assert_unchanged(self._run("clear-key"), before, 0)
+        with mock.patch.object(clockify, "_fsync_dirs", side_effect=OSError(5, "Input/output error")):
+            self._assert_unchanged(self._run("clear-key"), before, 0)
+        with mock.patch.object(clockify, "save_config", side_effect=base._Crash()), self.assertRaises(base._Crash):
+            self._run("clear-key")
+        self.assertTrue(self._main("set-config")["ok"])
+        self.assertEqual(clockify.load_config()["apiKey"], "k1")
+        self.assertEqual([p.read_bytes() for p in self._kept()], [b"{"])
 
 
 class DamagedStateTests(_StateCase):
@@ -759,7 +1419,8 @@ class OrphanTempFileTests(_StateCase):
             with clockify._state_lock():
                 clockify._record_confirmed_id_locked("w1", "u1", self.fp, "local:x", "srv-x")
             clockify.write_clear_block(["A"])
-            self._set_config("--workspace", "w2")
+            self._mock_api()
+            self._set_config("--workspace", "w2", *base.discard_queue_args())
         self.assertLessEqual(written, set(clockify._private_json_paths()))
         self.assertGreaterEqual(len(written), 7)
         state, run = clockify.config_path().parent, Path(os.environ["XDG_RUNTIME_DIR"])
@@ -780,7 +1441,7 @@ class OrphanTempFileTests(_StateCase):
             ".clockify.json.abcd.fgh.tmp", ".clockify.json.abcdefgh", ".other.json.abcdefgh.tmp", ".shell.json.abcdefgh.tmp",
             "clockify-pending.json.transition-archive", "clockify-pending.json.set-aside",
             ".clockify-pending.json.set-aside.abcdefgh.tmp", ".clockify-pending.json.transition-archive.abcdefgh.tmp",
-            "clockify-set-aside-op.json.stale-0123456789ab", "clockify.lock", "clockify-sync.lock",
+            "clockify-set-aside-op.json.stale-0123456789ab", "clockify-pending.json.damaged-0123456789ab", "clockify.lock", "clockify-sync.lock",
         ]
         kept = [self._aged(state / n) for n in names]
         kept.append(self._aged(run / ".clockify.json.abcdefgh.tmp"))  # the settings are never written there

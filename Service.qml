@@ -95,9 +95,21 @@ Item {
   property string setAsideNote: ""
   // "restore" / "discard" while that journaled decision is incomplete: the banner offers Retry.
   property string setAsideIncomplete: ""
+  // The helper command the user asked for last that would delete unsent changes: "switch-workspace"
+  // (to workspaceSwitchTarget), "set-key", "connect-desktop" or "clear-key". While discardToken is
+  // set, the panel asks whether to go on. The answer carries the token of exactly that queue, which
+  // can be one pendingQueueToken does not show.
+  property string discardFor: ""
+  property string workspaceSwitchTarget: ""
+  property string discardToken: ""
+  property int discardCount: 0
+  property string _discardError: ""
   onSetAsideTokenChanged: _disarmPendingActions()
   onPendingConflictTokenChanged: _disarmPendingActions()
-  onPendingQueueTokenChanged: _disarmPendingActions()
+  onPendingQueueTokenChanged: {
+    _disarmPendingActions()
+    if (discardToken !== "" && discardToken !== pendingQueueToken) cancelDiscard()
+  }
   onPendingCandidatesChanged: _disarmPendingActions()
 
   function _disarmPendingActions() {
@@ -151,6 +163,14 @@ Item {
   readonly property bool timing: running !== null
   readonly property bool refreshing: statusProcess.running
   readonly property bool actionBusy: actionProcess.running || keyProcess.running
+  // The workspace the picker shows: where the last switch on its way leads, else the one in use.
+  readonly property string pickedWorkspaceId: {
+    var id = workspaceId
+    var commands = (actionProcess.running ? [actionProcess.command.slice(1)] : [])
+      .concat(_actionQueue.map(function(item) { return item.command }))
+    commands.forEach(function(c) { if (c[1] === "switch-workspace") id = String(c[3]) })
+    return id
+  }
   readonly property int _widgetRefreshIntervalSec: intSetting("refreshIntervalSec", 360, 15, 3600)
   readonly property int refreshIntervalSec: (authSource === "api-key" || refreshRequestsPerHourConfigured)
     ? (refreshRequestsPerHour > 0 ? Math.max(15, Math.min(3600, Math.round(3600 / refreshRequestsPerHour))) : 0)
@@ -596,9 +616,58 @@ Item {
     runAction([helperPath, "delete-client", "--id", String(clientId)], true)
   }
 
-  function switchWorkspace(workspaceId) {
+  // token: the unsent changes the user agreed to delete (confirmDiscard); also below.
+  function switchWorkspace(workspaceId, token) {
     if (!workspaceId) return
-    runAction([helperPath, "switch-workspace", "--workspace", String(workspaceId)], true)
+    cancelDiscard()
+    discardFor = "switch-workspace"
+    workspaceSwitchTarget = String(workspaceId)
+    runAction([helperPath, "switch-workspace", "--workspace", workspaceSwitchTarget].concat(_discardArgs(token)), true)
+  }
+
+  function _discardArgs(token) {
+    return token ? ["--discard-queue", String(token)] : []
+  }
+
+  // Before a change of credential: true if there are unsent changes, and the user is asked first.
+  // Changes the panel does not know of (another account's) make the helper refuse instead.
+  function askToDiscard(command) {
+    if (discardFor === command && discardToken !== "") return true
+    if (pendingCount <= 0 || pendingQueueToken === "") return false
+    cancelDiscard()
+    discardFor = command
+    _showDiscardQuestion(pendingCount, pendingQueueToken)
+    return true
+  }
+
+  function _showDiscardQuestion(count, token) {
+    discardCount = Number(count || 0)
+    discardToken = String(token || "")
+    _disarmPendingActions()
+  }
+
+  // The user confirmed deleting the unsent changes that were shown. key: for "set-key" only.
+  function confirmDiscard(key) {
+    if (!ready || !pendingActionArmed || discardToken === "") return
+    var command = discardFor
+    var target = workspaceSwitchTarget
+    var token = discardToken
+    if (command === "set-key" && String(key || "").trim() === "") return
+    cancelDiscard()
+    if (command === "switch-workspace") switchWorkspace(target, token)
+    else if (command === "set-key") saveKey(key, token)
+    else if (command === "connect-desktop") connectDesktop(token)
+    else if (command === "clear-key") clearKey(token)
+  }
+
+  // Drops the question and its error. A refusal still on its way no longer asks.
+  function cancelDiscard() {
+    if (_discardError !== "" && lastError === _discardError) lastError = ""
+    _discardError = ""
+    discardFor = ""
+    workspaceSwitchTarget = ""
+    discardToken = ""
+    discardCount = 0
   }
 
   function rememberProject(projectId) {
@@ -638,40 +707,40 @@ Item {
     runAction(cmd, false, true)
   }
 
-  function saveKey(key) {
+  function saveKey(key, token) {
     var trimmed = String(key || "").trim()
     if (!ready || trimmed === "" || keyProcess.running) return
+    cancelDiscard()
+    discardFor = "set-key"
     _mutationSeq += 1
     _accountSeq += 1
     _dropQueuedActions()
-    rateLimitedUntilMs = 0
-    _rateLimitStrikes = 0
     if (statusProcess.running) statusProcess.running = false
     note = "Validating API key…"
     keyProcess.accountSeqAtStart = root._accountSeq
     keyProcess.secret = trimmed
-    keyProcess.command = pythonCommand([helperPath, "set-key"])
+    keyProcess.command = pythonCommand([helperPath, "set-key"].concat(_discardArgs(token)))
     keyProcess.stdinEnabled = true // closed after the previous key was written
     keyProcess.running = true
   }
 
-  function connectDesktop() {
-    if (!ready) return
+  function connectDesktop(token) {
+    if (!ready || (!token && askToDiscard("connect-desktop"))) return
+    cancelDiscard()
+    discardFor = "connect-desktop"
     _accountSeq += 1
     _dropQueuedActions()
-    rateLimitedUntilMs = 0
-    _rateLimitStrikes = 0
-    runAction([helperPath, "connect-desktop"], true, false, false, root._accountSeq)
+    runAction([helperPath, "connect-desktop"].concat(_discardArgs(token)), true, false, false, root._accountSeq)
   }
 
-  function clearKey() {
-    if (!ready) return
+  function clearKey(token) {
+    if (!ready || (!token && askToDiscard("clear-key"))) return
+    cancelDiscard()
+    discardFor = "clear-key"
     _accountSeq += 1
     _dropQueuedActions()
-    rateLimitedUntilMs = 0
-    _rateLimitStrikes = 0
     note = "Disconnecting…"
-    runAction([helperPath, "clear-key"], true, false, false, root._accountSeq)
+    runAction([helperPath, "clear-key"].concat(_discardArgs(token)), true, false, false, root._accountSeq)
   }
 
   function launchDesktopApp() {
@@ -1011,14 +1080,42 @@ Item {
     return false
   }
 
+  // The helper switched but could not load the new workspace. It already writes there, so the old
+  // one's data has to go; the next refresh loads the rest (fullLoaded false). userId is given only
+  // after a change of credential, which can lead to someone else, even in the same workspace.
+  function _showSwitchedWorkspace(payload) {
+    var next = String(payload.workspaceId || "")
+    var newCredential = String(payload.userId || "") !== ""
+    if (next === "" || (next === workspaceId && !newCredential)) return
+    var user = newCredential ? payload : { userId: userId, userName: userName, userEmail: userEmail }
+    var known = String(user.userId) === userId ? workspaces : []
+    clearAccountData()
+    if (discardToken !== "") cancelDiscard()
+    workspaces = known
+    userId = String(user.userId)
+    userName = String(user.userName || "")
+    userEmail = String(user.userEmail || "")
+    var listed = known.filter(function(w) { return w && String(w.id) === next })[0]
+    workspaceName = String(payload.workspaceName || (listed && listed.name) || "")
+    // The old IDs do not exist there; the helper blanked its own on a switch.
+    defaultProjectId = String(payload.defaultProjectId || "")
+    defaultTaskId = String(payload.defaultTaskId || "")
+    defaultTagIds = Model.toArray(payload.defaultTagIds)
+    _savedPrefs = Object.assign({}, _savedPrefs, { defaultProjectId: defaultProjectId, defaultTaskId: defaultTaskId, defaultTagIds: defaultTagIds })
+    workspaceId = next
+  }
+
   function applyPayload(raw) {
     var payload = Model.parsePayload(raw)
 
+    // First, as it also resets the quota, queue and backoff that this payload is about to set.
+    if (payload.ok === false && payload.workspaceSwitched === true) _showSwitchedWorkspace(payload)
     _applyQuotaAndPending(payload)
     // Clear is acknowledged only by the helper: a failed Clear keeps the queue (as re-read by the
     // helper) on screen, with pendingClearBlocked from the helper's durable marker.
 
     if (payload.ok === false) {
+      var wasConfigured = configured
       var prevAuthSource = authSource
       lastError = String(payload.error || "Clockify request failed")
       note = ""
@@ -1034,9 +1131,10 @@ Item {
       if (payload.configured !== undefined) configured = payload.configured === true
       if (payload.desktopSessionExpired !== undefined) desktopSessionExpired = payload.desktopSessionExpired === true
       if (payload.authSource !== undefined) authSource = String(payload.authSource || "")
-      if (!configured || (prevAuthSource !== "" && authSource !== "" && prevAuthSource !== authSource)) {
-        clearAccountData()
-      }
+      var otherSource = prevAuthSource !== "" && authSource !== "" && prevAuthSource !== authSource
+      // After a switch the old account's data is gone already; what is there now came with this payload.
+      if (!configured || (otherSource && payload.workspaceSwitched !== true)) clearAccountData()
+      if (root.discardToken && (configured !== wasConfigured || otherSource)) cancelDiscard()
       if (payload.exportExists === true) {
         pendingExportOverwritePath = String(payload.exportPath || "")
         if (pendingExportRequest) {
@@ -1048,8 +1146,18 @@ Item {
           }
           pendingExportRequest.outputPath = pendingExportOverwritePath
         }
-      } else {
-        pendingExportRequest = null
+      } else if (pendingExportOverwritePath === "") {
+        pendingExportRequest = null // the export itself failed; an open question stays
+      }
+      // Only for what was asked for last: an older refusal, or one the user turned away from, asks nothing.
+      if (payload.workspaceSwitchBlocked === true) {
+        if (discardFor === "switch-workspace" && String(payload.workspaceSwitchTarget || "") === workspaceSwitchTarget) {
+          _showDiscardQuestion(payload.workspaceSwitchPendingCount, payload.workspaceSwitchToken)
+          _discardError = lastError
+        }
+      } else if (payload.accountChangeBlocked && String(payload.accountChangeBlocked) === discardFor) {
+        _showDiscardQuestion(payload.accountChangePendingCount, payload.accountChangeToken)
+        _discardError = lastError
       }
       return payload
     }
@@ -1084,6 +1192,8 @@ Item {
     authSource = nextAuthSource
     userId = nextUserId
     userName = String(payload.userName || "")
+    // Not one still on its way: a refusal of it may yet have to ask.
+    if (root.discardToken && (accountChanged || prevConfigured !== nextConfigured)) cancelDiscard()
 
     if (!configured) {
       clearAccountData()
@@ -1406,7 +1516,7 @@ Item {
         return
       }
       var payload = root.applyPayload(keyOut.text)
-      if (payload.ok === false || payload.configured !== true) {
+      if (payload.workspaceSwitched !== true && (payload.ok === false || payload.configured !== true)) {
         root.keyRejected(String(payload.error || "Clockify rejected the API key"))
       }
       root._startNextAction()

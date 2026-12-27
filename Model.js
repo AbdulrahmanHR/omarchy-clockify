@@ -332,6 +332,14 @@ function workspaceOptions(workspaces) {
   return options
 }
 
+// A workspace's name for use inside a sentence: on one line and not too long. Its ID if it has none.
+function workspaceLabel(workspaces, id) {
+  var name = ""
+  workspaceOptions(workspaces).forEach(function(o) { if (o.value === String(id)) name = o.label })
+  name = (name || neutralizeMarkup(id)).replace(/\s+/g, " ").trim()
+  return name.length > 60 ? name.substring(0, 59) + "…" : name
+}
+
 function statusLine(error, note, configured) {
   if (String(error || "") !== "") return String(error)
   if (String(note || "") !== "") return String(note)

@@ -91,6 +91,8 @@ Clockify credentials are never read automatically from Clockify Desktop without 
 1. **Personal API Key (recommended):** Open the panel and paste your API key (use **Get API Key** to jump to Clockify → **Preferences → Advanced → API**, or open <https://app.clockify.me/user/preferences#advanced>). It is stored in `~/.config/omarchy/clockify.json` with `0600` permissions, or set `$CLOCKIFY_API_KEY`. Treat the key like a password; **Forget API Key** in Settings removes it.
 2. **Clockify Desktop session (explicit opt-in, read-only):** Click **Desktop Session (Read-Only)** (or run `./clockify.py connect-desktop`) to opt in (`"useDesktopSession": true`). The helper reads the active access JWT from `~/.config/Clockify/Local Storage/leveldb/` strictly in memory and never refreshes or stores Desktop tokens. Clockify Desktop only refreshes its 60-minute token while its window is opened, so after about an hour in the background the widget shows **Desktop session expired** and reconnects automatically once Desktop refreshes. You can switch to an API key at any time from **Settings → Use API Key**. Click **Disconnect Desktop Session** (or run `./clockify.py clear-key`) to opt back out.
 
+**Replacing or forgetting a key, and connecting or disconnecting Desktop, deletes changes that were not sent yet.** While there are any, this is refused until you sync or clear them, or confirm deleting them: the panel asks with **Discard & continue**, on the command line see [Changing the account](#changing-the-account).
+
 ### Read-only Desktop session
 
 - The panel shows a notice with an **Add API key** button and hides the controls that change data.
@@ -147,24 +149,50 @@ Direct CLI (`./clockify.py <command>`, or `clockify-ctl`); every command prints 
 | `update-task-status` | `--project`, `--id`, `--status ACTIVE\|DONE` |
 | `delete-task` | `--project`, `--id` |
 | `create-tag`, `create-client` | `--name` |
-| `switch-workspace` | `--workspace` ([discards unsent changes](#changing-the-workspace)) |
-| `set-key` | reads the API key from stdin |
-| `connect-desktop`, `clear-key` | none |
+| `switch-workspace` | `--workspace`, `--discard-queue <token>` ([needed to delete unsent changes](#changing-the-workspace)) |
+| `set-key` | reads the API key from stdin; `--discard-queue <token>` ([needed to delete unsent changes](#changing-the-account)) |
+| `connect-desktop`, `clear-key` | `--discard-queue <token>` ([needed to delete unsent changes](#changing-the-account)) |
 | `sync-pending` | `--user-sync`, `--user-retry`, `--adopt-entry`, `--expected-op`, `--conflict-token`, `--queue-token` |
 | `clear-pending` | `--queue-token` |
 | `set-aside-queue` | `--action discard\|restore`, `--token` (`setAsideToken` from `status`) |
 | `export-csv` | `--start-date`, `--end-date`, `--project`, `--task`, `--tag`, `--billable all\|billable\|non-billable`, `--query`, `--output`, `--overwrite` |
-| `set-config` | local preferences, for example `--daily-target-hours 7.5 --hourly-limit 30 --pomodoro false`; `--workspace` [changes the workspace](#changing-the-workspace) |
+| `set-config` | local preferences, for example `--daily-target-hours 7.5 --hourly-limit 30 --pomodoro false`; `--workspace` (with `--discard-queue <token>`) [changes the workspace](#changing-the-workspace) |
 
 ### Changing the workspace
 
 `switch-workspace`, `set-config --workspace` and the panel's workspace picker treat another workspace as an account change:
 
-- **Queued changes that were not sent yet are deleted**, and so is the local cache. Run `sync-pending` first to keep them.
-- The default project, task and tags are reset, except those given in the same `set-config` command.
-- The change waits up to 20 seconds for a running sync. If it cannot start or cannot be saved, nothing changes and the queue is kept.
+- **The workspace is checked first.** Clockify must list exactly that ID for the connected account. If it does not, or the check fails (no account connected, offline, rejected key, rate limit), the change is refused.
+- **Unsent changes are never deleted without a confirmation.** While any change is queued, including one left by another account or held after a failed Clear, the switch is refused. Sync or clear the queue first, or confirm deleting it: the panel asks with **Discard & switch**, on the command line repeat the command with `--discard-queue <token>`. The token names exactly the queue it was issued for; if the queue changed since, the switch is refused again with a new token. A damaged queue file always blocks the switch until you move it aside.
+- After a switch the local cache is deleted, and the default project, task and tags are reset, except those given in the same `set-config` command.
+- The change waits up to 20 seconds for a running sync.
 
-Choosing the workspace already in use keeps the queue. If no workspace is saved (key from `$CLOCKIFY_API_KEY`), the one the queue or cache belongs to counts as in use. `switch-workspace` to the current workspace does delete a queue left behind by another account, which could never be sent.
+If the change is refused or cannot be saved, nothing changes: the workspace, the queue and the other preferences in the same `set-config` command stay as they were. A switch refused because of unsent changes has these fields in its JSON:
+
+| Field | Value |
+| --- | --- |
+| `workspaceSwitchBlocked` | `true` (`httpStatus` is `409`) |
+| `workspaceSwitchTarget` | the requested workspace ID |
+| `workspaceSwitchPendingCount` | number of unsent changes |
+| `workspaceSwitchToken` | token for `--discard-queue` |
+
+If the switch itself succeeded but the new workspace could not be loaded (for example because of the rate limit), `switch-workspace` returns `ok: false` with `workspaceSwitched: true`, `workspaceId` and, if known, `workspaceName`; run `status --full` later to load it.
+
+Choosing the workspace already in use keeps the queue and needs no check. If no workspace is saved (key from `$CLOCKIFY_API_KEY`), the one the queue or cache belongs to counts as in use. With `switch-workspace`, choosing the current workspace again also discards a queue left behind by another account, which cannot be sent from here; this needs the same check and confirmation.
+
+### Changing the account
+
+`set-key`, `connect-desktop` and `clear-key` follow the same rule for unsent changes: while any are queued, the command is refused and nothing changes unless `--discard-queue <token>` names exactly that queue. `set-key` and `connect-desktop` check the new credential with Clockify first, so a key that does not work is reported as such. `clear-key` needs no network. A refusal because of unsent changes has these fields:
+
+| Field | Value |
+| --- | --- |
+| `accountChangeBlocked` | the refused command: `set-key`, `connect-desktop` or `clear-key` (`httpStatus` is `409`) |
+| `accountChangePendingCount` | number of unsent changes |
+| `accountChangeToken` | token for `--discard-queue` |
+
+If the new credential was saved but the account could not be loaded, `set-key` and `connect-desktop` return `ok: false` with `workspaceSwitched: true` and the new `workspaceId`, `userId` and `userName`, like `switch-workspace`.
+
+A damaged queue file blocks `set-key` and `connect-desktop` until you move it aside. `clear-key` still removes the key: it keeps the damaged file as `clockify-pending.json.damaged-<id>` in the same folder and names it in `note`.
 
 Examples:
 
@@ -173,6 +201,7 @@ Examples:
 ./clockify.py start --description "Deep work" --project <project-id> --billable
 ./clockify.py add-manual --date today --start 09:00 --end 10:30 --description "Planning"
 ./clockify.py sync-pending --adopt-entry <entry-id> --expected-op <op-id> --conflict-token <token>   # confirm a listed entry is your unconfirmed create (op/token from status: pendingConflictOpId/pendingConflictToken)
+./clockify.py switch-workspace --workspace <workspace-id> --discard-queue <token>   # delete the unsent changes and switch (token from the refusal: workspaceSwitchToken)
 ./clockify.py export-csv --start-date 2026-11-01 --end-date 2026-11-30
 ```
 
@@ -199,6 +228,7 @@ rm -f "$d"/clockify.json \
   "$d"/clockify-{cache,quota,pending,confirmed-ids,transition,set-aside,set-aside-op,clear-blocked}.json \
   "$d"/clockify-{pending,clear-blocked}.json.{transition-archive,set-aside} \
   "$d"/clockify-set-aside-op.json.stale-* \
+  "$d"/clockify-pending.json.damaged-* \
   "$d"/clockify.lock "$d"/clockify-sync.lock \
   "$d"/.clockify.json.*.tmp \
   "$d"/.clockify-{cache,quota,pending,confirmed-ids,transition,set-aside,set-aside-op,clear-blocked}.json.*.tmp

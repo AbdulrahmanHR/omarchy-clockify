@@ -1421,7 +1421,7 @@ class AuthIsolationTests(unittest.TestCase):
                     "opId": "x1", "kind": "stop", "end": "2026-11-22T12:00:00Z", "queuedAt": "2026-11-22T12:00:00Z",
                 })
                 self.assertTrue(clockify.pending_path().exists())
-                clockify.cmd_clear_key(clockify.build_parser().parse_args(["clear-key"]))
+                clockify.cmd_clear_key(clockify.build_parser().parse_args(["clear-key", *discard_queue_args()]))
                 self.assertFalse(clockify.pending_path().exists())
 
     def test_v131_server_running_cache_compaction_concurrency_and_config_preservation(self):
@@ -1584,7 +1584,9 @@ class AuthIsolationTests(unittest.TestCase):
 
                 # 7. cmd_switch_workspace rotates authEpoch
                 before_epoch = clockify.load_config().get("authEpoch")
-                with mock.patch.object(clockify, "open_client", return_value=(None, None, "")):
+                with mock.patch.object(clockify, "open_client", return_value=(FakeClockify(), ident, "api-key")), \
+                     mock.patch.object(clockify, "snapshot", return_value={"ok": True, "configured": True}), \
+                     mock.patch.object(clockify, "Api", return_value=FakeClockify()):
                     clockify.cmd_switch_workspace(clockify.build_parser().parse_args(["switch-workspace", "--workspace", "w2"]))
                 after_epoch = clockify.load_config().get("authEpoch")
                 self.assertNotEqual(before_epoch, after_epoch)
@@ -3023,6 +3025,7 @@ class FakeClockify:
         self.auth_source = "api-key"
         self.good_host = "1.2.3.4"
         self.hooks = {}
+        self.workspaces = [{"id": w, "name": w.upper()} for w in ("w1", "w2", "w5")]
         self._n = 0
 
     def running(self):
@@ -3035,6 +3038,8 @@ class FakeClockify:
             res = hook(method, path, body, params)
             if res is not None:
                 return res
+        if method == "GET" and path == "/workspaces":
+            return json.loads(json.dumps(self.workspaces))
         if method == "GET" and path.endswith("/user/u1/time-entries"):
             if (params or {}).get("in-progress") == "true":
                 return [json.loads(json.dumps(e)) for e in self.running()]
@@ -3077,6 +3082,15 @@ class FakeClockify:
 
     def writes(self, method=None):
         return [c for c in self.calls if c[0] != "GET" and (method is None or c[0] == method)]
+
+
+def discard_queue_args():
+    """The user's confirmation that switching may delete the unsent queue as it is now (or as an
+    interrupted transition archived it)."""
+    path = clockify.pending_path()
+    if not path.exists():
+        path = clockify._archive_path(path)
+    return ["--discard-queue", clockify._queue_token_of(path.read_bytes())] if path.exists() else []
 
 
 class V135RaceTests(unittest.TestCase):
@@ -4506,7 +4520,7 @@ class V1310QueueStoreTests(unittest.TestCase):
 
         with mock.patch.object(clockify.os, "replace", side_effect=_replace):
             with self.assertRaises(clockify.PendingStoreError):
-                clockify.cmd_clear_key(clockify.build_parser().parse_args(["clear-key"]))
+                clockify.cmd_clear_key(clockify.build_parser().parse_args(["clear-key", *discard_queue_args()]))
         self.assertEqual(clockify.load_config().get("apiKey"), "k1")  # still connected
         self.assertEqual(len(self._pending()), 1)
 
@@ -5004,7 +5018,8 @@ class V1313TransitionTests(unittest.TestCase):
 
     def _switch(self, workspace="w2"):
         new_api = FakeClockify()
-        with mock.patch.object(clockify, "open_client", return_value=(new_api, clockify.Identity("u1", workspace, "Tester"), "api-key")), \
+        with mock.patch.object(clockify, "Api", return_value=new_api), \
+             mock.patch.object(clockify, "open_client", return_value=(new_api, clockify.Identity("u1", workspace, "Tester"), "api-key")), \
              mock.patch.object(clockify, "snapshot", return_value={"ok": True, "configured": True}):
             return clockify.cmd_switch_workspace(clockify.build_parser().parse_args(["switch-workspace", "--workspace", workspace]))
 
@@ -5457,13 +5472,13 @@ class V1314TransitionArchiveTests(unittest.TestCase):
 
         def _set_key():
             with mock.patch.object(sys, "stdin", io.StringIO("k2\n")):
-                return clockify.cmd_set_key(parse(["set-key"]))
+                return clockify.cmd_set_key(parse(["set-key", *discard_queue_args()]))
 
         return {
-            "switch": lambda: clockify.cmd_switch_workspace(parse(["switch-workspace", "--workspace", "w2"])),
+            "switch": lambda: clockify.cmd_switch_workspace(parse(["switch-workspace", "--workspace", "w2", *discard_queue_args()])),
             "set-key": _set_key,
-            "connect": lambda: clockify.cmd_connect_desktop(parse(["connect-desktop"])),
-            "clear-key": lambda: clockify.cmd_clear_key(parse(["clear-key"])),
+            "connect": lambda: clockify.cmd_connect_desktop(parse(["connect-desktop", *discard_queue_args()])),
+            "clear-key": lambda: clockify.cmd_clear_key(parse(["clear-key", *discard_queue_args()])),
         }, ident
 
     @contextlib.contextmanager

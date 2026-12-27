@@ -32,7 +32,7 @@ ALLOWED_READ_ONLY = {
     "refresh", "refreshIfStale", "fetchRange", "exportCsv", "confirmPendingExportOverwrite", "clearPendingExportOverwrite",
     "saveConfig", "rememberProject", "switchWorkspace", "saveKey", "clearKey", "connectDesktop", "openApiKeyPage",
     "openWebApp", "launchDesktopApp", "startPomodoro", "stopPomodoro", "skipPomodoroPhase", "syncPending",
-    "clearPending", "adoptPendingEntry", "decideSetAside",
+    "clearPending", "adoptPendingEntry", "decideSetAside", "askToDiscard", "confirmDiscard", "cancelDiscard",
 }
 
 

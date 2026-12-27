@@ -74,6 +74,8 @@ ACCOUNT_CHANGED_WRITE_MSG = (
 class ApiError(Exception):
     """A Clockify call that failed in a way worth showing the user."""
 
+    fields = {}  # more payload fields a subclass gives main() beside the error
+
     def __init__(self, message, code=0, retry_after=0, ambiguous=False):
         super().__init__(message)
         self.code = code
@@ -92,6 +94,42 @@ class UsageError(ApiError):
 class PendingStoreError(ApiError):
     """The local queue file (pending.json) could not be written or removed. Never swallowed: what
     is in that file is what gets synced, so callers must not report success."""
+
+
+class DamagedQueueError(PendingStoreError):
+    """The local queue file can be read but is not a valid queue."""
+
+
+class WorkspaceSwitchBlocked(ApiError):
+    """A workspace switch that would delete unsent changes the user has not confirmed deleting. Its
+    fields are what is needed to ask for that confirmation."""
+
+    TOKEN_FIELD = "workspaceSwitchToken"
+
+    def __init__(self, message, target, count, token):
+        super().__init__(message, 409)
+        self.fields = {"workspaceSwitchBlocked": True, "workspaceSwitchTarget": target,
+                       "workspaceSwitchPendingCount": count, self.TOKEN_FIELD: token}
+
+
+class AccountChangeBlocked(ApiError):
+    """The same for a command that changes the credential (set-key, connect-desktop, clear-key)."""
+
+    TOKEN_FIELD = "accountChangeToken"
+
+    def __init__(self, message, command, count, token):
+        super().__init__(message, 409)
+        self.fields = {"accountChangeBlocked": command, "accountChangePendingCount": count, self.TOKEN_FIELD: token}
+
+
+class SwitchedWorkspaceNotLoaded(ApiError):
+    """The switch to a workspace, or to a new credential's account, was committed, then loading it
+    failed with cause. what says both; known are payload fields known about the new account."""
+
+    def __init__(self, cause, what, ws_id, **known):
+        super().__init__("%s could not be loaded: %s" % (what, str(cause) or cause.__class__.__name__),
+                         getattr(cause, "code", None), retry_after=getattr(cause, "retry_after", 0))
+        self.fields = dict({k: v for k, v in known.items() if v}, workspaceSwitched=True, workspaceId=ws_id)
 
 
 class Identity:
@@ -893,10 +931,10 @@ def _read_pending_for_write():
         return {}
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         data = None
     if not isinstance(data, dict):
-        raise PendingStoreError(
+        raise DamagedQueueError(
             "The local queue file %s is damaged (not a valid queue); it was not changed — move it aside to continue" % path, 0
         )
     return data
@@ -2286,6 +2324,8 @@ class Api:
             raise ApiError(
                 "Clockify answered HTTP %d to a change; it may or may not have been applied" % status, 0, ambiguous=True
             )
+        if not 200 <= status < 300:
+            raise ApiError(status_message(status, raw), status)  # e.g. a redirect: never read as data
         if not raw.strip():
             return None
         try:
@@ -6746,25 +6786,37 @@ def cmd_switch_workspace(args):
     ws_id = str(args.workspace or "").strip()
     if not ws_id:
         raise ApiError("Workspace id cannot be empty")
-    with _account_transition_lock():  # waits for (never overlaps) a replay; fails visibly on timeout
-        config = _load_config_for_write()  # a switch keeps the credential: never rebuilt from an unread file
-        # Choosing the workspace in use keeps its unsent queue. A queue it cannot send (left by another
-        # account) is discarded, as the message about such a queue says.
-        switching = _is_workspace_switch(config, ws_id) or _queue_is_stranded(ws_id, config)
-        if switching:
-            _enter_workspace(config, ws_id)
-            commit_account_transition(config)  # old queue stays recoverable until the new config is committed
-        elif ws_id != _stored_workspace(config):
-            config["workspaceId"] = ws_id
-            save_config(config)
+    # Choosing the workspace in use keeps its unsent queue. A queue it cannot send (left by another
+    # account) can be discarded this way, as the message about such a queue says.
+    config, switching, name = _choose_workspace(ws_id, {}, args.discard_queue, drop_stranded=True)
+    try:
+        api, ident, source = open_client(config, force_identity=True)
+        if not api:
+            if switching:
+                raise ApiError(_no_credential_reason(config))
+            return unconfigured(config)
+        payload = snapshot(config, api, ident, full=True, auth_source=source)
+        payload["note"] = "Workspace switched" if switching else "This workspace is already in use"
+        remember_host(config, api)
+        return payload
+    except Exception as error:
+        if not switching:
+            raise
+        # Must not look like a refused switch.
+        raise SwitchedWorkspaceNotLoaded(error, "Switched to %s, but it" % (name or ws_id), ws_id, workspaceName=name) from error
 
-    api, ident, source = open_client(config, force_identity=True)
-    if not api:
-        return unconfigured(config)
-    payload = snapshot(config, api, ident, full=True, auth_source=source)
-    payload["note"] = "Workspace switched" if switching else "This workspace is already in use"
-    remember_host(config, api)
-    return payload
+
+def _load_new_account(config, api, ident, source, note, saved):
+    """The answer of set-key / connect-desktop once the new credential is committed. saved says so if
+    the account cannot be loaded."""
+    try:
+        payload = snapshot(config, api, ident, full=True, auth_source=source)
+        payload["note"] = note
+        remember_host(config, api)
+        return payload
+    except Exception as error:
+        raise SwitchedWorkspaceNotLoaded(error, "%s, but the workspace" % saved, ident.workspace_id, userId=ident.user_id,
+                                         userName=ident.user_name, userEmail=ident.user_email) from error
 
 
 def cmd_set_key(args):
@@ -6781,6 +6833,7 @@ def cmd_set_key(args):
     ident = identity({}, api)
     with _account_transition_lock():  # waits for (never overlaps) a replay; fails visibly on timeout
         config = load_config()
+        _require_discard_confirmed(config, args.discard_queue, "connecting this API key", AccountChangeBlocked, "set-key")
         config["apiKey"] = key
         config.pop("useDesktopSession", None)
         config.pop("desktopAccessToken", None)
@@ -6791,10 +6844,8 @@ def cmd_set_key(args):
             config["weekStart"] = ident.week_start
         commit_account_transition(config)  # old queue stays recoverable until the new config is committed
 
-    payload = snapshot(config, api, ident, full=True, auth_source="api-key")
-    payload["note"] = "Connected via API key as %s" % (ident.user_name or "Clockify user")
-    remember_host(config, api)
-    return payload
+    return _load_new_account(config, api, ident, "api-key", "Connected via API key as %s" % (ident.user_name or "Clockify user"),
+                             "The new API key was saved")
 
 
 def cmd_connect_desktop(args):
@@ -6807,6 +6858,7 @@ def cmd_connect_desktop(args):
     ident = identity({}, api)
     with _account_transition_lock():  # waits for (never overlaps) a replay; fails visibly on timeout
         config = load_config()
+        _require_discard_confirmed(config, args.discard_queue, "connecting the Clockify Desktop session", AccountChangeBlocked, "connect-desktop")
         config["useDesktopSession"] = True
         config.pop("apiKey", None)
         config.pop("desktopAccessToken", None)
@@ -6817,22 +6869,29 @@ def cmd_connect_desktop(args):
             config["weekStart"] = ident.week_start
         commit_account_transition(config)  # old queue stays recoverable until the new config is committed
 
-    payload = snapshot(config, api, ident, full=True, auth_source="desktop-app")
-    payload["note"] = "Connected to Clockify Desktop session"
-    remember_host(config, api)
-    return payload
+    return _load_new_account(config, api, ident, "desktop-app", "Connected to Clockify Desktop session", "Connected to Clockify Desktop")
 
 
 def cmd_clear_key(args):
+    kept = None
     with _account_transition_lock():  # waits for (never overlaps) a replay; fails visibly on timeout
         config = load_config()
+        try:
+            _require_discard_confirmed(config, args.discard_queue, "disconnecting", AccountChangeBlocked, "clear-key")
+        except DamagedQueueError:
+            kept = _keep_damaged_queue()  # a stored key can always be removed; the file is not deleted
         config.pop("apiKey", None)
         config.pop("useDesktopSession", None)
         config.pop("desktopAccessToken", None)
         config.pop("desktopRefreshToken", None)
         config["authEpoch"] = uuid.uuid4().hex
-        commit_account_transition(config)  # old queue stays recoverable until the new config is committed
-    payload = unconfigured(config, note="Disconnected")
+        try:
+            commit_account_transition(config)  # old queue stays recoverable until the new config is committed
+        except Exception:
+            if kept:
+                _put_back_damaged_queue(kept)
+            raise
+    payload = unconfigured(config, note="Disconnected; the damaged queue file was kept as %s" % kept if kept else "Disconnected")
     _attach_quota_and_pending(payload, config)
     return payload
 
@@ -7209,41 +7268,146 @@ def _enter_workspace(config, ws_id):
     config["authEpoch"] = uuid.uuid4().hex
 
 
+def _no_credential_reason(config):
+    return "the Clockify Desktop session has expired" if _is_desktop_session_expired(config) else "no Clockify account is connected"
+
+
+def _verify_workspace(config, ws_id):
+    """Ask Clockify, with the credential of config, whether exactly ws_id is one of its workspaces;
+    raises ApiError otherwise. Called without any lock, as it uses the network. Returns the account
+    generation that was checked (_account_generation), to compare again under the lock, and the
+    workspace's name ("" if not given)."""
+    cred, header, source = resolve_auth(config)
+    if not cred:
+        raise ApiError("The workspace could not be checked because %s — nothing was changed" % _no_credential_reason(config))
+    try:
+        api = Api(cred, header, str(config.get("apiHost") or ""), auth_source=source, config=config)
+        listed = api.call("GET", "/workspaces")
+    except ApiError as error:
+        raise ApiError("The workspace could not be checked: %s — nothing was changed" % (error,),
+                       error.code, retry_after=error.retry_after) from error
+    if not isinstance(listed, list):
+        raise ApiError("The workspace could not be checked: unexpected answer from Clockify — nothing was changed")
+    found = next((ws for ws in listed if isinstance(ws, dict) and ws.get("id") == ws_id), None)
+    if found is None:
+        raise ApiError("Workspace %s does not exist or this account has no access to it — nothing was changed" % ws_id[:80], 404)
+    return _account_generation(config, cred, source), str(found.get("name") or "")
+
+
+def _account_generation(config, cred, source):
+    return _credential_fingerprint(cred, source), str(config.get("authEpoch") or ""), str(config.get("apiHost") or "")
+
+
+def _require_discard_confirmed(config, token, doing, blocked, subject):
+    """Refuse a change of workspace or account while pending.json holds any unsent change, whoever it
+    belongs to, unless token names exactly that queue (raises blocked, given subject). A damaged file
+    is refused too (DamagedQueueError): what is in it cannot be shown. config is still the old one;
+    the caller holds the transition lock and commits before releasing it."""
+    failed = resolve_transition_archive()  # an interrupted change may still hold the queue
+    if failed:
+        raise PendingStoreError("An interrupted account change could not be settled: %s — nothing was changed" % failed, 0)
+    data = _read_pending_for_write()
+    if not data:
+        return
+    ops = data.get("ops")
+    if not isinstance(ops, list):
+        raise DamagedQueueError(
+            "The local queue file %s is damaged (not a valid queue); nothing was changed — move it aside to continue" % pending_path(), 0)
+    current = pending_queue_token()
+    token = str(token or "").strip()
+    if not ops or (token and token == current):
+        return
+    one = len(ops) == 1
+    raise blocked(
+        "%s%d change%s not been sent to Clockify and would be deleted by %s — nothing was changed. %s, or confirm deleting %s "
+        "with --discard-queue <token> (the %s of this answer)"
+        % ("The unsent changes are no longer the ones you confirmed: " if token else "", len(ops), " has" if one else "s have", doing,
+           ("Clear %s first (queued under another account or workspace, so not syncable here)" if _queue_is_stranded(_workspace_in_use(config), config)
+            else "Sync or clear %s first") % ("it" if one else "them"),
+           "it" if one else "them", blocked.TOKEN_FIELD),
+        subject, len(ops), current)
+
+
+def _keep_damaged_queue():
+    """Give a damaged pending.json a name of its own, which nothing sends, deletes or reads again, so
+    that disconnecting does not depend on it. Returns that path."""
+    path = pending_path()
+    kept = path.with_name("%s.damaged-%s" % (path.name, uuid.uuid4().hex[:12]))
+    try:
+        os.replace(path, kept)
+        _fsync_dirs([path])
+    except OSError as error:
+        _put_back_damaged_queue(kept)
+        raise PendingStoreError("Could not set aside the damaged local queue file %s (%s) — nothing was changed" % (path, error), 0) from error
+    return kept
+
+
+def _put_back_damaged_queue(kept):
+    try:
+        os.replace(kept, pending_path())
+    except OSError:
+        pass  # not moved, or it stays under the other name: kept either way
+
+
+WORKSPACE_CHOICE_ATTEMPTS = 3
+
+
+def _choose_workspace(ws_id, updates, discard_token, drop_stranded=False):
+    """The one path of switch-workspace and set-config: save updates and, unless ws_id is None, make
+    ws_id the workspace. Leaving the workspace in use is an account transition; it needs Clockify to
+    list ws_id, and unsent changes to be confirmed by discard_token. The one in use is only written
+    down, without a request. drop_stranded: a queue that ws_id cannot send makes choosing the
+    workspace in use a transition too. Returns (config, switched, name of ws_id if switched); on any
+    error nothing was saved."""
+
+    def _changes_stored(config):
+        return ws_id is not None and ws_id != _stored_workspace(config)
+
+    def _leaves(config):
+        return ws_id is not None and (_is_workspace_switch(config, ws_id) or (drop_stranded and _queue_is_stranded(ws_id, config)))
+
+    try:
+        config = _load_config_for_write()
+        for _ in range(WORKSPACE_CHOICE_ATTEMPTS):
+            # Decided first without a lock, as the check uses the network, and again inside.
+            verified, name = _verify_workspace(config, ws_id) if _leaves(config) else (None, "")
+            # The sync lock (waiting for a replay, which is bound to the saved workspace) is needed to
+            # change that and always taken before the state lock.
+            locked = drop_stranded or _changes_stored(config)
+            with (_account_transition_lock() if locked else _state_lock()):
+                config = _load_config_for_write()
+                if _changes_stored(config) and not locked:
+                    continue  # the workspace changed meanwhile: start over with both locks
+                if not _leaves(config):
+                    if updates or _changes_stored(config):
+                        if ws_id is not None:
+                            config["workspaceId"] = ws_id
+                        config.update(updates)
+                        save_config(config)
+                    return config, False, ""
+                cred, _, source = resolve_auth(config)
+                if verified is None or verified != _account_generation(config, cred, source):
+                    continue  # not what Clockify was asked about: start over with the account saved now
+                _require_discard_confirmed(config, discard_token, "switching workspace", WorkspaceSwitchBlocked, ws_id)
+                _enter_workspace(config, ws_id)
+                config.update(updates)
+                commit_account_transition(config)  # old queue stays recoverable until the new config is committed
+                return config, True, name
+    except OSError as error:
+        raise ApiError("Could not save the preferences (%s) — nothing was changed" % (error,)) from error
+    raise ApiError("The Clockify account changed while the workspace was checked — nothing was changed; try again", 409)
+
+
 def cmd_set_config(args):
-    """Save local preferences. A --workspace other than the one in use is a workspace switch and is
-    committed as one (transition lock, new account generation, old queue and cache dropped); the one in
-    use is only written down. An empty one is refused, as by switch-workspace."""
+    """Save local preferences. A --workspace other than the one in use is a workspace switch
+    (_choose_workspace): if that is refused, no preference is saved either. An empty one is refused,
+    as by switch-workspace."""
     updates = _set_config_updates(args)
     ws_id = None if args.workspace is None else str(args.workspace).strip()
     if ws_id == "":
         raise ApiError("Workspace id cannot be empty")
 
-    def _changes_stored(config):
-        return ws_id is not None and ws_id != _stored_workspace(config)
-
-    try:
-        locked = _changes_stored(_load_config_for_write())
-        while True:
-            # The sync lock (waiting for a replay, which is bound to the saved workspace) is needed to
-            # change that and always taken before the state lock: decided first, checked again inside.
-            with (_account_transition_lock() if locked else _state_lock()):
-                config = _load_config_for_write()
-                if _changes_stored(config) and not locked:
-                    locked = True  # the workspace changed meanwhile: start over with both locks
-                    continue
-                switching = ws_id is not None and _is_workspace_switch(config, ws_id)
-                if switching:
-                    _enter_workspace(config, ws_id)
-                    config.update(updates)
-                    commit_account_transition(config)
-                else:
-                    if ws_id is not None:
-                        config["workspaceId"] = ws_id
-                    config.update(updates)
-                    save_config(config)
-                break
-    except OSError as error:
-        raise ApiError("Could not save the preferences (%s) — nothing was changed" % (error,)) from error
+    config, switching, _ = _choose_workspace(ws_id, updates, args.discard_queue)
     payload = base_payload()
     _apply_prefs_to_payload(payload, config)
     payload["note"] = "Preferences saved; workspace switched" if switching else "Preferences saved"
@@ -7275,6 +7439,8 @@ class _Parser(argparse.ArgumentParser):
 def build_parser():
     parser = _Parser(description="Clockify Control CLI & Omarchy shell bridge")
     commands = parser.add_subparsers(dest="command", required=True)
+    discard_help = ("token of the unsent changes that this deletes (pendingQueueToken, or workspaceSwitchToken / "
+                    "accountChangeToken of the refusal); refused if they changed")
 
     status = commands.add_parser("status", help="current timer, totals, recent entries, and optional workspace metadata")
     status.add_argument("--full", "--projects", dest="full", action="store_true", help="include workspaces, projects, tasks, tags, clients")
@@ -7425,15 +7591,19 @@ def build_parser():
 
     sw_ws = commands.add_parser("switch-workspace", help="switch active workspace")
     sw_ws.add_argument("--workspace", required=True)
+    sw_ws.add_argument("--discard-queue", default="", help=discard_help)
     sw_ws.set_defaults(handler=cmd_switch_workspace)
 
     set_key = commands.add_parser("set-key", help="read an API key from stdin and store it")
+    set_key.add_argument("--discard-queue", default="", help=discard_help)
     set_key.set_defaults(handler=cmd_set_key)
 
     conn_desk = commands.add_parser("connect-desktop", help="explicitly opt in to read-only Clockify Desktop session")
+    conn_desk.add_argument("--discard-queue", default="", help=discard_help)
     conn_desk.set_defaults(handler=cmd_connect_desktop)
 
     clear_key = commands.add_parser("clear-key", help="disconnect Clockify credentials")
+    clear_key.add_argument("--discard-queue", default="", help=discard_help)
     clear_key.set_defaults(handler=cmd_clear_key)
 
     sync_pend = commands.add_parser("sync-pending", help="replay locally queued Clockify changes")
@@ -7472,6 +7642,7 @@ def build_parser():
     set_cfg.add_argument("--tags", default=None)
     set_cfg.add_argument("--billable", default=None)
     set_cfg.add_argument("--workspace", default=None)
+    set_cfg.add_argument("--discard-queue", default="", help=discard_help)
     set_cfg.add_argument("--week-start", default=None, choices=["monday", "sunday"])
     set_cfg.add_argument("--panel-width", type=int, default=None)
     set_cfg.add_argument("--panel-height", type=int, default=None)
@@ -7545,7 +7716,8 @@ def _error_payload(message):
     except Exception:
         _leave_out("configured", "authSource", "desktopSessionExpired")
     try:
-        cache = load_cache(auth_fingerprint=fp) if fp else {}
+        # Only the cache of the saved workspace: one left by another workspace says nothing about it.
+        cache = load_cache(_stored_workspace(config), auth_fingerprint=fp) if fp else {}
         _attach_quota_and_pending(payload, config, cache.get("workspaceId") or config.get("workspaceId") or "", cache.get("userId") or "", fp)
     except Exception:
         _leave_out("quota", "pending")
@@ -7569,6 +7741,7 @@ def main(argv):
         payload = args.handler(args)
     except ApiError as error:
         payload = _error_payload(str(error))
+        payload.update(error.fields)
         if isinstance(error, UsageError):
             status = error.exit_status
         if error.code is not None:

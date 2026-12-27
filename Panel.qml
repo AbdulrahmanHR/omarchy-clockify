@@ -123,6 +123,8 @@ Panel {
   property string draftProjectId: ""
   property string draftTaskId: ""
   property var draftTagIds: []
+  // The workspace the draft's project, task and tags belong to.
+  property string draftWorkspaceId: ""
   // The running entry the tracker's tag list was opened for; "" when it only edits the draft.
   property string tagsBoundId: ""
   property bool draftBillable: false
@@ -392,6 +394,25 @@ Panel {
     }
   }
 
+  // Project, task and tag IDs do not exist in another workspace, so the draft starts over once the
+  // workspace in use has changed, here or elsewhere; picking one is not enough. Called later,
+  // because a payload brings the new workspace's defaults after its ID.
+  function syncDraftWorkspace() {
+    var workspace = clockify.workspaceId
+    if (workspace === "" || workspace === draftWorkspaceId) return
+    var moved = draftWorkspaceId !== ""
+    draftWorkspaceId = workspace
+    if (!moved) return
+    draftProjectId = ""
+    draftTaskId = ""
+    draftTagIds = Model.toArray(clockify.running ? clockify.running.tagIds : [])
+    // A list that was picked from no longer follows the draft.
+    projectDropdown.value = Qt.binding(function() { return root.draftProjectId })
+    taskDropdown.value = Qt.binding(function() { return root.draftTaskId })
+    tagsMulti.values = draftTagIds.slice()
+    syncDraftDefaults()
+  }
+
   function clearDraftDescription() {
     draftDescription = ""
     descriptionField.text = ""
@@ -542,20 +563,53 @@ Panel {
     )
   }
 
-  function commitKey() {
-    var key = keyField.secret()
+  function commitKey() { commitKeyFrom(keyField) }
+  function commitSettingsKey() { commitKeyFrom(settingsKeyField) }
+
+  // While the user is asked about unsent changes, the key stays in its field and nowhere else.
+  function commitKeyFrom(field) {
+    var key = field.secret()
     if (String(key).trim() === "") return
-    keyField.clear()
     releaseInput()
+    if (clockify.askToDiscard("set-key")) return
+    field.clear()
     clockify.saveKey(key)
   }
 
-  function commitSettingsKey() {
-    var key = settingsKeyField.secret()
-    if (String(key).trim() === "") return
+  function clearKeyFields() {
+    keyField.clear()
     settingsKeyField.clear()
+  }
+
+  function discardQuestion() {
+    var command = clockify.discardFor, count = clockify.discardCount, text = ""
+    if (command === "switch-workspace") text = strings.tn("discard.switchWorkspace", count)
+    else if (command === "set-key") text = strings.tn("discard.replaceKey", count)
+    else if (command === "connect-desktop") text = strings.tn("discard.connectDesktop", count)
+    else if (clockify.authSource === "api-key") text = strings.tn("discard.forgetKey", count)
+    else text = strings.tn("discard.disconnect", count)
+    text = text.arg(count)
+    if (command === "switch-workspace") return text.arg(Model.workspaceLabel(clockify.workspaces, clockify.workspaceSwitchTarget))
+    return discardNeedsKey() ? text + " " + strings.t("discard.keyAgain") : text
+  }
+
+  // The key was cleared when it was sent, and then the helper refused.
+  function discardNeedsKey() {
+    return clockify.discardFor === "set-key" && keyField.length === 0 && settingsKeyField.length === 0
+  }
+
+  function confirmQueueDiscard() {
+    var switching = clockify.discardFor === "switch-workspace"
+    var key = clockify.discardFor === "set-key" ? (settingsKeyField.visible ? settingsKeyField : keyField).secret() : ""
+    clearKeyFields()
     releaseInput()
-    clockify.saveKey(key)
+    clockify.confirmDiscard(key)
+    if (switching) clockify.note = strings.t("settings.switchingWorkspace")
+  }
+
+  function cancelQueueDiscard() {
+    clearKeyFields()
+    clockify.cancelDiscard()
   }
 
   function submitManualEntry() {
@@ -613,6 +667,7 @@ Panel {
       confirmDeleteId = ""
       confirmManageActionKey = ""
       clockify.clearPendingExportOverwrite()
+      cancelQueueDiscard()
     }
   }
 
@@ -660,6 +715,7 @@ Panel {
       root.confirmDeleteId = ""
       root.confirmManageActionKey = ""
       Qt.callLater(root.syncHistory)
+      Qt.callLater(root.syncDraftWorkspace)
     }
     function onRunningChanged() {
       var rid = clockify.running ? String(clockify.running.id || "") : ""
@@ -1450,11 +1506,14 @@ Panel {
                 text: "Disconnect"
                 iconText: "󰌆"
                 bordered: true
+                enabled: !clockify.actionBusy
                 foreground: root.urgent
                 fontFamily: root.fontFamily
                 onClicked: clockify.clearKey()
               }
             }
+
+            DiscardPrompt { commands: ["set-key", "connect-desktop", "clear-key"] }
           }
 
           // ---------------------------------------------------------- main tabs
@@ -3511,19 +3570,20 @@ Panel {
               width: parent.width
               showLabel: false
               options: Model.workspaceOptions(clockify.workspaces)
-              value: clockify.workspaceId
+              value: clockify.pickedWorkspaceId
               foreground: root.foreground
               fontFamily: root.fontFamily
               onChanged: function(val) {
-                if (val && val !== clockify.workspaceId) {
-                  root.draftProjectId = ""
-                  root.draftTaskId = ""
-                  root.draftTagIds = []
-                  if (tagsMulti) tagsMulti.values = []
+                // The list keeps the pick as its own value; it has to go back if the switch fails.
+                workspaceDropdown.value = Qt.binding(function() { return clockify.pickedWorkspaceId })
+                if (val && val !== clockify.pickedWorkspaceId) {
                   clockify.switchWorkspace(val)
-                }
+                  clockify.note = strings.t("settings.switchingWorkspace")
+                } else if (clockify.pickedWorkspaceId === clockify.workspaceId) clockify.cancelDiscard()
               }
             }
+
+            DiscardPrompt { commands: ["switch-workspace"] }
 
             PanelSectionHeader {
               text: "DISPLAY & WINDOW"
@@ -4162,11 +4222,14 @@ Panel {
                 text: clockify.authSource === "desktop-app" ? "Disconnect Desktop Session" : "Forget API Key"
                 iconText: "󰌆"
                 bordered: true
+                enabled: !clockify.actionBusy
                 foreground: root.urgent
                 fontFamily: root.fontFamily
                 onClicked: clockify.clearKey()
               }
             }
+
+            DiscardPrompt { commands: ["set-key", "connect-desktop", "clear-key"] }
           }
 
           PanelSeparator {
@@ -4611,6 +4674,64 @@ Panel {
         fontFamily: choice.fontFamily
         fontSize: choice.fontSize
         onClicked: choice.changed(modelData.value)
+      }
+    }
+  }
+
+  // Going on would delete unsent changes: the user decides. Shown next to what was asked for.
+  component DiscardPrompt: Rectangle {
+    id: prompt
+    property var commands: []
+
+    visible: clockify.discardToken !== "" && commands.indexOf(clockify.discardFor) !== -1
+    onVisibleChanged: if (visible) Qt.callLater(root.scrollTo, prompt)
+    width: parent.width
+    implicitHeight: promptCol.implicitHeight + Style.space(12)
+    radius: Style.cornerRadius
+    color: Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.12)
+    border.width: 1
+    border.color: Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.45)
+
+    Column {
+      id: promptCol
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.top: parent.top
+      anchors.margins: Style.space(6)
+      spacing: Style.space(6)
+
+      Text {
+        width: parent.width
+        textFormat: Text.PlainText
+        text: root.discardQuestion()
+        color: root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        wrapMode: Text.Wrap
+      }
+
+      Flow {
+        width: parent.width
+        spacing: Style.space(6)
+
+        Button {
+          text: clockify.discardFor === "switch-workspace" ? strings.t("discard.confirmSwitch") : strings.t("discard.confirm")
+          bordered: true
+          enabled: !clockify.actionBusy && !clockify.refreshing && clockify.pendingActionArmed && !root.discardNeedsKey()
+          foreground: root.urgent
+          fontFamily: root.fontFamily
+          fontSize: Style.font.caption
+          onClicked: root.confirmQueueDiscard()
+        }
+
+        Button {
+          text: strings.t("discard.cancel")
+          bordered: true
+          foreground: root.dim
+          fontFamily: root.fontFamily
+          fontSize: Style.font.caption
+          onClicked: root.cancelQueueDiscard()
+        }
       }
     }
   }

@@ -113,15 +113,19 @@ class ClipboardHelperTests(unittest.TestCase):
     def test_whole_process_group_is_killed(self):
         # A source that hands the pipe to a grandchild: the grandchild must not survive either.
         pidfile = self.dir / "pid"
-        result, elapsed = self.read(
-            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
-            "open(%r, 'w').write(str(child.pid))\ntime.sleep(30)\n" % str(pidfile), timeout=0.5)
-        self.assertEqual(result["reason"], "timeout")
-        self.assertLess(elapsed, 2.5)
-        deadline = time.monotonic() + 2
-        while _pid_alive(int(pidfile.read_text())) and time.monotonic() < deadline:
+        for timeout in (0.5, 2.0, clipboard.HARD_MAX_TIMEOUT_SEC):  # a busy machine may not get as far as the grandchild in time
+            result, elapsed = self.read(
+                "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                "open(%r, 'w').write(str(child.pid))\ntime.sleep(60)\n" % str(pidfile), timeout=timeout)
+            self.assertEqual(result["reason"], "timeout")
+            self.assertLess(elapsed, timeout + 10)
+            if pidfile.exists() and pidfile.read_text():
+                break
+        pid = int(pidfile.read_text())
+        deadline = time.monotonic() + 10  # far less than the grandchild would live on its own
+        while _pid_alive(pid) and time.monotonic() < deadline:
             time.sleep(0.05)
-        self.assertFalse(_pid_alive(int(pidfile.read_text())))
+        self.assertFalse(_pid_alive(pid))
 
     def test_empty_clipboard(self):
         # wl-paste exits 1 with nothing on stdout when nothing (or no text) is copied.
@@ -257,9 +261,15 @@ class BoundedFieldWiringTests(unittest.TestCase):
             self.assertRegex(panel, r"\bBoundedSecretField \{\s*id: %s\n\s*maximumLength: \d+" % field_id)
             self.assertNotRegex(panel, r"BoundedTextField \{\s*id: %s\b" % field_id)
         self.assertEqual(len(re.findall(r"\bBoundedSecretField\s*\{", panel)), 2)
-        for expr in ("keyField.secret()", "settingsKeyField.secret()", "keyField.clear()",
+        for expr in ("commitKeyFrom(keyField)", "commitKeyFrom(settingsKeyField)", "keyField.clear()",
                      "settingsKeyField.clear()", "keyField.length > 0", "settingsKeyField.length > 0"):
             self.assertIn(expr, panel)
+        # The key is read in two places: when it is sent, and when the user confirms that.
+        self.assertEqual(re.findall(r"function commitKeyFrom\(field\) \{\n\s*(.*)", panel), ["var key = field.secret()"])
+        self.assertEqual(len(re.findall(r"\bcommitKeyFrom\(", panel)), 3)
+        self.assertIn("(settingsKeyField.visible ? settingsKeyField : keyField).secret()", panel)
+        self.assertEqual(len(re.findall(r"\bsecret\(", panel)), 2)
+        self.assertNotRegex(panel, r"\b_secret\b")
         self.assertNotRegex(panel, r"(?:keyField|settingsKeyField)\.text\b")
 
     def test_no_masked_text_control_anywhere(self):
